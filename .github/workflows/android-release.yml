@@ -1,0 +1,195 @@
+# Android release APK for MovieBox GUI (Tauri).
+#
+# Publishes a signed release APK to a GitHub Release so the in-app
+# updater (src-tauri/src/app_update.rs) can offer it inside the app.
+# The updater only accepts an asset named exactly
+#   MovieBox-Android-<version>.apk
+# so the asset name below and the Rust checker must stay in sync.
+#
+# SIGNING — READ THIS FIRST
+# -------------------------
+# Android updates only install over the current app when the new APK is
+# signed with the SAME key as the installed app. Losing the key means no
+# future update can install over the current app — users would have to
+# uninstall and reinstall (losing local data).
+#
+# The release keystore for this repo was created with keytool
+# (alias `moviebox`, RSA 2048, validity 10000 days, CN=MovieBox) and is
+# stored OUTSIDE the repo. It must be added to this repo as Actions
+# secrets before the first signed release (see docs/android-updates.md):
+#   ANDROID_KEYSTORE_BASE64    base64 of the .keystore file
+#   ANDROID_KEYSTORE_PASSWORD  keystore (store) password
+#   ANDROID_KEY_ALIAS          key alias (moviebox)
+#   ANDROID_KEY_PASSWORD       key password
+#
+# If those secrets are NOT configured, this workflow still builds a
+# DEBUG (unsigned) APK and uploads it as a workflow artifact only — it
+# is NEVER published to a Release, because a debug APK cannot update a
+# release install and the in-app updater would never offer it.
+#
+# NOTE: this workflow has not been run yet. The Tauri Android build,
+# the unsigned-APK path and the apksigner step need one real CI run to
+# shake out (see docs/android-updates.md, "First run checklist").
+
+name: Android Release
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'moviebox-core/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/android-release.yml'
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      signed: ${{ steps.signing.outputs.signed }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read version from tauri.conf.json
+        id: version
+        run: |
+          VERSION=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "App version: $VERSION"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.90.0'
+          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+          add-to-path: false
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare Android versionCode / versionName
+        run: |
+          # versionCode must increase with every release or Android will
+          # refuse the update. GITHUB_RUN_NUMBER only ever grows.
+          cat > src-tauri/gen/android/app/tauri.properties <<EOF
+          tauri.android.versionCode=${{ github.run_number }}
+          tauri.android.versionName=${{ steps.version.outputs.version }}
+          EOF
+          cat src-tauri/gen/android/app/tauri.properties
+
+      - name: Decode release keystore (if secrets are configured)
+        id: signing
+        run: |
+          if [ -n "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" ]; then
+            echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/moviebox-release.keystore"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Release keystore decoded — signed build."
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::No ANDROID_KEYSTORE_BASE64 secret — building DEBUG (unsigned) APK only. It will NOT be published to a Release."
+          fi
+
+      - name: Build Android APK (Tauri)
+        env:
+          TOOLCHAIN: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+        run: |
+          export PATH="$TOOLCHAIN:$PATH"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            npm run tauri android build
+          else
+            npm run tauri android build -- --debug
+          fi
+
+      - name: Locate built APK
+        id: apk
+        run: |
+          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -n 1)
+          if [ -z "$APK" ]; then
+            echo "::error::No APK produced by the Tauri Android build."
+            exit 1
+          fi
+          echo "apk=$APK" >> "$GITHUB_OUTPUT"
+          echo "Built APK: $APK"
+
+      - name: Sign release APK with apksigner
+        if: steps.signing.outputs.signed == 'true'
+        run: |
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
+          VERSION="${{ steps.version.outputs.version }}"
+          OUT="MovieBox-Android-${VERSION}.apk"
+          "$BUILD_TOOLS/zipalign" -f 4 "${{ steps.apk.outputs.apk }}" "$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$RUNNER_TEMP/moviebox-release.keystore" \
+            --ks-pass "pass:${{ secrets.ANDROID_KEYSTORE_PASSWORD }}" \
+            --ks-key-alias "${{ secrets.ANDROID_KEY_ALIAS }}" \
+            --key-pass "pass:${{ secrets.ANDROID_KEY_PASSWORD }}" \
+            --out "$OUT" "$RUNNER_TEMP/aligned.apk"
+          "$BUILD_TOOLS/apksigner" verify --verbose "$OUT"
+          echo "Signed APK: $OUT"
+          sha256sum "$OUT" > SHA256SUMS
+          echo "asset=$OUT" >> "$GITHUB_OUTPUT"
+        id: sign
+
+      - name: Prepare debug APK artifact (unsigned builds only)
+        if: steps.signing.outputs.signed != 'true'
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          cp "${{ steps.apk.outputs.apk }}" "MovieBox-Android-${VERSION}-debug.apk"
+          echo "::warning::DEBUG APK MovieBox-Android-${VERSION}-debug.apk cannot update a release install. Add the signing secrets and re-run for a signed release."
+
+      - name: Upload debug APK as workflow artifact
+        if: steps.signing.outputs.signed != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: moviebox-android-debug-${{ steps.version.outputs.version }}
+          path: MovieBox-Android-${{ steps.version.outputs.version }}-debug.apk
+
+      - name: Publish signed APK to GitHub Release
+        if: steps.signing.outputs.signed == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version }}
+          name: v${{ steps.version.outputs.version }}
+          generate_release_notes: true
+          make_latest: true
+          files: |
+            MovieBox-Android-${{ steps.version.outputs.version }}.apk
+            SHA256SUMS
