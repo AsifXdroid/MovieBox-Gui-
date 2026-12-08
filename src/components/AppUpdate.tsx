@@ -1,0 +1,199 @@
+import React from 'react'
+import { Download, Loader2, RefreshCw } from 'lucide-react'
+import { AppUpdateInfo, formatBytes } from '../api/moviebox'
+import { LiquidGlass } from './LiquidGlass'
+
+export interface AppUpdateCardProps {
+  /** Current app version, e.g. "0.1.0" (from get_settings / update info). */
+  currentVersion: string
+  info: AppUpdateInfo | null
+  autoUpdate: boolean
+  onToggleAutoUpdate: (next: boolean) => void
+  lastChecked: number
+  checking: boolean
+  onCheckNow: () => void
+  downloading: boolean
+  downloadProgress: number // 0..1, -1 = unknown total
+  downloadedPath: string | null
+  installing: boolean
+  onDownload: () => void
+  onInstall: () => void
+  onOpenInstallSettings: () => void
+  needsInstallPermission: boolean
+  status: string | null
+  /** Compact banner (Home) vs full card (Settings). */
+  compact?: boolean
+}
+
+function formatCheckedAt(epochSecs: number): string {
+  if (!epochSecs) return 'Never'
+  const d = new Date(epochSecs * 1000)
+  return d.toLocaleString()
+}
+
+/**
+ * App updates card. Android only in practice: on desktop the backend
+ * returns a clear "Android only" error and the buttons stay disabled
+ * via the `isAndroid` prop passed as `compact` usage from App.
+ *
+ * NOTE: Android cannot install silently. Downloading only fetches the
+ * APK; the user must tap Install in the system installer, and the new
+ * APK must be signed with the same key as the installed app.
+ */
+export function AppUpdateCard(props: AppUpdateCardProps) {
+  const {
+    currentVersion,
+    info,
+    autoUpdate,
+    onToggleAutoUpdate,
+    lastChecked,
+    checking,
+    onCheckNow,
+    downloading,
+    downloadProgress,
+    downloadedPath,
+    installing,
+    onDownload,
+    onInstall,
+    onOpenInstallSettings,
+    needsInstallPermission,
+    status,
+    compact,
+  } = props
+
+  const available = info?.update_available ?? false
+  const notes = (info?.notes ?? '').trim()
+  const shortNotes = notes.length > 220 ? `${notes.slice(0, 220)}…` : notes
+
+  return (
+    <LiquidGlass radius={26} bezelWidth={18} refract>
+      <div className="p-4 space-y-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-xs font-medium text-white">App updates</p>
+            <p className="text-[11px] text-[#8A8F98] mt-0.5">
+              Current version {currentVersion}
+              {info?.latest_version && info.latest_version !== currentVersion
+                ? ` · Latest ${info.latest_version}`
+                : ''}
+              {' · '}Last checked {formatCheckedAt(lastChecked)}
+            </p>
+          </div>
+          <button
+            onClick={onCheckNow}
+            disabled={checking}
+            className="h-8 px-3.5 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-1.5 shrink-0 disabled:opacity-60"
+          >
+            {checking ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <RefreshCw className="w-3.5 h-3.5" />
+            )}
+            Check
+          </button>
+        </div>
+
+        <label className="flex items-center justify-between gap-3 cursor-pointer">
+          <span className="text-xs text-zinc-200">Check for updates on open</span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={autoUpdate}
+            onClick={() => onToggleAutoUpdate(!autoUpdate)}
+            className={`w-10 h-6 rounded-full relative transition-colors shrink-0 ${
+              autoUpdate ? 'bg-white' : 'bg-white/[0.15]'
+            }`}
+          >
+            <span
+              className={`absolute top-0.5 w-5 h-5 rounded-full bg-[#08090A] transition-all ${
+                autoUpdate ? 'left-[18px]' : 'left-0.5'
+              }`}
+            />
+          </button>
+        </label>
+
+        {available && info && (
+          <div className="rounded-[16px] bg-white/[0.06] border border-white/[0.1] p-3.5 space-y-2.5">
+            <p className="text-xs font-medium text-white">
+              Update available: v{info.latest_version}
+              {info.apk_size ? ` · ${formatBytes(info.apk_size)}` : ''}
+            </p>
+            {!compact && shortNotes && (
+              <p className="text-[11px] text-zinc-300 leading-relaxed whitespace-pre-wrap">
+                {shortNotes}
+              </p>
+            )}
+            {downloading && (
+              <div>
+                <div className="flex justify-between font-mono text-[10px] text-[#8A8F98] mb-1">
+                  <span>Downloading…</span>
+                  <span>
+                    {downloadProgress >= 0 ? `${Math.round(downloadProgress * 100)}%` : ''}
+                  </span>
+                </div>
+                <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                  <div
+                    className="h-full bg-white rounded-full transition-all duration-300"
+                    style={{ width: `${Math.max(0, Math.min(1, downloadProgress)) * 100}%` }}
+                  />
+                </div>
+              </div>
+            )}
+            <div className="flex flex-wrap gap-2">
+              {!downloadedPath ? (
+                <button
+                  onClick={onDownload}
+                  disabled={downloading || !info.apk_url}
+                  className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  {downloading ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  Download update
+                </button>
+              ) : (
+                <button
+                  onClick={onInstall}
+                  disabled={installing}
+                  className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                >
+                  {installing ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Download className="w-3.5 h-3.5" />
+                  )}
+                  Install update
+                </button>
+              )}
+              {needsInstallPermission && (
+                <button
+                  onClick={onOpenInstallSettings}
+                  className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-1.5"
+                >
+                  Allow installs from MovieBox
+                </button>
+              )}
+            </div>
+            <p className="text-[10px] text-[#8A8F98] leading-relaxed">
+              Android opens the system installer — tap Install there. The update must be
+              signed with the same key as this install, or Android will refuse it.
+            </p>
+          </div>
+        )}
+
+        {info && !available && !info.throttled && (
+          <p className="text-[11px] text-[#8A8F98]">You are on the latest version.</p>
+        )}
+        {info?.throttled && (
+          <p className="text-[11px] text-[#8A8F98]">
+            Checked recently — automatic checks run at most once every 6 hours. Use Check
+            to force one.
+          </p>
+        )}
+        {status && <p className="text-[11px] text-zinc-300">{status}</p>}
+      </div>
+    </LiquidGlass>
+  )
+}
