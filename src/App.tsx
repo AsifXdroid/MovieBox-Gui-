@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
+import { listen } from '@tauri-apps/api/event'
 import {
   Clock,
   Compass,
@@ -27,9 +28,13 @@ import {
 } from 'lucide-react'
 import {
   addTvPlaylist,
+  AppUpdateInfo,
+  AppUpdateProgress,
   CatalogItem,
+  checkAppUpdate,
   deleteDownload,
   deleteLocalFile,
+  downloadAppUpdate,
   FavoriteItem,
   formatBytes,
   getDownloadedLibrary,
@@ -41,17 +46,20 @@ import {
   getLiveChannels,
   getMediaDetails,
   getSettings,
+  installAppUpdate,
   isTauriRuntime,
   LiveChannelItem,
   LocalMediaFile,
   MediaDetails,
   openInFolder,
+  openInstallSettings,
   pauseDownload,
   playMedia,
   ProviderKind,
   Release,
   retryDownload,
   saveSettings,
+  saveUpdateSettings,
   searchMedia,
   startDownload,
   SubtitleOption,
@@ -62,6 +70,7 @@ import {
 import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
+import { AppUpdateCard } from './components/AppUpdate'
 
 type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
 type BrowseFilter = 'all' | 'movie' | 'series' | 'favorites' | 'live'
@@ -166,6 +175,20 @@ export default function App() {
   const [downloadDir, setDownloadDir] = useState('~/Downloads/MovieBox-TUI')
   const [toast, setToast] = useState<string | null>(null)
 
+  // In-app updates (Android first; see src/components/AppUpdate.tsx).
+  // Preview mode (no Tauri runtime) never checks — it just toasts.
+  const [autoUpdate, setAutoUpdate] = useState(true)
+  const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null)
+  const [updateChecking, setUpdateChecking] = useState(false)
+  const [updateDownloading, setUpdateDownloading] = useState(false)
+  const [updateProgress, setUpdateProgress] = useState(0)
+  const [downloadedApkPath, setDownloadedApkPath] = useState<string | null>(null)
+  const [updateInstalling, setUpdateInstalling] = useState(false)
+  const [needsInstallPermission, setNeedsInstallPermission] = useState(false)
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null)
+  const [updateLastChecked, setUpdateLastChecked] = useState(0)
+  const updateAutoCheckedRef = useRef(false)
+
   const showToast = (msg: string) => {
     setToast(msg)
     setTimeout(() => setToast(null), 3000)
@@ -183,6 +206,8 @@ export default function App() {
         if (s.detected_players.length > 0) setDetectedPlayers(s.detected_players)
         setDownloadDir(s.download_dir)
         if (s.active_provider) setProvider(s.active_provider as ProviderKind)
+        setAutoUpdate(s.auto_update ?? true)
+        setUpdateLastChecked(s.last_update_check ?? 0)
       })
       .catch(() => {})
     getFavorites()
@@ -192,6 +217,19 @@ export default function App() {
       .then(setHistoryItems)
       .catch(() => {})
   }, [inTauri])
+
+  // Auto-check for app updates once on open (Android only, auto-update on).
+  // Throttled to once every 6h by the backend unless forced from Settings.
+  useEffect(() => {
+    if (!inTauri || !isAndroid || !autoUpdate || updateAutoCheckedRef.current) return
+    updateAutoCheckedRef.current = true
+    checkAppUpdate(false)
+      .then((info) => {
+        setUpdateInfo(info)
+        setUpdateLastChecked(info.checked_at)
+      })
+      .catch(() => {})
+  }, [inTauri, isAndroid, autoUpdate])
 
   // Load Browse catalog when opening Browse or switching provider
   useEffect(() => {
@@ -565,6 +603,94 @@ export default function App() {
     }
   }
 
+  // --- In-app updates -------------------------------------------------------
+  const handleCheckUpdate = async () => {
+    if (!inTauri) {
+      showToast('Preview mode: updates check in the Tauri app')
+      return
+    }
+    setUpdateChecking(true)
+    setUpdateStatus(null)
+    try {
+      const info = await checkAppUpdate(true)
+      setUpdateInfo(info)
+      setUpdateLastChecked(info.checked_at)
+      if (!info.update_available && !info.throttled) {
+        setUpdateStatus('You are on the latest version.')
+      }
+    } catch (e) {
+      showToast(String(e))
+    } finally {
+      setUpdateChecking(false)
+    }
+  }
+
+  const handleToggleAutoUpdate = async (next: boolean) => {
+    setAutoUpdate(next)
+    if (!inTauri) return
+    try {
+      const saved = await saveUpdateSettings(next)
+      setUpdateLastChecked(saved.last_update_check)
+    } catch (e) {
+      showToast(String(e))
+    }
+  }
+
+  const handleDownloadUpdate = async () => {
+    if (!inTauri) {
+      showToast('Preview mode: updates download in the Tauri app')
+      return
+    }
+    if (!updateInfo?.apk_url) return
+    setUpdateDownloading(true)
+    setUpdateProgress(0)
+    setUpdateStatus(null)
+    let unlisten: (() => void) | null = null
+    try {
+      unlisten = await listen<AppUpdateProgress>('app-update-progress', (event) => {
+        const { downloaded, total } = event.payload
+        setUpdateProgress(total > 0 ? downloaded / total : -1)
+      })
+      const dl = await downloadAppUpdate(updateInfo.apk_url, updateInfo.apk_size)
+      setDownloadedApkPath(dl.path)
+      setUpdateStatus(`Downloaded ${dl.filename} — tap Install update.`)
+    } catch (e) {
+      showToast(String(e))
+    } finally {
+      setUpdateDownloading(false)
+      unlisten?.()
+    }
+  }
+
+  const handleInstallUpdate = async () => {
+    if (!inTauri) {
+      showToast('Preview mode: install runs on Android')
+      return
+    }
+    if (!downloadedApkPath) return
+    setUpdateInstalling(true)
+    try {
+      const res = await installAppUpdate(downloadedApkPath)
+      if (res.status === 'needs_permission') {
+        setNeedsInstallPermission(true)
+      }
+      setUpdateStatus(res.message)
+    } catch (e) {
+      showToast(String(e))
+    } finally {
+      setUpdateInstalling(false)
+    }
+  }
+
+  const handleOpenInstallSettings = async () => {
+    if (!inTauri) return
+    try {
+      await openInstallSettings()
+    } catch (e) {
+      showToast(String(e))
+    }
+  }
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -645,6 +771,26 @@ export default function App() {
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
 
+  // Shared props for the update card (Home banner + Settings section).
+  const updateCardProps = {
+    currentVersion: updateInfo?.current_version ?? '0.1.0',
+    info: updateInfo,
+    autoUpdate,
+    onToggleAutoUpdate: handleToggleAutoUpdate,
+    lastChecked: updateLastChecked,
+    checking: updateChecking,
+    onCheckNow: handleCheckUpdate,
+    downloading: updateDownloading,
+    downloadProgress: updateProgress,
+    downloadedPath: downloadedApkPath,
+    installing: updateInstalling,
+    onDownload: handleDownloadUpdate,
+    onInstall: handleInstallUpdate,
+    onOpenInstallSettings: handleOpenInstallSettings,
+    needsInstallPermission,
+    status: updateStatus,
+  }
+
   return (
     <div className="h-screen w-screen flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative">
       {/* Drifting Subtle Ambient Light Orbs */}
@@ -703,6 +849,12 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="flex-1 overflow-y-auto px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] sm:pt-0 pb-24 sm:pb-10 relative z-10">
+        {/* Update banner: only when a newer release is available. */}
+        {!selectedCatalog && updateInfo?.update_available && (
+          <div className="max-w-2xl mx-auto pt-4">
+            <AppUpdateCard {...updateCardProps} compact />
+          </div>
+        )}
         <AnimatePresence mode="wait">
           {selectedCatalog ? (
             /* Detail View */
@@ -1514,7 +1666,7 @@ export default function App() {
                             .then(showToast)
                             .catch((e) => showToast(String(e)))
                         }}
-                        className="h-8 px-3.5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0"
+                        className="h-8 px-3.5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 shrink-0"
                       >
                         <Play className="w-3 h-3 fill-current" /> Watch
                       </motion.button>
@@ -1940,6 +2092,9 @@ export default function App() {
                   </div>
                 </div>
               </LiquidGlass>
+
+              {/* App updates (Android first) */}
+              <AppUpdateCard {...updateCardProps} />
 
               {/* Watch History embedded inside Settings for clean mobile access */}
               <div className="pt-3 space-y-3">
