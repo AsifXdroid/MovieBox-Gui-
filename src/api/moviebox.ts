@@ -152,6 +152,51 @@ export interface UiSettings {
   download_dir: string
   detected_players: string[]
   tv_playlists: string[]
+  /** Persisted in config.json; defaults to true when the backend omits it. */
+  auto_update: boolean
+  /** Epoch seconds of the last update check (0 = never). */
+  last_update_check: number
+}
+
+// --- In-app updates (Android first) -------------------------------------
+// Source of truth is the GitHub Release of AsifXdroid/MovieBox-Gui-.
+// Android cannot install silently: download only fetches the APK, the
+// system installer does the install, and the APK must be signed with the
+// same key as the installed app.
+
+export interface AppUpdateInfo {
+  current_version: string
+  latest_version: string
+  tag: string
+  notes: string
+  apk_url: string | null
+  apk_size: number | null
+  update_available: boolean
+  /** True when the 6h throttle skipped the network check. */
+  throttled: boolean
+  checked_at: number
+}
+
+export interface DownloadedUpdate {
+  path: string
+  bytes: number
+  filename: string
+}
+
+export interface InstallUpdateResult {
+  /** "launched" | "needs_permission" */
+  status: string
+  message: string
+}
+
+export interface UpdateSettings {
+  auto_update: boolean
+  last_update_check: number
+}
+
+export interface AppUpdateProgress {
+  downloaded: number
+  total: number
 }
 
 export function isTauriRuntime(): boolean {
@@ -315,6 +360,36 @@ export async function saveSettings(
   downloadDir?: string,
 ): Promise<void> {
   return invoke<void>('save_settings', { defaultPlayer, activeProvider, downloadDir })
+}
+
+export async function checkAppUpdate(forced = false): Promise<AppUpdateInfo> {
+  return invoke<AppUpdateInfo>('check_app_update', { forced })
+}
+
+export async function downloadAppUpdate(
+  apkUrl: string,
+  expectedSize?: number | null,
+): Promise<DownloadedUpdate> {
+  return invoke<DownloadedUpdate>('download_app_update', {
+    apkUrl,
+    expectedSize: expectedSize ?? null,
+  })
+}
+
+export async function installAppUpdate(path: string): Promise<InstallUpdateResult> {
+  return invoke<InstallUpdateResult>('install_app_update', { path })
+}
+
+export async function openInstallSettings(): Promise<void> {
+  return invoke<void>('open_install_settings')
+}
+
+export async function getUpdateSettings(): Promise<UpdateSettings> {
+  return invoke<UpdateSettings>('get_update_settings')
+}
+
+export async function saveUpdateSettings(autoUpdate: boolean): Promise<UpdateSettings> {
+  return invoke<UpdateSettings>('save_update_settings', { autoUpdate })
 }
 
 export function formatBytes(bytes: number | null | undefined): string {
