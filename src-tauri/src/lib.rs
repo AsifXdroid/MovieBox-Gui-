@@ -1,3 +1,4 @@
+mod app_update;
 mod stream_proxy;
 
 use std::collections::HashMap;
@@ -113,6 +114,10 @@ pub struct UiSettings {
     pub download_dir: String,
     pub detected_players: Vec<String>,
     pub tv_playlists: Vec<String>,
+    /// In-app update preference, persisted in config.json (see app_update).
+    pub auto_update: bool,
+    /// Epoch seconds of the last update check (0 = never).
+    pub last_update_check: u64,
 }
 
 #[derive(Deserialize)]
@@ -1107,6 +1112,8 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
         download_dir: dl_dir.to_string_lossy().into_owned(),
         detected_players: detected,
         tv_playlists: load_tv_playlists(),
+        auto_update: cfg.auto_update,
+        last_update_check: cfg.last_update_check,
     })
 }
 
@@ -1354,6 +1361,12 @@ pub fn run() {
             add_tv_playlist,
             get_settings,
             save_settings,
+            app_update::check_app_update,
+            app_update::download_app_update,
+            app_update::install_app_update,
+            app_update::open_install_settings,
+            app_update::get_update_settings,
+            app_update::save_update_settings,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
