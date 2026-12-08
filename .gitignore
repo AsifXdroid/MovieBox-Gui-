@@ -1,0 +1,21 @@
+# Dependencies & Frontend build
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# Rust / Tauri build artifacts
+target/
+src-tauri/target/
+moviebox-core/target/
+src-tauri/gen/android/app/build/
+src-tauri/gen/android/.gradle/
+src-tauri/gen/android/app/src/main/jniLibs/
+src-tauri/gen/android/local.properties
+*.apk
+*.aab
+*.AppImage
+
+# OS / Editor
+.DS_Store
+*.swp

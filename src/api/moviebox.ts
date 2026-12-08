@@ -1,0 +1,330 @@
+import { invoke } from '@tauri-apps/api/core'
+
+export type ProviderKind =
+  | 'moviebox'
+  | 'fourkhdhub'
+  | 'dramachi'
+  | 'addons'
+  | 'bdix_circleftp'
+  | 'bdix_dhakaflix'
+
+export interface ProviderMediaId {
+  provider: ProviderKind
+  value: string
+}
+
+export interface CatalogItem {
+  id: ProviderMediaId
+  title: string
+  media_type: 'movie' | 'series'
+  year: string | null
+  poster_url: string | null
+  season_count: number | null
+}
+
+export interface Episode {
+  season: number
+  number: number
+  title: string | null
+  overview: string | null
+}
+
+export interface Season {
+  number: number
+  episodes: Episode[]
+}
+
+export interface AudioTrackOption {
+  subject_id: string
+  language: string
+  label: string
+}
+
+export interface MediaDetails {
+  id: ProviderMediaId
+  title: string
+  media_type: 'movie' | 'series'
+  year: string | null
+  description: string | null
+  tagline: string | null
+  imdb_rating: string | null
+  director: string | null
+  stars: string | null
+  prints: string | null
+  audios: string | null
+  poster_url: string | null
+  duration: string | null
+  genres: string[]
+  seasons: Season[]
+  dubs: AudioTrackOption[]
+}
+
+export interface SourceMirror {
+  label: string
+  resolver_url: string
+  headers: [string, string][]
+  direct_file: boolean
+}
+
+export interface Release {
+  provider: ProviderKind
+  filename: string
+  quality: string | null
+  codec: string | null
+  language: string | null
+  size_bytes: number | null
+  season: number | null
+  episode: number | null
+  mirrors: SourceMirror[]
+  resource_id?: string | null
+}
+
+export interface SubtitleOption {
+  name: string
+  url: string
+}
+
+export interface StreamsResponse {
+  releases: Release[]
+  subtitles: SubtitleOption[]
+}
+
+export interface UiHistoryItem {
+  provider: string
+  subject_id: string
+  title: string
+  cover_url: string | null
+  stype: number
+  release_year: string
+  season: number
+  episode: number
+  timestamp: number
+  duration_seconds: number | null
+  progress_seconds: number
+  percent: number
+  formatted_progress: string
+  completed: boolean
+}
+
+export interface FavoriteItem {
+  provider: string
+  subject_id: string
+  title: string
+  cover_url: string | null
+  stype: number
+  release_year: string
+  added_at: number
+}
+
+export interface UiDownloadItem {
+  id: string
+  title: string
+  subtitle: string
+  downloaded: number
+  total: number | null
+  percent: number
+  bytes_per_second: number
+  status: string
+  path: string
+}
+
+export interface LocalMediaFile {
+  title: string
+  category: string
+  group: string
+  path: string
+  size_bytes: number
+  modified: number
+}
+
+export interface LiveChannelItem {
+  id: string
+  name: string
+  group: string
+  logo: string
+  stream_url: string
+  playlist: string
+}
+
+export interface UiSettings {
+  default_player: string
+  active_provider: string
+  download_dir: string
+  detected_players: string[]
+  tv_playlists: string[]
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+}
+
+export async function searchMedia(query: string, provider?: string): Promise<CatalogItem[]> {
+  return invoke<CatalogItem[]>('search_media', { query, provider: provider ?? null })
+}
+
+export async function getHomepageCatalog(tabId = '2', page = 1): Promise<CatalogItem[]> {
+  return invoke<CatalogItem[]>('get_homepage_catalog', { tabId, page })
+}
+
+export async function getMediaDetails(provider: string, id: string): Promise<MediaDetails> {
+  return invoke<MediaDetails>('get_media_details', { provider, id })
+}
+
+export async function getEpisodeStreams(
+  provider: string,
+  id: string,
+  season: number,
+  episode: number,
+  siblingIds: string[] = [],
+): Promise<StreamsResponse> {
+  return invoke<StreamsResponse>('get_episode_streams', {
+    provider,
+    id,
+    season,
+    episode,
+    siblingIds,
+  })
+}
+
+export interface PreparedStream {
+  stream_url: string
+  subtitle_vtt_url: string | null
+  transmux_url: string
+}
+
+export async function prepareEmbeddedStream(req: {
+  player: string
+  provider: string
+  subject_id: string
+  title: string
+  cover_url: string | null
+  media_type: string
+  year: string | null
+  season: number
+  episode: number
+  release: Release | null
+  direct_url: string | null
+  subtitle_url: string | null
+  resume_seconds?: number | null
+}): Promise<PreparedStream> {
+  return invoke<PreparedStream>('prepare_embedded_stream', { req })
+}
+
+export async function saveWatchProgress(
+  provider: string,
+  subjectId: string,
+  season: number,
+  episode: number,
+  positionSeconds: number,
+  durationSeconds: number,
+): Promise<void> {
+  return invoke<void>('save_watch_progress', {
+    provider,
+    subjectId,
+    season,
+    episode,
+    positionSeconds,
+    durationSeconds,
+  })
+}
+
+export async function playMedia(req: {
+  player: string
+  provider: string
+  subject_id: string
+  title: string
+  cover_url: string | null
+  media_type: string
+  year: string | null
+  season: number
+  episode: number
+  release: Release | null
+  direct_url: string | null
+  subtitle_url: string | null
+  resume_seconds?: number | null
+}): Promise<string> {
+  return invoke<string>('play_media', { req })
+}
+
+export async function startDownload(req: {
+  provider: string
+  title: string
+  is_series: boolean
+  season: number
+  episode: number
+  release: Release
+}): Promise<UiDownloadItem> {
+  return invoke<UiDownloadItem>('start_download', { req })
+}
+
+export async function getDownloads(): Promise<UiDownloadItem[]> {
+  return invoke<UiDownloadItem[]>('get_downloads')
+}
+
+export async function pauseDownload(id: string): Promise<void> {
+  return invoke<void>('pause_download', { id })
+}
+
+export async function retryDownload(id: string): Promise<void> {
+  return invoke<void>('retry_download', { id })
+}
+
+export async function deleteDownload(id: string, deleteFile = true): Promise<void> {
+  return invoke<void>('delete_download', { id, deleteFile })
+}
+
+export async function getDownloadedLibrary(): Promise<LocalMediaFile[]> {
+  return invoke<LocalMediaFile[]>('get_downloaded_library')
+}
+
+export async function deleteLocalFile(path: string): Promise<void> {
+  return invoke<void>('delete_local_file', { path })
+}
+
+export async function openInFolder(path: string): Promise<void> {
+  return invoke<void>('open_in_folder', { path })
+}
+
+export async function getHistory(): Promise<UiHistoryItem[]> {
+  return invoke<UiHistoryItem[]>('get_history')
+}
+
+export async function getFavorites(): Promise<FavoriteItem[]> {
+  return invoke<FavoriteItem[]>('get_favorites')
+}
+
+export async function toggleFavorite(provider: string, details: MediaDetails): Promise<boolean> {
+  return invoke<boolean>('toggle_favorite', { provider, details })
+}
+
+export async function getLiveChannels(): Promise<LiveChannelItem[]> {
+  return invoke<LiveChannelItem[]>('get_live_channels')
+}
+
+export async function addTvPlaylist(url: string): Promise<number> {
+  return invoke<number>('add_tv_playlist', { url })
+}
+
+export async function getSettings(): Promise<UiSettings> {
+  return invoke<UiSettings>('get_settings')
+}
+
+export async function saveSettings(
+  defaultPlayer: string,
+  activeProvider: string,
+  downloadDir?: string,
+): Promise<void> {
+  return invoke<void>('save_settings', { defaultPlayer, activeProvider, downloadDir })
+}
+
+export function formatBytes(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return 'Unknown size'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let val = bytes
+  let idx = 0
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024
+    idx++
+  }
+  return `${val.toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`
+}

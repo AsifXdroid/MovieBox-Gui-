@@ -1,0 +1,226 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  * {
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: rgba(255, 255, 255, 0.12);
+    border-radius: 9999px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: rgba(255, 255, 255, 0.24);
+  }
+}
+
+/* Linear deep obsidian base */
+.linear-canvas {
+  background-color: #08090a;
+}
+
+.ambient-orb-a {
+  transform: translate3d(0, 0, 0);
+}
+
+.ambient-orb-b {
+  transform: translate3d(0, 0, 0);
+}
+
+/*
+ * Aave + LiquidGlassDesign Glass Surface:
+ * - Inner luminous sheen + deep ambient shadow + inner bezel highlight
+ * - Directional 1px specular rim border using mask-composite (zero hard border seams)
+ * - Micro-frost grain texture
+ */
+.liquid-glass {
+  position: relative;
+  corner-shape: squircle;
+  background:
+    radial-gradient(circle at 12% 0%, rgba(255, 255, 255, 0.11), transparent 55%),
+    linear-gradient(
+      138deg,
+      rgba(255, 255, 255, 0.085) 0%,
+      rgba(255, 255, 255, 0.022) 48%,
+      rgba(255, 255, 255, 0.045) 100%
+    );
+  box-shadow:
+    0 28px 70px -14px rgba(0, 0, 0, 0.78),
+    0 6px 20px -4px rgba(0, 0, 0, 0.45),
+    inset 0 1px 1px 0 rgba(255, 255, 255, 0.26),
+    inset 0 -1px 2px 0 rgba(0, 0, 0, 0.45);
+  transform: translateZ(0);
+}
+
+/* Directional specular bezel border (1px stroke only via mask-composite) */
+.liquid-glass::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.56) 0%,
+    rgba(255, 255, 255, 0.22) 22%,
+    rgba(255, 255, 255, 0.04) 55%,
+    rgba(255, 255, 255, 0.08) 78%,
+    rgba(255, 255, 255, 0.24) 100%
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 4;
+}
+
+/* Tactile micro-frost highlight kept lightweight for GPU compositing */
+.liquid-glass::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: radial-gradient(circle at 85% 100%, rgba(255, 255, 255, 0.03), transparent 50%);
+  pointer-events: none;
+  z-index: 1;
+}
+
+/* Floating Pill & Quick-Button Specular Glass */
+.liquid-glass-pill {
+  position: relative;
+  corner-shape: squircle;
+  background:
+    radial-gradient(circle at 20% 0%, rgba(255, 255, 255, 0.1), transparent 60%),
+    linear-gradient(
+      150deg,
+      rgba(255, 255, 255, 0.09) 0%,
+      rgba(255, 255, 255, 0.025) 60%,
+      rgba(255, 255, 255, 0.045) 100%
+    );
+  backdrop-filter: blur(28px) saturate(210%) brightness(1.05);
+  -webkit-backdrop-filter: blur(28px) saturate(210%) brightness(1.05);
+  box-shadow:
+    0 14px 36px -8px rgba(0, 0, 0, 0.68),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.28),
+    inset 0 -1px 1px 0 rgba(0, 0, 0, 0.35);
+  transform: translateZ(0);
+}
+
+.liquid-glass-pill::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    145deg,
+    rgba(255, 255, 255, 0.5) 0%,
+    rgba(255, 255, 255, 0.14) 30%,
+    rgba(255, 255, 255, 0.04) 62%,
+    rgba(255, 255, 255, 0.2) 100%
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 4;
+}
+
+/* Poster Card Specular Rim Border */
+.poster-specular-frame {
+  position: relative;
+  corner-shape: squircle;
+  transform: translateZ(0);
+}
+
+.poster-specular-frame::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1px;
+  background: linear-gradient(
+    140deg,
+    rgba(255, 255, 255, 0.42) 0%,
+    rgba(255, 255, 255, 0.1) 35%,
+    rgba(255, 255, 255, 0.03) 70%,
+    rgba(255, 255, 255, 0.16) 100%
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 10;
+  transition: opacity 0.25s ease;
+}
+
+.poster-specular-frame:hover::before {
+  background: linear-gradient(
+    140deg,
+    rgba(255, 255, 255, 0.65) 0%,
+    rgba(255, 255, 255, 0.2) 38%,
+    rgba(255, 255, 255, 0.06) 70%,
+    rgba(255, 255, 255, 0.28) 100%
+  );
+}
+
+/* Active sliding pill indicator inside nav */
+.liquid-active-indicator {
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.2) 0%,
+    rgba(255, 255, 255, 0.07) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.36),
+    inset 0 -1px 1px 0 rgba(0, 0, 0, 0.25),
+    0 4px 14px rgba(0, 0, 0, 0.35);
+  border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+/* Interactive cursor-reactive specular sheen */
+.glass-interactive {
+  --mx: 50%;
+  --my: 0%;
+}
+
+.glass-interactive-glow {
+  background: radial-gradient(
+    320px circle at var(--mx) var(--my),
+    rgba(255, 255, 255, 0.1),
+    transparent 60%
+  );
+}
+
+@keyframes posterShimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(100%);
+  }
+}
+
+.poster-shimmer {
+  background: linear-gradient(
+    110deg,
+    transparent 20%,
+    rgba(255, 255, 255, 0.08) 45%,
+    rgba(255, 255, 255, 0.14) 50%,
+    rgba(255, 255, 255, 0.08) 55%,
+    transparent 80%
+  );
+  animation: posterShimmer 1.6s ease-in-out infinite;
+}
