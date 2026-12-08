@@ -1,7 +1,6 @@
 package com.moviebox.ui
 
 import android.app.Activity
-import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -26,6 +25,14 @@ class LaunchPlayerArgs {
   var directSubtitleUrl: String? = null
   var headers: List<String> = emptyList()
   var isLocal: Boolean = false
+  var resumeSeconds: Long = 0
+  var nextSeason: Int? = null
+  var nextEpisode: Int? = null
+  var autoNext: Boolean = true
+  var captionTheme: String = "default"
+  var brightness: Float = -1f
+  var volume: Float = -1f
+  var quality: String = "auto"
 }
 
 @InvokeArg
@@ -134,13 +141,19 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
 
   @Command
   fun detectPlayers(invoke: Invoke) {
-    val found = mutableListOf("chooser", "builtin")
-    if (findMxPackage() != null) found.add("mx")
-    if (isInstalled("org.videolan.vlc")) found.add("vlc")
-    if (isInstalled("is.xyz.mpv")) found.add("mpv")
-
+    // Batch 2: MX/VLC removed from the player choice — built-in only.
     val ret = JSObject()
-    ret.put("players", org.json.JSONArray(found))
+    ret.put("players", org.json.JSONArray(listOf("builtin")))
+    invoke.resolve(ret)
+  }
+
+  @Command
+  fun getPlayerState(invoke: Invoke) {
+    // Never rejects: missing state resolves as zeros/false.
+    val ret = JSObject()
+    ret.put("positionSeconds", PlayerActivity.lastPositionSeconds)
+    ret.put("nextRequested", PlayerActivity.nextRequested)
+    ret.put("ended", PlayerActivity.ended)
     invoke.resolve(ret)
   }
 
@@ -162,6 +175,14 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       putExtra(PlayerActivity.EXTRA_SUBTITLE_URL, chosenSub)
       putStringArrayListExtra(PlayerActivity.EXTRA_HEADERS, ArrayList(args.headers))
       putExtra(PlayerActivity.EXTRA_IS_LOCAL, args.isLocal)
+      putExtra(PlayerActivity.EXTRA_RESUME_SECONDS, args.resumeSeconds)
+      putExtra(PlayerActivity.EXTRA_NEXT_SEASON, args.nextSeason ?: -1)
+      putExtra(PlayerActivity.EXTRA_NEXT_EPISODE, args.nextEpisode ?: -1)
+      putExtra(PlayerActivity.EXTRA_AUTO_NEXT, args.autoNext)
+      putExtra(PlayerActivity.EXTRA_CAPTION_THEME, args.captionTheme)
+      putExtra(PlayerActivity.EXTRA_BRIGHTNESS, args.brightness)
+      putExtra(PlayerActivity.EXTRA_VOLUME, args.volume)
+      putExtra(PlayerActivity.EXTRA_QUALITY, args.quality)
     }
     activity.startActivity(intent)
   }
@@ -212,76 +233,16 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       return
     }
 
+    // Batch 2: MX/VLC were removed from the player choice — every request
+    // is forced to the built-in player, whatever `player` was asked for
+    // (mx/vlc/chooser/mpv/etc.). buildPlaybackIntent,
+    // queryAllVideoPlayers and resolveTargetPackage below are kept only as
+    // dead fallback and are no longer called from here.
     try {
-      val requested = args.player.lowercase()
-      if (requested == "builtin") {
-        launchBuiltinPlayer(args)
-        val res = JSObject()
-        res.put("message", "Opened in Built-in Player")
-        invoke.resolve(res)
-        return
-      }
-
-      val explicitPkg = if (requested != "chooser") resolveTargetPackage(requested) else null
-
-      if (explicitPkg != null) {
-        val useDirect = explicitPkg.startsWith("com.mxtech.videoplayer")
-        val intent = buildPlaybackIntent(args, explicitPkg, useDirectUrl = useDirect)
-        activity.startActivity(intent)
-        val res = JSObject()
-        val label = if (useDirect) "MX Player" else requested.uppercase()
-        res.put("message", "Opened in $label")
-        invoke.resolve(res)
-        return
-      }
-
-      // "Ask" mode (chooser): show native player picker prioritizing MX Player, Built-in, then VLC/MPV/others
-      val players = queryAllVideoPlayers()
-      val labels = players.map { it.label }.toMutableList()
-      labels.add("Other app (System Chooser)")
-
-      activity.runOnUiThread {
-        try {
-          AlertDialog.Builder(activity, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Play with")
-            .setItems(labels.toTypedArray()) { _, which ->
-              try {
-                if (which < players.size) {
-                  val picked = players[which]
-                  if (picked.isBuiltin) {
-                    launchBuiltinPlayer(args)
-                  } else {
-                    val intent = buildPlaybackIntent(args, picked.packageName, useDirectUrl = picked.isMx)
-                    activity.startActivity(intent)
-                  }
-                  val res = JSObject()
-                  res.put("message", "Opened in ${picked.label}")
-                  invoke.resolve(res)
-                } else {
-                  val chooser = Intent.createChooser(
-                    buildPlaybackIntent(args, null, useDirectUrl = false),
-                    "Play ${args.title}",
-                  )
-                  chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                  activity.startActivity(chooser)
-                  val res = JSObject()
-                  res.put("message", "Opened system chooser")
-                  invoke.resolve(res)
-                }
-              } catch (e: Exception) {
-                invoke.reject("Failed to launch selected player: ${e.message}")
-              }
-            }
-            .setOnCancelListener {
-              val res = JSObject()
-              res.put("message", "Cancelled")
-              invoke.resolve(res)
-            }
-            .show()
-        } catch (e: Exception) {
-          invoke.reject("Failed to show player picker: ${e.message}")
-        }
-      }
+      launchBuiltinPlayer(args)
+      val res = JSObject()
+      res.put("message", "Opened in Built-in Player")
+      invoke.resolve(res)
     } catch (e: Exception) {
       invoke.reject("Failed to launch player: ${e.message}")
     }

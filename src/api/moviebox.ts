@@ -235,6 +235,39 @@ export interface PreparedStream {
   stream_url: string
   subtitle_vtt_url: string | null
   transmux_url: string
+  /** True when stream_url points at a backend-transmuxed (≤720p) stream. */
+  is_transmuxed?: boolean
+  /** True when stream_url is an HLS (.m3u8) playlist. */
+  is_hls?: boolean
+}
+
+export interface PlayerPrefs {
+  quality: string
+  captions_enabled: boolean
+  caption_theme: string
+  caption_size: number
+  brightness: number
+  volume: number
+  speed: number
+  auto_next: boolean
+}
+
+export async function getPlayerPrefs(): Promise<PlayerPrefs> {
+  return invoke<PlayerPrefs>('get_player_prefs')
+}
+
+export async function savePlayerPrefs(prefs: PlayerPrefs): Promise<void> {
+  return invoke<void>('save_player_prefs', { prefs })
+}
+
+export interface PlayerState {
+  position_seconds: number
+  next_requested: boolean
+  ended: boolean
+}
+
+export async function getPlayerState(): Promise<PlayerState> {
+  return invoke<PlayerState>('get_player_state')
 }
 
 export async function prepareEmbeddedStream(req: {
@@ -287,6 +320,13 @@ export async function playMedia(req: {
   direct_url: string | null
   subtitle_url: string | null
   resume_seconds?: number | null
+  next_season?: number | null
+  next_episode?: number | null
+  auto_next?: boolean
+  caption_theme?: string
+  brightness?: number
+  volume?: number
+  quality?: string
 }): Promise<string> {
   return invoke<string>('play_media', { req })
 }

@@ -71,6 +71,10 @@ pub struct PreparedStream {
     pub stream_url: String,
     pub subtitle_vtt_url: Option<String>,
     pub transmux_url: String,
+    /// True when the primary url is the transmux endpoint (HEVC/DASH case).
+    pub is_transmuxed: bool,
+    /// True when the primary url ends in .m3u8.
+    pub is_hls: bool,
 }
 
 #[derive(Serialize)]
@@ -135,6 +139,20 @@ pub struct PlayRequest {
     pub direct_url: Option<String>,
     pub subtitle_url: Option<String>,
     pub resume_seconds: Option<u64>,
+    #[serde(default)]
+    pub next_season: Option<usize>,
+    #[serde(default)]
+    pub next_episode: Option<usize>,
+    #[serde(default)]
+    pub auto_next: Option<bool>,
+    #[serde(default)]
+    pub caption_theme: Option<String>,
+    #[serde(default)]
+    pub brightness: Option<f32>,
+    #[serde(default)]
+    pub volume: Option<f32>,
+    #[serde(default)]
+    pub quality: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -358,6 +376,14 @@ async fn play_media(
             "directSubtitleUrl": req.subtitle_url,
             "headers": flat_headers,
             "isLocal": is_local,
+            "resumeSeconds": req.resume_seconds,
+            "nextSeason": req.next_season,
+            "nextEpisode": req.next_episode,
+            "autoNext": req.auto_next,
+            "captionTheme": req.caption_theme,
+            "brightness": req.brightness,
+            "volume": req.volume,
+            "quality": req.quality,
         });
         let resp: serde_json::Value = handle
             .0
@@ -415,9 +441,22 @@ async fn play_media(
             None
         };
 
-        let player_kind = PlayerKind::parse(&req.player)
-            .or_else(|| player::detect().into_iter().next())
-            .ok_or_else(|| "No supported media player (mpv, vlc, iina) detected".to_string())?;
+        // External players other than mpv are no longer offered: VLC/IINA/MX
+        // and the old chooser all fall back to mpv (embedded is the default
+        // in the UI; mpv stays only as the desktop external fallback).
+        let player_kind = match PlayerKind::parse(&req.player) {
+            Some(PlayerKind::Vlc) | Some(PlayerKind::Iina) => PlayerKind::Mpv,
+            Some(kind) => kind,
+            None => match req.player.to_ascii_lowercase().as_str() {
+                "mx" | "chooser" => PlayerKind::Mpv,
+                // Unknown player name: only mpv is an acceptable fallback;
+                // never silently fall back to VLC/IINA.
+                _ => player::detect()
+                    .into_iter()
+                    .find(|k| *k == PlayerKind::Mpv)
+                    .ok_or_else(|| "No supported media player (mpv) detected".to_string())?,
+            },
+        };
 
         let mut cmd = player::command(
             player_kind,
@@ -1070,44 +1109,67 @@ async fn add_tv_playlist(url: String) -> Result<usize, String> {
     Ok(count)
 }
 
+/// Built-in player name for this target ("builtin" on Android, "embedded"
+/// on desktop).
+fn builtin_player_name() -> String {
+    #[cfg(target_os = "android")]
+    return "builtin".to_string();
+    #[cfg(not(target_os = "android"))]
+    return "embedded".to_string();
+}
+
+/// Map legacy external-player names (MX/VLC/IINA/chooser) to the built-in
+/// player; anything else passes through unchanged.
+fn normalize_default_player(value: &str) -> String {
+    match value.to_ascii_lowercase().as_str() {
+        "mx" | "vlc" | "iina" | "chooser" => builtin_player_name(),
+        _ => value.to_string(),
+    }
+}
+
 #[tauri::command]
 fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
     let cfg = config::load();
 
     #[cfg(target_os = "android")]
     let detected: Vec<String> = {
+        // Only the built-in player is offered now; the plugin is still
+        // queried, but its result is filtered down to "builtin".
         let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
         let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("detectPlayers", ());
-        res.ok()
+        let found: Vec<String> = res
+            .ok()
             .and_then(|v| v.get("players").and_then(|p| p.as_array()).cloned())
             .map(|arr| {
                 arr.into_iter()
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .filter(|s| s == "builtin")
                     .collect()
             })
-            .filter(|v: &Vec<String>| !v.is_empty())
-            .unwrap_or_else(|| vec!["chooser".into(), "builtin".into(), "mx".into(), "vlc".into()])
+            .unwrap_or_default();
+        if found.is_empty() {
+            vec!["builtin".to_string()]
+        } else {
+            found
+        }
     };
 
     #[cfg(not(target_os = "android"))]
     let detected: Vec<String> = {
         let _ = app;
-        player::detect()
-            .into_iter()
-            .map(|p| p.config_key().to_string())
-            .collect()
+        vec!["embedded".to_string(), "mpv".to_string()]
     };
 
     let dl_dir = moviebox_tui::service::resolve_download_dir(
         cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
     );
-    #[cfg(target_os = "android")]
-    let fallback_player = "builtin".to_string();
-    #[cfg(not(target_os = "android"))]
-    let fallback_player = detected.first().cloned().unwrap_or_else(|| "mpv".to_string());
+    let fallback_player = builtin_player_name();
 
     Ok(UiSettings {
-        default_player: cfg.default_player.unwrap_or(fallback_player),
+        default_player: cfg
+            .default_player
+            .map(|p| normalize_default_player(&p))
+            .unwrap_or(fallback_player),
         active_provider: cfg.active_provider.cache_key().to_string(),
         download_dir: dl_dir.to_string_lossy().into_owned(),
         detected_players: detected,
@@ -1124,7 +1186,7 @@ fn save_settings(
     download_dir: Option<String>,
 ) -> Result<(), String> {
     let mut cfg: Config = config::load();
-    cfg.default_player = Some(default_player);
+    cfg.default_player = Some(normalize_default_player(&default_player));
     if let Some(kind) = ProviderKind::parse(&active_provider) {
         cfg.active_provider = kind;
     }
@@ -1245,9 +1307,11 @@ async fn prepare_embedded_stream(
     }
 
     Ok(PreparedStream {
-        stream_url: primary_url,
+        stream_url: primary_url.clone(),
         subtitle_vtt_url,
-        transmux_url,
+        transmux_url: transmux_url.clone(),
+        is_transmuxed: primary_url == transmux_url,
+        is_hls: primary_url.to_ascii_lowercase().ends_with(".m3u8"),
     })
 }
 
@@ -1279,6 +1343,107 @@ fn save_watch_progress(
         hist.save();
     }
     Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayerPrefs {
+    pub player_quality: String,
+    pub captions_enabled: bool,
+    pub caption_theme: String,
+    pub caption_size: u32,
+    pub player_brightness: f32,
+    pub player_volume: f32,
+    pub playback_speed: f32,
+    pub auto_next: bool,
+}
+
+impl Default for PlayerPrefs {
+    fn default() -> Self {
+        Self {
+            player_quality: "auto".to_string(),
+            captions_enabled: true,
+            caption_theme: "default".to_string(),
+            caption_size: 100,
+            player_brightness: 1.0,
+            player_volume: 1.0,
+            playback_speed: 1.0,
+            auto_next: true,
+        }
+    }
+}
+
+#[tauri::command]
+fn get_player_prefs() -> Result<PlayerPrefs, String> {
+    let cfg = config::load();
+    Ok(PlayerPrefs {
+        player_quality: cfg.player_quality,
+        captions_enabled: cfg.captions_enabled,
+        caption_theme: cfg.caption_theme,
+        caption_size: cfg.caption_size,
+        player_brightness: cfg.player_brightness,
+        player_volume: cfg.player_volume,
+        playback_speed: cfg.playback_speed,
+        auto_next: cfg.auto_next,
+    })
+}
+
+#[tauri::command]
+fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
+    let mut cfg = config::load();
+    cfg.player_quality = prefs.player_quality;
+    cfg.captions_enabled = prefs.captions_enabled;
+    cfg.caption_theme = prefs.caption_theme;
+    cfg.caption_size = prefs.caption_size;
+    cfg.player_brightness = prefs.player_brightness;
+    cfg.player_volume = prefs.player_volume;
+    cfg.playback_speed = prefs.playback_speed;
+    cfg.auto_next = prefs.auto_next;
+    config::save(&cfg);
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct PlayerState {
+    pub position_seconds: u64,
+    pub next_requested: bool,
+    pub ended: bool,
+}
+
+#[tauri::command]
+fn get_player_state(app: tauri::AppHandle) -> PlayerState {
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+        let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("getPlayerState", ());
+        match res {
+            Ok(v) => PlayerState {
+                position_seconds: v
+                    .get("positionSeconds")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                next_requested: v
+                    .get("nextRequested")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                ended: v.get("ended").and_then(|x| x.as_bool()).unwrap_or(false),
+            },
+            Err(_) => PlayerState {
+                position_seconds: 0,
+                next_requested: false,
+                ended: false,
+            },
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        PlayerState {
+            position_seconds: 0,
+            next_requested: false,
+            ended: false,
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -1361,6 +1526,9 @@ pub fn run() {
             add_tv_playlist,
             get_settings,
             save_settings,
+            get_player_prefs,
+            save_player_prefs,
+            get_player_state,
             app_update::check_app_update,
             app_update::download_app_update,
             app_update::install_app_update,

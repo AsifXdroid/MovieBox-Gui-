@@ -45,6 +45,8 @@ import {
   getHomepageCatalog,
   getLiveChannels,
   getMediaDetails,
+  getPlayerPrefs,
+  getPlayerState,
   getSettings,
   installAppUpdate,
   isTauriRuntime,
@@ -55,11 +57,16 @@ import {
   openInstallSettings,
   pauseDownload,
   playMedia,
+  PlayerPrefs,
+  PreparedStream,
+  prepareEmbeddedStream,
   ProviderKind,
   Release,
   retryDownload,
+  savePlayerPrefs,
   saveSettings,
   saveUpdateSettings,
+  saveWatchProgress,
   searchMedia,
   startDownload,
   SubtitleOption,
@@ -71,6 +78,7 @@ import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
 import { AppUpdateCard } from './components/AppUpdate'
+import { VideoPlayer } from './components/VideoPlayer'
 
 type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
 type BrowseFilter = 'all' | 'movie' | 'series' | 'favorites' | 'live'
@@ -105,20 +113,26 @@ function mockToCatalog(): CatalogItem[] {
 function formatPlayerName(id: string): string {
   switch (id.toLowerCase()) {
     case 'builtin':
-      return 'Built-in'
-    case 'mx':
-      return 'MX Player'
-    case 'vlc':
-      return 'VLC'
+    case 'embedded':
+      return 'Built-in player'
     case 'mpv':
-      return 'MPV'
-    case 'iina':
-      return 'IINA'
-    case 'chooser':
-      return 'Ask'
+      return 'MPV (external fallback)'
     default:
       return id.toUpperCase()
   }
+}
+
+// Defaults for the embedded player prefs (Batch 2). Persisted via the
+// backend get_player_prefs / save_player_prefs commands when available.
+const DEFAULT_PLAYER_PREFS: PlayerPrefs = {
+  quality: 'Auto',
+  captions_enabled: true,
+  caption_theme: 'default',
+  caption_size: 100,
+  brightness: 100,
+  volume: 80,
+  speed: 1,
+  auto_next: true,
 }
 
 export default function App() {
@@ -168,12 +182,33 @@ export default function App() {
   const [downloads, setDownloads] = useState<UiDownloadItem[]>([])
   const [localLibrary, setLocalLibrary] = useState<LocalMediaFile[]>([])
   const [libFilter, setLibFilter] = useState<'all' | 'Movie' | 'Series'>('all')
-  const [player, setPlayer] = useState(isAndroid ? 'builtin' : 'mpv')
+  const [player, setPlayer] = useState(isAndroid ? 'builtin' : 'embedded')
   const [detectedPlayers, setDetectedPlayers] = useState<string[]>(
-    isAndroid ? ['builtin', 'chooser', 'mx', 'vlc'] : ['mpv', 'vlc']
+    isAndroid ? ['builtin'] : ['embedded', 'mpv']
   )
   const [downloadDir, setDownloadDir] = useState('~/Downloads/MovieBox-TUI')
   const [toast, setToast] = useState<string | null>(null)
+
+  // Embedded desktop player (Batch 2) + Android next-episode bridge.
+  const [embeddedStream, setEmbeddedStream] = useState<PreparedStream | null>(null)
+  const [embeddedOpen, setEmbeddedOpen] = useState(false)
+  const [embeddedResumeSeconds, setEmbeddedResumeSeconds] = useState<number | undefined>(undefined)
+  const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs>(DEFAULT_PLAYER_PREFS)
+  const [androidPlaying, setAndroidPlaying] = useState(false)
+  // Episode the Android player is currently playing, for progress saves.
+  const androidTrackRef = useRef<{
+    provider: string
+    subjectId: string
+    season: number
+    episode: number
+    duration: number
+  } | null>(null)
+  const androidLastSavedRef = useRef(0)
+  // Current position inside the embedded player, for quality-switch re-prepare.
+  const embeddedTimeRef = useRef(0)
+  // Latest handlePlayNextEpisode for the Android polling effect (assigned
+  // below the function definition to avoid a use-before-declaration).
+  const handlePlayNextEpisodeRef = useRef<(() => Promise<void>) | null>(null)
 
   // In-app updates (Android first; see src/components/AppUpdate.tsx).
   // Preview mode (no Tauri runtime) never checks — it just toasts.
@@ -202,13 +237,26 @@ export default function App() {
     }
     getSettings()
       .then((s) => {
-        setPlayer(s.default_player || (isAndroid ? 'builtin' : 'mpv'))
-        if (s.detected_players.length > 0) setDetectedPlayers(s.detected_players)
+        // Only the built-in player (and MPV as the desktop fallback) exist
+        // now — normalize any legacy stored value (mx/vlc/iina/chooser).
+        const allowed = isAndroid ? ['builtin'] : ['embedded', 'mpv']
+        setPlayer(
+          allowed.includes(s.default_player)
+            ? s.default_player
+            : isAndroid
+              ? 'builtin'
+              : 'embedded',
+        )
+        const filtered = (s.detected_players ?? []).filter((p) => allowed.includes(p))
+        setDetectedPlayers(filtered.length > 0 ? filtered : allowed)
         setDownloadDir(s.download_dir)
         if (s.active_provider) setProvider(s.active_provider as ProviderKind)
         setAutoUpdate(s.auto_update ?? true)
         setUpdateLastChecked(s.last_update_check ?? 0)
       })
+      .catch(() => {})
+    getPlayerPrefs()
+      .then(setPlayerPrefs)
       .catch(() => {})
     getFavorites()
       .then(setFavorites)
@@ -217,6 +265,46 @@ export default function App() {
       .then(setHistoryItems)
       .catch(() => {})
   }, [inTauri])
+
+  // Android built-in player bridge: while the external player is running,
+  // poll the backend every 2s. next_requested starts the next episode,
+  // ended stops polling, and position updates save watch progress (at most
+  // once per 10s of playback). Polling stops when the detail view closes.
+  useEffect(() => {
+    if (!androidPlaying || !selectedCatalog) return
+    const timer = setInterval(() => {
+      getPlayerState()
+        .then((st) => {
+          if (st.next_requested) {
+            setAndroidPlaying(false)
+            handlePlayNextEpisodeRef.current?.()
+          } else if (st.ended) {
+            setAndroidPlaying(false)
+          } else if (st.position_seconds > 0) {
+            const track = androidTrackRef.current
+            if (!track) return
+            if (st.position_seconds - androidLastSavedRef.current >= 10) {
+              androidLastSavedRef.current = st.position_seconds
+              saveWatchProgress(
+                track.provider,
+                track.subjectId,
+                track.season,
+                track.episode,
+                st.position_seconds,
+                track.duration,
+              ).catch(() => {})
+            }
+          }
+        })
+        .catch(() => {})
+    }, 2000)
+    return () => clearInterval(timer)
+  }, [androidPlaying, selectedCatalog])
+
+  // Never leave the Android bridge running after the detail view closes.
+  useEffect(() => {
+    if (!selectedCatalog) setAndroidPlaying(false)
+  }, [selectedCatalog])
 
   // Auto-check for app updates once on open (Android only, auto-update on).
   // Throttled to once every 6h by the backend unless forced from Settings.
@@ -436,6 +524,37 @@ export default function App() {
     loadStreams(details.id.provider, details.id.value, se, ep, siblings)
   }
 
+  // Next episode in the flat season/episode list (reused by handlePlayNextEpisode).
+  const getNextEpisode = (se?: number, ep?: number) => {
+    const curSe = se ?? selectedSeason
+    const curEp = ep ?? selectedEpisode
+    const flat: { se: number; ep: number }[] = []
+    for (const s of activeSeasons) {
+      for (const e of s.episodes) flat.push({ se: s.number, ep: e.number })
+    }
+    const idx = flat.findIndex((x) => x.se === curSe && x.ep === curEp)
+    return idx >= 0 && idx < flat.length - 1 ? flat[idx + 1] : null
+  }
+
+  const formatNextLabel = () => {
+    const n = getNextEpisode()
+    return n ? `S${String(n.se).padStart(2, '0')}E${String(n.ep).padStart(2, '0')}` : ''
+  }
+
+  // Resume position from history: only when past a minute and not nearly done.
+  const computeResumeSeconds = (
+    prov: string,
+    id: string,
+    se: number,
+    ep: number,
+  ): number | undefined => {
+    const hit = historyItems.find(
+      (h) => h.provider === prov && h.subject_id === id && h.season === se && h.episode === ep,
+    )
+    if (hit && hit.progress_seconds > 60 && hit.percent < 90) return hit.progress_seconds
+    return undefined
+  }
+
   const handlePlay = async (releaseOverride?: Release | null) => {
     let rel = releaseOverride ?? selectedRelease
     if (!details && !selectedCatalog) return
@@ -465,7 +584,10 @@ export default function App() {
         showToast('No playable stream sources available')
         return
       }
-      const msg = await playMedia({
+      const isSeries = item?.media_type === 'series' || (item?.seasons?.length ?? 0) > 0
+      const next = isSeries ? getNextEpisode() : null
+      const resumeSeconds = computeResumeSeconds(prov, id, selectedSeason, selectedEpisode)
+      const req = {
         player,
         provider: prov,
         subject_id: id,
@@ -478,8 +600,53 @@ export default function App() {
         release: rel,
         direct_url: null,
         subtitle_url: activeSub?.url ?? null,
+        resume_seconds: resumeSeconds ?? null,
+        next_season: next?.se ?? null,
+        next_episode: next?.ep ?? null,
+        auto_next: playerPrefs.auto_next,
+        caption_theme: playerPrefs.caption_theme,
+        brightness: playerPrefs.brightness,
+        volume: playerPrefs.volume,
+        quality: playerPrefs.quality,
+      }
+
+      // Desktop embedded player: prepare in-app instead of launching externally.
+      if (!isAndroid && player === 'embedded' && inTauri) {
+        try {
+          const prepared = await prepareEmbeddedStream(req)
+          setEmbeddedStream(prepared)
+          setEmbeddedResumeSeconds(resumeSeconds)
+          embeddedTimeRef.current = 0
+          setEmbeddedOpen(true)
+          return
+        } catch (e) {
+          showToast(`${String(e)} — falling back to MPV`)
+        }
+      }
+
+      const msg = await playMedia({
+        ...req,
+        player: !isAndroid && player === 'embedded' ? 'mpv' : player,
       })
       showToast(msg)
+      if (isAndroid && player === 'builtin') {
+        const hit = historyItems.find(
+          (h) =>
+            h.provider === prov &&
+            h.subject_id === id &&
+            h.season === selectedSeason &&
+            h.episode === selectedEpisode,
+        )
+        androidTrackRef.current = {
+          provider: prov,
+          subjectId: id,
+          season: selectedSeason,
+          episode: selectedEpisode,
+          duration: hit?.duration_seconds ?? 0,
+        }
+        androidLastSavedRef.current = 0
+        setAndroidPlaying(true)
+      }
     } catch (e) {
       showToast(String(e))
     } finally {
@@ -489,14 +656,7 @@ export default function App() {
 
   const handlePlayNextEpisode = async () => {
     if (!details || activeSeasons.length === 0) return
-    const flat: { se: number; ep: number }[] = []
-    for (const s of activeSeasons) {
-      for (const e of s.episodes) {
-        flat.push({ se: s.number, ep: e.number })
-      }
-    }
-    const idx = flat.findIndex((x) => x.se === selectedSeason && x.ep === selectedEpisode)
-    const next = idx >= 0 && idx < flat.length - 1 ? flat[idx + 1] : null
+    const next = getNextEpisode()
     if (!next) return
 
     setSelectedSeason(next.se)
@@ -515,7 +675,8 @@ export default function App() {
         showToast(`No streams found for S${next.se}E${next.ep}`)
         return
       }
-      const msg = await playMedia({
+      const following = getNextEpisode(next.se, next.ep)
+      const req = {
         player,
         provider: details.id.provider,
         subject_id: details.id.value,
@@ -528,8 +689,101 @@ export default function App() {
         release: nextRel,
         direct_url: null,
         subtitle_url: nextSub?.url ?? null,
+        resume_seconds: null,
+        next_season: following?.se ?? null,
+        next_episode: following?.ep ?? null,
+        auto_next: playerPrefs.auto_next,
+        caption_theme: playerPrefs.caption_theme,
+        brightness: playerPrefs.brightness,
+        volume: playerPrefs.volume,
+        quality: playerPrefs.quality,
+      }
+      // Desktop: stay inside the embedded player for the next episode.
+      if (!isAndroid && player === 'embedded' && inTauri) {
+        try {
+          const prepared = await prepareEmbeddedStream(req)
+          setEmbeddedStream(prepared)
+          setEmbeddedResumeSeconds(undefined)
+          embeddedTimeRef.current = 0
+          setEmbeddedOpen(true)
+          return
+        } catch (e) {
+          showToast(`${String(e)} — falling back to MPV`)
+        }
+      }
+      const msg = await playMedia({
+        ...req,
+        player: !isAndroid && player === 'embedded' ? 'mpv' : player,
       })
       showToast(msg)
+      if (isAndroid && player === 'builtin') {
+        androidTrackRef.current = {
+          provider: details.id.provider,
+          subjectId: details.id.value,
+          season: next.se,
+          episode: next.ep,
+          duration: 0,
+        }
+        androidLastSavedRef.current = 0
+        setAndroidPlaying(true)
+      }
+    } catch (e) {
+      showToast(String(e))
+    } finally {
+      setLaunchingPlayer(false)
+    }
+  }
+
+  useEffect(() => {
+    handlePlayNextEpisodeRef.current = handlePlayNextEpisode
+  })
+
+  // Embedded player: persist prefs changes and watch progress.
+  const handlePlayerPrefsChange = (p: PlayerPrefs) => {
+    setPlayerPrefs(p)
+    savePlayerPrefs(p).catch(() => {})
+  }
+
+  const handleEmbeddedProgress = (pos: number, dur: number) => {
+    if (!details) return
+    embeddedTimeRef.current = pos
+    saveWatchProgress(
+      details.id.provider,
+      details.id.value,
+      selectedSeason,
+      selectedEpisode,
+      pos,
+      dur,
+    ).catch(() => {})
+  }
+
+  // Embedded player quality switch: re-prepare with the chosen release at
+  // the video's current position (tracked via onProgress).
+  const handleSelectReleaseForPlayer = async (r: Release) => {
+    if (!details) return
+    if (r.filename === selectedRelease?.filename) return
+    setSelectedRelease(r)
+    setLaunchingPlayer(true)
+    try {
+      const at = Math.floor(embeddedTimeRef.current)
+      const prepared = await prepareEmbeddedStream({
+        player,
+        provider: details.id.provider,
+        subject_id: details.id.value,
+        title: details.title,
+        cover_url: details.poster_url,
+        media_type: details.media_type,
+        year: details.year,
+        season: selectedSeason,
+        episode: selectedEpisode,
+        release: r,
+        direct_url: null,
+        subtitle_url: selectedSubtitle?.url ?? null,
+        resume_seconds: at > 0 ? at : null,
+      })
+      setEmbeddedStream(prepared)
+      // Silent seek on stream change — the player only prompts on first open.
+      setEmbeddedResumeSeconds(at > 0 ? at : undefined)
     } catch (e) {
       showToast(String(e))
     } finally {
@@ -2016,19 +2270,16 @@ export default function App() {
                     <div className="flex items-center gap-3">
                       <MonitorPlay className="w-4 h-4 text-[#8A8F98] shrink-0" />
                       <div>
-                        <p className="text-xs font-medium text-white">External Media Player</p>
+                        <p className="text-xs font-medium text-white">Media Player</p>
                         <p className="text-[11px] text-[#8A8F98]">
-                          Detected:{' '}
-                          {detectedPlayers.length > 0
-                            ? detectedPlayers.map(formatPlayerName).join(', ')
-                            : formatPlayerName(player)}
+                          Built-in player; MPV is the desktop fallback only
                         </p>
                       </div>
                     </div>
                     <div className="flex flex-wrap gap-1 bg-black/30 p-1 rounded-2xl sm:rounded-full border border-white/[0.08] self-start sm:self-auto max-w-full">
                       {(isAndroid
-                        ? (['builtin', 'chooser', 'mx', 'vlc', 'mpv'] as const)
-                        : (['mpv', 'vlc', 'iina'] as const)
+                        ? (['builtin'] as const)
+                        : (['embedded', 'mpv'] as const)
                       ).map((p) => (
                         <button
                           key={p}
@@ -2476,6 +2727,26 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {/* Embedded desktop player */}
+      {embeddedOpen && embeddedStream && (
+        <VideoPlayer
+          stream={embeddedStream}
+          title={details?.title ?? selectedCatalog?.title ?? 'Media'}
+          isSeries={details?.media_type === 'series' || (details?.seasons?.length ?? 0) > 0}
+          hasNext={getNextEpisode() !== null}
+          nextLabel={formatNextLabel()}
+          releases={releases}
+          selectedRelease={selectedRelease}
+          onSelectRelease={handleSelectReleaseForPlayer}
+          onNextEpisode={handlePlayNextEpisode}
+          onClose={() => setEmbeddedOpen(false)}
+          onProgress={handleEmbeddedProgress}
+          prefs={playerPrefs}
+          onPrefsChange={handlePlayerPrefsChange}
+          resumeSeconds={embeddedResumeSeconds}
+        />
+      )}
     </div>
   )
 }
