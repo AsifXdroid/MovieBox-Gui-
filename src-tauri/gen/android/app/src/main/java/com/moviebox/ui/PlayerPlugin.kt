@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -25,6 +26,11 @@ class LaunchPlayerArgs {
   var directSubtitleUrl: String? = null
   var headers: List<String> = emptyList()
   var isLocal: Boolean = false
+}
+
+@InvokeArg
+class InstallUpdateArgs {
+  var apkPath: String = ""
 }
 
 private data class DetectedPlayerOption(
@@ -145,7 +151,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       args.url
     }
     val chosenSub = if (!args.isLocal && !args.directSubtitleUrl.isNullOrBlank()) {
-      args.directSubtitleUrl
+      args.directSubtitleUrl!!
     } else {
       args.subtitleUrl
     }
@@ -278,6 +284,83 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       }
     } catch (e: Exception) {
       invoke.reject("Failed to launch player: ${e.message}")
+    }
+  }
+
+  // --- In-app updates (Android) -------------------------------------------
+  // Android cannot install silently. installUpdate only opens the system
+  // package installer for a downloaded APK (FileProvider URI). The user
+  // must tap Install there, and the APK must be signed with the SAME key
+  // as the installed app or Android refuses the install.
+  //
+  // Requires android.permission.REQUEST_INSTALL_PACKAGES (AndroidManifest)
+  // and the FileProvider already declared there.
+
+  @Command
+  fun installUpdate(invoke: Invoke) {
+    val args = invoke.parseArgs(InstallUpdateArgs::class.java)
+    if (args.apkPath.isBlank()) {
+      invoke.reject("Empty APK path")
+      return
+    }
+    val apk = File(args.apkPath)
+    if (!apk.exists() || !apkPathEndsWithApk(args.apkPath)) {
+      invoke.reject("Downloaded APK not found")
+      return
+    }
+    // Android 8+: the app must be allowed to install unknown apps.
+    // Do NOT fail silently — tell the frontend so it can offer to open
+    // the system settings page (openInstallSettings below).
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+      !activity.packageManager.canRequestPackageInstalls()
+    ) {
+      val res = JSObject()
+      res.put("status", "needs_permission")
+      res.put(
+        "message",
+        "Allow MovieBox to install apps first: Settings > Install unknown apps",
+      )
+      invoke.resolve(res)
+      return
+    }
+    try {
+      val apkUri = FileProvider.getUriForFile(
+        activity,
+        "${activity.packageName}.fileprovider",
+        apk,
+      )
+      val intent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(apkUri, "application/vnd.android.package-archive")
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      activity.startActivity(intent)
+      val res = JSObject()
+      res.put("status", "launched")
+      res.put("message", "Installer opened — tap Install to update")
+      invoke.resolve(res)
+    } catch (e: Exception) {
+      invoke.reject("Failed to launch installer: ${e.message}")
+    }
+  }
+
+  private fun apkPathEndsWithApk(path: String): Boolean {
+    return path.lowercase().endsWith(".apk")
+  }
+
+  @Command
+  fun openInstallSettings(invoke: Invoke) {
+    try {
+      val intent = Intent(
+        Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+        Uri.parse("package:${activity.packageName}"),
+      ).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      activity.startActivity(intent)
+      invoke.resolve(JSObject())
+    } catch (e: Exception) {
+      invoke.reject("Failed to open install settings: ${e.message}")
     }
   }
 }
