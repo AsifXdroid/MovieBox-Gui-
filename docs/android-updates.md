@@ -63,6 +63,11 @@ Without these secrets the workflow still builds, but only a **debug
 published to a Release and the in-app updater will never offer it,
 because a debug APK cannot update a release install.
 
+> PKCS12 note: the keystore is PKCS12, which uses ONE password for
+> both the store and the key — keytool ignores a separate key
+> password. So set `ANDROID_KEY_PASSWORD` to the SAME value as
+> `ANDROID_KEYSTORE_PASSWORD`.
+
 > Note: the workflow file itself could not be pushed by the Muse
 > GitHub App (GitHub returns 403 for `.github/workflows/` from an App
 > token). Add `.github/workflows/android-release.yml` once via the
