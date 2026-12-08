@@ -44,7 +44,6 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/android-release.yml'
-  push:
     tags:
       - 'v*'
   workflow_dispatch:
