@@ -1164,6 +1164,112 @@ class PlayerActivity : AppCompatActivity() {
     val userAgent = headersMap.entries.firstOrNull { it.key.equals("user-agent", true) }?.value
       ?: "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 
+    errorText = TextView(this).apply {
+      setTextColor(Color.WHITE)
+      textSize = 13f
+      gravity = Gravity.CENTER
+      setPadding(0, 0, 0, dp(14))
+    }
+
+    val btnRow = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER
+    }
+
+    val retryBtn = TextView(this).apply {
+      text = "Retry"
+      setTextColor(0xFF08090A.toInt())
+      textSize = 12f
+      typeface = Typeface.DEFAULT_BOLD
+      background = pillDrawable(Color.WHITE, Color.WHITE)
+      setPadding(dp(16), dp(8), dp(16), dp(8))
+      setOnClickListener {
+        errorBox.visibility = View.GONE
+        exoPlayer?.prepare()
+        exoPlayer?.play()
+      }
+    }
+
+    val fallbackBtn = TextView(this).apply {
+      text = "Open in MX / VLC"
+      setTextColor(Color.WHITE)
+      textSize = 12f
+      typeface = Typeface.DEFAULT_BOLD
+      background = pillDrawable(0x33FFFFFF)
+      setPadding(dp(16), dp(8), dp(16), dp(8))
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      ).apply { marginStart = dp(10) }
+      setOnClickListener { openInExternalChooser() }
+    }
+
+    btnRow.addView(retryBtn)
+    btnRow.addView(fallbackBtn)
+    errorBox.addView(errorText)
+    errorBox.addView(btnRow)
+    root.addView(errorBox)
+
+    setContentView(root)
+  }
+
+  private fun hideSystemBars() {
+    val controller = WindowInsetsControllerCompat(window, window.decorView)
+    controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+    controller.hide(WindowInsetsCompat.Type.systemBars())
+  }
+
+  private fun buildHeaderMap(): Pair<String, Map<String, String>> {
+    // Non-Mozilla default UA avoids HTTP 428 anti-browser checks on MovieBox resource CDNs
+    var userAgent = "ExoPlayer/1.5.1 (Linux; Android 14)"
+    val map = LinkedHashMap<String, String>()
+    var i = 0
+    while (i + 1 < headerPairs.size) {
+      val k = headerPairs[i]
+      val v = headerPairs[i + 1]
+      if (k.equals("user-agent", ignoreCase = true)) {
+        userAgent = v
+      } else {
+        map[k] = v
+      }
+      i += 2
+    }
+    return userAgent to map
+  }
+
+  private fun buildMediaItem(url: String): MediaItem {
+    val mediaUri = if (isLocal) {
+      FileProvider.getUriForFile(this, "${packageName}.fileprovider", File(url))
+    } else {
+      Uri.parse(url)
+    }
+
+    val itemBuilder = MediaItem.Builder().setUri(mediaUri)
+    val cleanUrl = url.substringBefore('?').lowercase()
+    when {
+      cleanUrl.endsWith(".mpd") -> itemBuilder.setMimeType(MimeTypes.APPLICATION_MPD)
+      cleanUrl.endsWith(".m3u8") -> itemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
+    }
+
+    subtitleUrl?.let { sub ->
+      val subLower = sub.substringBefore('?').lowercase()
+      val subMime = if (subLower.endsWith(".srt")) MimeTypes.APPLICATION_SUBRIP else MimeTypes.TEXT_VTT
+      val subConfig = MediaItem.SubtitleConfiguration.Builder(Uri.parse(sub))
+        .setMimeType(subMime)
+        .setLanguage("en")
+        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+        .build()
+      itemBuilder.setSubtitleConfigurations(listOf(subConfig))
+    }
+
+    return itemBuilder.build()
+  }
+
+  private fun initializePlayer() {
+    if (exoPlayer != null || streamUrl.isBlank()) return
+
+    val (userAgent, headerMap) = buildHeaderMap()
+
     val httpFactory = DefaultHttpDataSource.Factory()
       .setUserAgent(userAgent)
       .setAllowCrossProtocolRedirects(true)
