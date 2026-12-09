@@ -22,7 +22,7 @@ use moviebox_tui::providers::tv::{Channel, M3UParser};
 use moviebox_tui::providers::ReleaseProvider;
 use moviebox_tui::service::MovieBoxService;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Manager, State};
 use tokio::sync::Mutex;
 
 #[cfg(target_os = "android")]
@@ -496,7 +496,7 @@ async fn play_media(
             .map_err(|e| format!("Failed to launch Android player: {e}"))?;
         let launch_msg = resp
             .get("message")
-            .and_then(|v| v.as_str())
+            .and_then(|v: &serde_json::Value| v.as_str())
             .unwrap_or("Opened in Android player")
             .to_string();
 
@@ -1532,10 +1532,10 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
         let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("detectPlayers", ());
         let found: Vec<String> = res
             .ok()
-            .and_then(|v| v.get("players").and_then(|p| p.as_array()).cloned())
-            .map(|arr| {
+            .and_then(|v: serde_json::Value| v.get("players").and_then(|p: &serde_json::Value| p.as_array()).cloned())
+            .map(|arr: Vec<serde_json::Value>| {
                 arr.into_iter()
-                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .filter_map(|x: serde_json::Value| x.as_str().map(|s: &str| s.to_string()))
                     .filter(|s| s == "builtin")
                     .collect()
             })
@@ -1753,17 +1753,17 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
             Ok(v) => PlayerState {
                 position_seconds: v
                     .get("positionSeconds")
-                    .and_then(|x| x.as_u64())
+                    .and_then(|x: &serde_json::Value| x.as_u64())
                     .unwrap_or(0),
                 next_requested: v
                     .get("nextRequested")
-                    .and_then(|x| x.as_bool())
+                    .and_then(|x: &serde_json::Value| x.as_bool())
                     .unwrap_or(false),
                 prev_requested: v
                     .get("prevRequested")
-                    .and_then(|x| x.as_bool())
+                    .and_then(|x: &serde_json::Value| x.as_bool())
                     .unwrap_or(false),
-                ended: v.get("ended").and_then(|x| x.as_bool()).unwrap_or(false),
+                ended: v.get("ended").and_then(|x: &serde_json::Value| x.as_bool()).unwrap_or(false),
             },
             Err(_) => PlayerState {
                 position_seconds: 0,
@@ -1842,7 +1842,7 @@ pub fn run() {
             #[cfg(target_os = "android")]
             {
                 if let Ok(data_dir) = app.path().app_data_dir() {
-                    let _ = std::fs::create_dir_all(&data_dir);
+                    let _ = std::fs::create_dir_all::<&PathBuf>(&data_dir);
                     let cfg_dir = data_dir.join("config");
                     let dl_dir = data_dir.join("downloads");
                     let _ = std::fs::create_dir_all(&cfg_dir);
