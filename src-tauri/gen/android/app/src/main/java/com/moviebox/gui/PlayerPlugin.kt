@@ -19,25 +19,23 @@ import java.io.File
 class LaunchPlayerArgs {
   var url: String = ""
   var directUrl: String? = null
-  var title: String = "MovieBox"
-  var player: String = "chooser"
+  var title: String? = "MovieBox"
+  var player: String? = "builtin"
   var subtitleUrl: String? = null
   var directSubtitleUrl: String? = null
-  var headers: List<String> = emptyList()
-  var isLocal: Boolean = false
-  var resumeSeconds: Long = 0
+  var headers: List<String>? = null
+  var isLocal: Boolean? = false
+  var resumeSeconds: Long? = null
   var nextSeason: Int? = null
   var nextEpisode: Int? = null
-  var autoNext: Boolean = true
-  var captionTheme: String = "default"
-  var brightness: Float = -1f
-  var volume: Float = -1f
-  var quality: String = "auto"
-}
-
-@InvokeArg
-class InstallUpdateArgs {
-  var apkPath: String = ""
+  var prevSeason: Int? = null
+  var prevEpisode: Int? = null
+  var autoNext: Boolean? = null
+  var captionTheme: String? = null
+  var brightness: Float? = null
+  var volume: Float? = null
+  var quality: String? = null
+  var qualityOptions: String? = null
 }
 
 @InvokeArg
@@ -158,64 +156,72 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     val ret = JSObject()
     ret.put("positionSeconds", PlayerActivity.lastPositionSeconds)
     ret.put("nextRequested", PlayerActivity.nextRequested)
+    ret.put("prevRequested", PlayerActivity.prevRequested)
     ret.put("ended", PlayerActivity.ended)
     invoke.resolve(ret)
   }
 
   private fun launchBuiltinPlayer(args: LaunchPlayerArgs) {
-    val chosenUrl = if (!args.isLocal && !args.directUrl.isNullOrBlank()) {
+    val isLocal = args.isLocal ?: false
+    val chosenUrl = if (!isLocal && !args.directUrl.isNullOrBlank()) {
       args.directUrl!!
     } else {
       args.url
     }
-    val chosenSub = if (!args.isLocal && !args.directSubtitleUrl.isNullOrBlank()) {
+    val chosenSub = if (!isLocal && !args.directSubtitleUrl.isNullOrBlank()) {
       args.directSubtitleUrl!!
     } else {
       args.subtitleUrl
     }
+    val headerList = args.headers ?: emptyList()
     val intent = Intent(activity, PlayerActivity::class.java).apply {
       putExtra(PlayerActivity.EXTRA_URL, chosenUrl)
       putExtra(PlayerActivity.EXTRA_PROXY_URL, args.url)
-      putExtra(PlayerActivity.EXTRA_TITLE, args.title)
+      putExtra(PlayerActivity.EXTRA_TITLE, args.title ?: "MovieBox")
       putExtra(PlayerActivity.EXTRA_SUBTITLE_URL, chosenSub)
-      putStringArrayListExtra(PlayerActivity.EXTRA_HEADERS, ArrayList(args.headers))
-      putExtra(PlayerActivity.EXTRA_IS_LOCAL, args.isLocal)
-      putExtra(PlayerActivity.EXTRA_RESUME_SECONDS, args.resumeSeconds)
+      putStringArrayListExtra(PlayerActivity.EXTRA_HEADERS, ArrayList(headerList))
+      putExtra(PlayerActivity.EXTRA_IS_LOCAL, isLocal)
+      putExtra(PlayerActivity.EXTRA_RESUME_SECONDS, args.resumeSeconds ?: 0L)
       putExtra(PlayerActivity.EXTRA_NEXT_SEASON, args.nextSeason ?: -1)
       putExtra(PlayerActivity.EXTRA_NEXT_EPISODE, args.nextEpisode ?: -1)
-      putExtra(PlayerActivity.EXTRA_AUTO_NEXT, args.autoNext)
-      putExtra(PlayerActivity.EXTRA_CAPTION_THEME, args.captionTheme)
-      putExtra(PlayerActivity.EXTRA_BRIGHTNESS, args.brightness)
-      putExtra(PlayerActivity.EXTRA_VOLUME, args.volume)
-      putExtra(PlayerActivity.EXTRA_QUALITY, args.quality)
+      putExtra(PlayerActivity.EXTRA_PREV_SEASON, args.prevSeason ?: -1)
+      putExtra(PlayerActivity.EXTRA_PREV_EPISODE, args.prevEpisode ?: -1)
+      putExtra(PlayerActivity.EXTRA_AUTO_NEXT, args.autoNext ?: true)
+      putExtra(PlayerActivity.EXTRA_CAPTION_THEME, args.captionTheme ?: "default")
+      putExtra(PlayerActivity.EXTRA_BRIGHTNESS, args.brightness ?: -1f)
+      putExtra(PlayerActivity.EXTRA_VOLUME, args.volume ?: -1f)
+      putExtra(PlayerActivity.EXTRA_QUALITY, args.quality ?: "auto")
+      putExtra(PlayerActivity.EXTRA_QUALITY_OPTIONS, args.qualityOptions)
     }
     activity.startActivity(intent)
   }
 
   private fun buildPlaybackIntent(args: LaunchPlayerArgs, targetPkg: String?, useDirectUrl: Boolean): Intent {
+    val isLocal = args.isLocal ?: false
     val chosenUrl = if (useDirectUrl && !args.directUrl.isNullOrBlank()) {
       args.directUrl!!
     } else {
       args.url
     }
 
-    val mediaUri: Uri = if (args.isLocal) {
+    val mediaUri: Uri = if (isLocal) {
       val file = File(chosenUrl)
       FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
     } else {
       Uri.parse(chosenUrl)
     }
 
+    val headerList = args.headers ?: emptyList()
     return Intent(Intent.ACTION_VIEW).apply {
       setDataAndType(mediaUri, "video/*")
-      putExtra("title", args.title)
+      putExtra("title", args.title ?: "MovieBox")
       putExtra("decode_mode", 1) // MX Player hardware decoding hint
       addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      if (args.isLocal) {
+      if (isLocal) {
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
       }
-      if (args.headers.isNotEmpty()) {
-        putExtra("headers", args.headers.toTypedArray())
+      if (headerList.isNotEmpty()) {
+        putExtra("headers", headerList.toTypedArray())
       }
       val sub = args.subtitleUrl
       if (!sub.isNullOrBlank()) {

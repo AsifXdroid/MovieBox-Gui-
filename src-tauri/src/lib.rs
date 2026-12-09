@@ -144,6 +144,10 @@ pub struct PlayRequest {
     #[serde(default)]
     pub next_episode: Option<usize>,
     #[serde(default)]
+    pub prev_season: Option<usize>,
+    #[serde(default)]
+    pub prev_episode: Option<usize>,
+    #[serde(default)]
     pub auto_next: Option<bool>,
     #[serde(default)]
     pub caption_theme: Option<String>,
@@ -153,6 +157,8 @@ pub struct PlayRequest {
     pub volume: Option<f32>,
     #[serde(default)]
     pub quality: Option<String>,
+    #[serde(default)]
+    pub all_releases: Option<Vec<Release>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -366,6 +372,68 @@ async fn play_media(
             flat_headers.push(k.clone());
             flat_headers.push(v.clone());
         }
+        let mut quality_opts: Vec<serde_json::Value> = Vec::new();
+        let mut seen_labels = std::collections::HashSet::new();
+        if let Some(all_rels) = req.all_releases.as_ref() {
+            for rel in all_rels {
+                if rel.provider == ProviderKind::FourKHdHub {
+                    continue;
+                }
+                let Some(mirror) = rel.mirrors.first() else {
+                    continue;
+                };
+                let label = rel
+                    .quality
+                    .clone()
+                    .filter(|q| !q.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let h = rel.resolution_u64();
+                        if h > 0 { format!("{h}p") } else { "Auto".to_string() }
+                    });
+                if !seen_labels.insert(label.clone()) {
+                    continue;
+                }
+                let r_url = mirror.resolver_url.clone();
+                let r_headers = &mirror.headers;
+                let r_local = r_url.starts_with('/');
+                let r_proxy_url = if !r_local && !r_headers.is_empty() {
+                    let proxy = {
+                        let mut guard = state.proxy.lock().await;
+                        if guard.is_none() {
+                            *guard = Some(LocalStreamProxy::start().await?);
+                        }
+                        guard.clone().ok_or("Stream proxy unavailable")?
+                    };
+                    let (p_url, _, _) = proxy
+                        .register(StreamEntry {
+                            url: r_url.clone(),
+                            headers: r_headers.clone(),
+                            subtitle_url: req.subtitle_url.clone(),
+                        })
+                        .await;
+                    p_url
+                } else {
+                    r_url.clone()
+                };
+                let mut r_flat: Vec<String> = Vec::with_capacity(r_headers.len() * 2);
+                for (k, v) in r_headers {
+                    r_flat.push(k.clone());
+                    r_flat.push(v.clone());
+                }
+                quality_opts.push(serde_json::json!({
+                    "label": label,
+                    "url": r_url,
+                    "proxyUrl": r_proxy_url,
+                    "headers": r_flat,
+                    "isLocal": r_local,
+                }));
+            }
+        }
+        let quality_options_json = if quality_opts.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&quality_opts).ok()
+        };
         let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
         let payload = serde_json::json!({
             "url": launch_url,
@@ -379,11 +447,14 @@ async fn play_media(
             "resumeSeconds": req.resume_seconds,
             "nextSeason": req.next_season,
             "nextEpisode": req.next_episode,
+            "prevSeason": req.prev_season,
+            "prevEpisode": req.prev_episode,
             "autoNext": req.auto_next,
             "captionTheme": req.caption_theme,
             "brightness": req.brightness,
             "volume": req.volume,
             "quality": req.quality,
+            "qualityOptions": quality_options_json,
         });
         let resp: serde_json::Value = handle
             .0
@@ -1424,6 +1495,7 @@ fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
 pub struct PlayerState {
     pub position_seconds: u64,
     pub next_requested: bool,
+    pub prev_requested: bool,
     pub ended: bool,
 }
 
@@ -1443,11 +1515,16 @@ fn get_player_state(app: tauri::AppHandle) -> PlayerState {
                     .get("nextRequested")
                     .and_then(|x| x.as_bool())
                     .unwrap_or(false),
+                prev_requested: v
+                    .get("prevRequested")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
                 ended: v.get("ended").and_then(|x| x.as_bool()).unwrap_or(false),
             },
             Err(_) => PlayerState {
                 position_seconds: 0,
                 next_requested: false,
+                prev_requested: false,
                 ended: false,
             },
         }
@@ -1458,6 +1535,7 @@ fn get_player_state(app: tauri::AppHandle) -> PlayerState {
         PlayerState {
             position_seconds: 0,
             next_requested: false,
+            prev_requested: false,
             ended: false,
         }
     }

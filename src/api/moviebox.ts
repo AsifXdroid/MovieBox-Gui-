@@ -263,6 +263,7 @@ export async function savePlayerPrefs(prefs: PlayerPrefs): Promise<void> {
 export interface PlayerState {
   position_seconds: number
   next_requested: boolean
+  prev_requested: boolean
   ended: boolean
 }
 
@@ -327,6 +328,7 @@ export async function playMedia(req: {
   brightness?: number
   volume?: number
   quality?: string
+  all_releases?: Release[] | null
 }): Promise<string> {
   return invoke<string>('play_media', { req })
 }

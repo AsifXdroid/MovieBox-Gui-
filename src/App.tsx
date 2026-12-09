@@ -25,6 +25,7 @@ import {
   X,
   Check,
   ArrowUpRight,
+  ChevronRight,
 } from 'lucide-react'
 import {
   addTvPlaylist,
@@ -41,7 +42,6 @@ import {
   getDownloads,
   getEpisodeStreams,
   getFavorites,
-  clearHistory,
   getHistory,
   getHomepageCatalog,
   getLiveChannels,
@@ -81,6 +81,7 @@ import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
 import { AppUpdateCard } from './components/AppUpdate'
 import { VideoPlayer } from './components/VideoPlayer'
+import { HistoryItemRow } from './components/HistoryItemRow'
 
 type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
 type BrowseFilter = 'all' | 'movie' | 'series' | 'favorites' | 'live' | 'history'
@@ -153,6 +154,8 @@ export default function App() {
   const [homeSearching, setHomeSearching] = useState(false)
   const [homeIndex, setHomeIndex] = useState(0)
   const homeListRef = useRef<HTMLDivElement>(null)
+  const homeSearchSeqRef = useRef(0)
+  const homeDebounceRef = useRef<number | null>(null)
 
   // Cmd+K Palette
   const [cmdOpen, setCmdOpen] = useState(false)
@@ -160,6 +163,7 @@ export default function App() {
   const [cmdResults, setCmdResults] = useState<CatalogItem[]>([])
   const [cmdSearching, setCmdSearching] = useState(false)
   const [cmdIndex, setCmdIndex] = useState(0)
+  const cmdSearchSeqRef = useRef(0)
 
   // Detail & Streams
   const [selectedCatalog, setSelectedCatalog] = useState<CatalogItem | null>(null)
@@ -208,9 +212,9 @@ export default function App() {
   const androidLastSavedRef = useRef(0)
   // Current position inside the embedded player, for quality-switch re-prepare.
   const embeddedTimeRef = useRef(0)
-  // Latest handlePlayNextEpisode for the Android polling effect (assigned
-  // below the function definition to avoid a use-before-declaration).
+  // Latest handlePlayNextEpisode / handlePlayPrevEpisode for the Android polling effect.
   const handlePlayNextEpisodeRef = useRef<(() => Promise<void>) | null>(null)
+  const handlePlayPrevEpisodeRef = useRef<(() => Promise<void>) | null>(null)
 
   // In-app updates (Android first; see src/components/AppUpdate.tsx).
   // Preview mode (no Tauri runtime) never checks — it just toasts.
@@ -256,28 +260,54 @@ export default function App() {
     )
   }
 
-  const handleRemoveHistory = (item: UiHistoryItem) => {
-    const key = (h: UiHistoryItem) =>
-      h.provider === item.provider &&
-      h.subject_id === item.subject_id &&
-      h.season === item.season &&
-      h.episode === item.episode
-    setHistoryItems((prev) => prev.filter((h) => !key(h)))
-    if (!inTauri) return
-    removeHistoryItem(item.provider, item.subject_id, item.season, item.episode).catch(() => {
-      getHistory().then(setHistoryItems).catch(() => {})
-      showToast('Could not remove that history entry')
-    })
+  const openHistoryEntry = (item: UiHistoryItem) =>
+    openDetail(
+      {
+        id: {
+          provider: (item.provider as ProviderKind) || 'moviebox',
+          value: item.subject_id,
+        },
+        title: item.title,
+        media_type: item.stype === 2 ? 'series' : 'movie',
+        year: item.release_year || null,
+        poster_url: item.cover_url,
+        season_count: null,
+      },
+      item.season,
+      item.episode,
+    )
+
+  const [selectedHistoryKeys, setSelectedHistoryKeys] = useState<string[]>([])
+
+  const historyKeyOf = (h: UiHistoryItem) =>
+    `${h.provider}:${h.subject_id}:${h.season}:${h.episode}`
+
+  const toggleHistorySelection = (item: UiHistoryItem) => {
+    const k = historyKeyOf(item)
+    setSelectedHistoryKeys((prev) =>
+      prev.includes(k) ? prev.filter((x) => x !== k) : [...prev, k],
+    )
   }
 
-  const handleClearHistory = () => {
-    if (historyItems.length === 0) return
-    if (!window.confirm('Clear all watch history?')) return
-    setHistoryItems([])
+  const startHistorySelection = (item: UiHistoryItem) => {
+    const k = historyKeyOf(item)
+    setSelectedHistoryKeys((prev) => (prev.includes(k) ? prev : [...prev, k]))
+  }
+
+  const deleteSelectedHistory = () => {
+    if (selectedHistoryKeys.length === 0) return
+    const selectedSet = new Set(selectedHistoryKeys)
+    const toRemove = historyItems.filter((h) => selectedSet.has(historyKeyOf(h)))
+    setHistoryItems((prev) => prev.filter((h) => !selectedSet.has(historyKeyOf(h))))
+    setSelectedHistoryKeys([])
     if (!inTauri) return
-    clearHistory().catch(() => {
+    Promise.all(
+      toRemove.map((item) =>
+        removeHistoryItem(item.provider, item.subject_id, item.season, item.episode),
+      ),
+    ).catch(() => {
       getHistory().then(setHistoryItems).catch(() => {})
-      showToast('Could not clear history')
+      showToast('Could not remove selected history entries')
     })
   }
 
@@ -330,6 +360,9 @@ export default function App() {
           if (st.next_requested) {
             setAndroidPlaying(false)
             handlePlayNextEpisodeRef.current?.()
+          } else if (st.prev_requested) {
+            setAndroidPlaying(false)
+            handlePlayPrevEpisodeRef.current?.()
           } else if (st.ended) {
             setAndroidPlaying(false)
           } else if (st.position_seconds > 0) {
@@ -428,10 +461,10 @@ export default function App() {
     }
   }, [page, browseFilter, inTauri])
 
-  // Debounced Home search
-  useEffect(() => {
-    const q = homeQuery.trim()
+  const executeHomeSearch = (rawQuery: string) => {
+    const q = rawQuery.trim()
     if (!q) {
+      homeSearchSeqRef.current += 1
       setHomeResults([])
       setHomeSearching(false)
       return
@@ -440,16 +473,51 @@ export default function App() {
       setHomeResults(
         mockToCatalog().filter((m) => m.title.toLowerCase().includes(q.toLowerCase())),
       )
+      setHomeSearching(false)
+      return
+    }
+    const seq = ++homeSearchSeqRef.current
+    setHomeSearching(true)
+    searchMedia(q, provider)
+      .then((res) => {
+        if (seq === homeSearchSeqRef.current) setHomeResults(res)
+      })
+      .catch((e) => {
+        if (seq === homeSearchSeqRef.current) showToast(String(e))
+      })
+      .finally(() => {
+        if (seq === homeSearchSeqRef.current) setHomeSearching(false)
+      })
+  }
+
+  // Debounced Home search with stale-response cancellation
+  useEffect(() => {
+    if (homeDebounceRef.current !== null) {
+      window.clearTimeout(homeDebounceRef.current)
+      homeDebounceRef.current = null
+    }
+    const q = homeQuery.trim()
+    if (!q) {
+      homeSearchSeqRef.current += 1
+      setHomeResults([])
+      setHomeSearching(false)
+      return
+    }
+    if (!inTauri) {
+      executeHomeSearch(q)
       return
     }
     setHomeSearching(true)
-    const timer = setTimeout(() => {
-      searchMedia(q, provider)
-        .then(setHomeResults)
-        .catch((e) => showToast(String(e)))
-        .finally(() => setHomeSearching(false))
-    }, 280)
-    return () => clearTimeout(timer)
+    homeDebounceRef.current = window.setTimeout(() => {
+      homeDebounceRef.current = null
+      executeHomeSearch(q)
+    }, 350)
+    return () => {
+      if (homeDebounceRef.current !== null) {
+        window.clearTimeout(homeDebounceRef.current)
+        homeDebounceRef.current = null
+      }
+    }
   }, [homeQuery, provider, inTauri])
 
   useEffect(() => {
@@ -461,12 +529,14 @@ export default function App() {
     el?.scrollIntoView({ block: 'nearest' })
   }, [homeIndex])
 
-  // Debounced Cmd+K search
+  // Debounced Cmd+K search with stale-response cancellation
   useEffect(() => {
     if (!cmdOpen) return
     const q = cmdQuery.trim()
     if (!q) {
+      cmdSearchSeqRef.current += 1
       setCmdResults(browseItems.slice(0, 10))
+      setCmdSearching(false)
       return
     }
     if (!inTauri) {
@@ -475,13 +545,18 @@ export default function App() {
       )
       return
     }
+    const seq = ++cmdSearchSeqRef.current
     setCmdSearching(true)
     const timer = setTimeout(() => {
       searchMedia(q, provider)
-        .then(setCmdResults)
+        .then((res) => {
+          if (seq === cmdSearchSeqRef.current) setCmdResults(res)
+        })
         .catch(() => {})
-        .finally(() => setCmdSearching(false))
-    }, 260)
+        .finally(() => {
+          if (seq === cmdSearchSeqRef.current) setCmdSearching(false)
+        })
+    }, 300)
     return () => clearTimeout(timer)
   }, [cmdQuery, cmdOpen, provider, browseItems, inTauri])
 
@@ -577,7 +652,7 @@ export default function App() {
   }
 
   // Next episode in the flat season/episode list (reused by handlePlayNextEpisode).
-  const getNextEpisode = (se?: number, ep?: number) => {
+  const getAdjacentEpisode = (offset: 1 | -1, se?: number, ep?: number) => {
     const curSe = se ?? selectedSeason
     const curEp = ep ?? selectedEpisode
     const flat: { se: number; ep: number }[] = []
@@ -585,8 +660,12 @@ export default function App() {
       for (const e of s.episodes) flat.push({ se: s.number, ep: e.number })
     }
     const idx = flat.findIndex((x) => x.se === curSe && x.ep === curEp)
-    return idx >= 0 && idx < flat.length - 1 ? flat[idx + 1] : null
+    const targetIdx = idx + offset
+    return idx >= 0 && targetIdx >= 0 && targetIdx < flat.length ? flat[targetIdx] : null
   }
+
+  const getNextEpisode = (se?: number, ep?: number) => getAdjacentEpisode(1, se, ep)
+  const getPrevEpisode = (se?: number, ep?: number) => getAdjacentEpisode(-1, se, ep)
 
   const formatNextLabel = () => {
     const n = getNextEpisode()
@@ -638,6 +717,7 @@ export default function App() {
       }
       const isSeries = item?.media_type === 'series' || (item?.seasons?.length ?? 0) > 0
       const next = isSeries ? getNextEpisode() : null
+      const prev = isSeries ? getPrevEpisode() : null
       const resumeSeconds = computeResumeSeconds(prov, id, selectedSeason, selectedEpisode)
       const req = {
         player,
@@ -655,11 +735,14 @@ export default function App() {
         resume_seconds: resumeSeconds ?? null,
         next_season: next?.se ?? null,
         next_episode: next?.ep ?? null,
+        prev_season: prev?.se ?? null,
+        prev_episode: prev?.ep ?? null,
         auto_next: playerPrefs.auto_next,
         caption_theme: playerPrefs.caption_theme,
         brightness: playerPrefs.brightness,
         volume: playerPrefs.volume,
-        quality: playerPrefs.quality,
+        quality: rel.quality ?? playerPrefs.quality,
+        all_releases: releases,
       }
 
       // Desktop embedded player: prepare in-app instead of launching externally.
@@ -706,17 +789,17 @@ export default function App() {
     }
   }
 
-  const handlePlayNextEpisode = async () => {
+  const playAdjacentEpisode = async (offset: 1 | -1) => {
     if (!details || activeSeasons.length === 0) return
-    const next = getNextEpisode()
-    if (!next) return
+    const target = getAdjacentEpisode(offset)
+    if (!target) return
 
-    setSelectedSeason(next.se)
-    setSelectedEpisode(next.ep)
+    setSelectedSeason(target.se)
+    setSelectedEpisode(target.ep)
     setLaunchingPlayer(true)
     try {
       const siblings = details.dubs.map((x) => x.subject_id)
-      const res = await getEpisodeStreams(details.id.provider, details.id.value, next.se, next.ep, siblings)
+      const res = await getEpisodeStreams(details.id.provider, details.id.value, target.se, target.ep, siblings)
       setReleases(res.releases)
       setSubtitles(res.subtitles)
       const nextRel = res.releases[0] ?? null
@@ -724,10 +807,11 @@ export default function App() {
       setSelectedRelease(nextRel)
       setSelectedSubtitle(nextSub)
       if (!nextRel) {
-        showToast(`No streams found for S${next.se}E${next.ep}`)
+        showToast(`No streams found for S${target.se}E${target.ep}`)
         return
       }
-      const following = getNextEpisode(next.se, next.ep)
+      const following = getNextEpisode(target.se, target.ep)
+      const preceding = getPrevEpisode(target.se, target.ep)
       const req = {
         player,
         provider: details.id.provider,
@@ -736,19 +820,22 @@ export default function App() {
         cover_url: details.poster_url,
         media_type: details.media_type,
         year: details.year,
-        season: next.se,
-        episode: next.ep,
+        season: target.se,
+        episode: target.ep,
         release: nextRel,
         direct_url: null,
         subtitle_url: nextSub?.url ?? null,
         resume_seconds: null,
         next_season: following?.se ?? null,
         next_episode: following?.ep ?? null,
+        prev_season: preceding?.se ?? null,
+        prev_episode: preceding?.ep ?? null,
         auto_next: playerPrefs.auto_next,
         caption_theme: playerPrefs.caption_theme,
         brightness: playerPrefs.brightness,
         volume: playerPrefs.volume,
-        quality: playerPrefs.quality,
+        quality: nextRel.quality ?? playerPrefs.quality,
+        all_releases: res.releases,
       }
       // Desktop: stay inside the embedded player for the next episode.
       if (!isAndroid && player === 'embedded' && inTauri) {
@@ -772,8 +859,8 @@ export default function App() {
         androidTrackRef.current = {
           provider: details.id.provider,
           subjectId: details.id.value,
-          season: next.se,
-          episode: next.ep,
+          season: target.se,
+          episode: target.ep,
           duration: 0,
         }
         androidLastSavedRef.current = 0
@@ -786,8 +873,12 @@ export default function App() {
     }
   }
 
+  const handlePlayNextEpisode = () => playAdjacentEpisode(1)
+  const handlePlayPrevEpisode = () => playAdjacentEpisode(-1)
+
   useEffect(() => {
     handlePlayNextEpisodeRef.current = handlePlayNextEpisode
+    handlePlayPrevEpisodeRef.current = handlePlayPrevEpisode
   })
 
   // Embedded player: persist prefs changes and watch progress.
@@ -1376,79 +1467,6 @@ export default function App() {
                   </div>
                 </div>
               </LiquidGlass>
-
-              {/* Watch History embedded inside Settings for clean mobile access */}
-              <div className="pt-3 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-medium tracking-tight text-white">Watch History</h3>
-                  <span className="font-mono text-[11px] text-[#8A8F98]">
-                    {historyItems.length} entries
-                  </span>
-                </div>
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="divide-y divide-white/[0.06] max-h-[45vh] overflow-y-auto">
-                    {historyItems.map((item) => (
-                      <div
-                        key={`settings-hist-${item.subject_id}-${item.season}-${item.episode}`}
-                        onClick={() =>
-                          openDetail(
-                            {
-                              id: {
-                                provider: (item.provider as ProviderKind) || 'moviebox',
-                                value: item.subject_id,
-                              },
-                              title: item.title,
-                              media_type: item.stype === 2 ? 'series' : 'movie',
-                              year: item.release_year || null,
-                              poster_url: item.cover_url,
-                              season_count: null,
-                            },
-                            item.season,
-                            item.episode,
-                          )
-                        }
-                        className="p-4 flex items-center justify-between hover:bg-white/[0.04] cursor-pointer transition-colors"
-                      >
-                        <div className="min-w-0 pr-3">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-medium text-white truncate">
-                              {item.title}
-                            </span>
-                            {item.stype === 2 && item.season > 0 && (
-                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] shrink-0">
-                                S{String(item.season).padStart(2, '0')}E
-                                {String(item.episode).padStart(2, '0')}
-                              </span>
-                            )}
-                          </div>
-                          <p className="font-mono text-[11px] text-[#8A8F98] mt-1">
-                            {item.formatted_progress}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-3 shrink-0">
-                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              handleRemoveHistory(item)
-                            }}
-                            title="Remove from history"
-                            aria-label={`Remove ${item.title} from history`}
-                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                    {historyItems.length === 0 && (
-                      <p className="text-xs text-[#8A8F98] text-center py-6">
-                        No watch history recorded yet.
-                      </p>
-                    )}
-                  </div>
-                </LiquidGlass>
-              </div>
             </motion.div>
           ) : page === 'home' ? (
             /* First Screen: Full Blank Canvas + Big MovieBox Logo + Centered Glass Search Bar */
@@ -1474,7 +1492,7 @@ export default function App() {
                 transition={{ ...SPRING_SOFT, delay: 0.05 }}
                 className="w-full relative"
               >
-                <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract>
+                <LiquidGlass radius={22} bezelWidth={14} refractionScale={16}>
                   <div className="px-4 h-14 flex items-center gap-3">
                     {homeSearching ? (
                       <Loader2 className="w-4 h-4 text-[#8A8F98] animate-spin shrink-0" />
@@ -1482,7 +1500,7 @@ export default function App() {
                       <Search className="w-4 h-4 text-[#8A8F98] shrink-0" />
                     )}
                     <input
-                      autoFocus
+                      autoFocus={!isAndroid}
                       value={homeQuery}
                       onChange={(e) => setHomeQuery(e.target.value)}
                       onKeyDown={(e) => {
@@ -1492,9 +1510,17 @@ export default function App() {
                         } else if (e.key === 'ArrowUp') {
                           e.preventDefault()
                           setHomeIndex((i) => Math.max(i - 1, 0))
-                        } else if (e.key === 'Enter' && homeResults[homeIndex]) {
+                        } else if (e.key === 'Enter') {
                           e.preventDefault()
-                          openDetail(homeResults[homeIndex])
+                          if (homeDebounceRef.current !== null || homeSearching) {
+                            if (homeDebounceRef.current !== null) {
+                              window.clearTimeout(homeDebounceRef.current)
+                              homeDebounceRef.current = null
+                            }
+                            executeHomeSearch(homeQuery)
+                          } else if (homeResults[homeIndex]) {
+                            openDetail(homeResults[homeIndex])
+                          }
                         } else if (e.key === 'Escape' && homeQuery) {
                           e.preventDefault()
                           setHomeQuery('')
@@ -1521,17 +1547,16 @@ export default function App() {
                 <AnimatePresence>
                   {homeQuery.trim() && (
                     <motion.div
-                      initial={{ opacity: 0, y: -6, scale: 0.985 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: -6, scale: 0.985 }}
-                      transition={SPRING_SNAPPY}
+                      initial={{ opacity: 0, y: -4 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -4 }}
+                      transition={{ duration: 0.16, ease: 'easeOut' }}
                       className="absolute left-0 right-0 mt-2.5 z-40"
                     >
                       <LiquidGlass
                         radius={22}
                         bezelWidth={16}
-                        className="p-2 bg-[#0B0C0F]/90"
-                        refract
+                        className="p-2 bg-[#0B0C0F]/95"
                       >
                         <div ref={homeListRef} className="space-y-1 max-h-72 overflow-y-auto">
                           {homeResults.map((item, idx) => (
@@ -1550,6 +1575,7 @@ export default function App() {
                                   <img
                                     src={item.poster_url}
                                     alt=""
+                                    loading="lazy"
                                     className="w-7 h-10 rounded-md object-cover shrink-0"
                                   />
                                 ) : null}
@@ -1672,69 +1698,53 @@ export default function App() {
               </div>
 
               {browseFilter === 'history' ? (
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="divide-y divide-white/[0.06] max-h-[60vh] overflow-y-auto">
-                    {historyItems.map((item) => (
-                      <div
-                        key={`browse-hist-${item.subject_id}-${item.season}-${item.episode}`}
-                        onClick={() =>
-                          openDetail(
-                            {
-                              id: {
-                                provider: (item.provider as ProviderKind) || 'moviebox',
-                                value: item.subject_id,
-                              },
-                              title: item.title,
-                              media_type: item.stype === 2 ? 'series' : 'movie',
-                              year: item.release_year || null,
-                              poster_url: item.cover_url,
-                              season_count: null,
-                            },
-                            item.season,
-                            item.episode,
-                          )
-                        }
-                        className="p-4 flex items-center justify-between hover:bg-white/[0.04] cursor-pointer transition-colors"
+                <div className="space-y-3">
+                  {selectedHistoryKeys.length > 0 && (
+                    <div className="flex items-center justify-end gap-3 px-1">
+                      <span className="font-mono text-[11px] text-white">
+                        {selectedHistoryKeys.length} selected
+                      </span>
+                      <button
+                        onClick={deleteSelectedHistory}
+                        title="Delete selected history"
+                        aria-label="Delete selected history"
+                        className="w-8 h-8 rounded-full liquid-glass-pill text-white hover:text-rose-300 flex items-center justify-center transition-colors"
                       >
-                        <div className="min-w-0 pr-3">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-medium text-white truncate">
-                              {item.title}
-                            </span>
-                            {item.stype === 2 && item.season > 0 && (
-                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] shrink-0">
-                                S{String(item.season).padStart(2, '0')}E
-                                {String(item.episode).padStart(2, '0')}
-                              </span>
-                            )}
-                          </div>
-                          <p className="font-mono text-[11px] text-[#8A8F98] mt-1">
-                            {item.formatted_progress}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-3 shrink-0">
-                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              handleRemoveHistory(item)
-                            }}
-                            title="Remove from history"
-                            aria-label={`Remove ${item.title} from history`}
-                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                    {historyItems.length === 0 && (
-                      <p className="text-xs text-[#8A8F98] text-center py-8">
-                        No watch history yet — anything you play shows up here.
-                      </p>
-                    )}
-                  </div>
-                </LiquidGlass>
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => setSelectedHistoryKeys([])}
+                        className="text-xs text-[#8A8F98] hover:text-white transition-colors"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  )}
+                  <LiquidGlass radius={26} bezelWidth={18} refract>
+                    <div className="divide-y divide-white/[0.06] max-h-[60vh] overflow-y-auto">
+                      {historyItems.map((item) => {
+                        const k = historyKeyOf(item)
+                        return (
+                          <HistoryItemRow
+                            key={`browse-${k}`}
+                            item={item}
+                            selectionMode={selectedHistoryKeys.length > 0}
+                            selected={selectedHistoryKeys.includes(k)}
+                            compact
+                            onOpen={() => openHistoryEntry(item)}
+                            onLongPress={() => startHistorySelection(item)}
+                            onToggleSelect={() => toggleHistorySelection(item)}
+                          />
+                        )
+                      })}
+                      {historyItems.length === 0 && (
+                        <p className="text-xs text-[#8A8F98] text-center py-8">
+                          No watch history yet — anything you play shows up here.
+                        </p>
+                      )}
+                    </div>
+                  </LiquidGlass>
+                </div>
               ) : browseFilter === 'live' ? (
                 <div className="space-y-4">
                   <form onSubmit={handleAddM3u} className="flex gap-2">
@@ -1866,88 +1876,63 @@ export default function App() {
               className="max-w-3xl mx-auto pt-8 space-y-5"
             >
               <div className="flex items-center justify-between">
-                <h2 className="text-lg font-medium tracking-tight text-white">Watch History</h2>
                 <div className="flex items-center gap-3">
-                  <span className="font-mono text-[11px] text-[#8A8F98]">
-                    {historyItems.length} entries
-                  </span>
-                  {historyItems.length > 0 && (
+                  {isAndroid && (
                     <button
-                      onClick={handleClearHistory}
-                      className="text-[11px] font-medium text-rose-400 hover:text-rose-300 transition-colors"
+                      onClick={() => setPage('settings')}
+                      className="text-xs text-[#8A8F98] hover:text-white transition-colors"
                     >
-                      Clear all
+                      ← Settings
                     </button>
+                  )}
+                  <h2 className="text-lg font-medium tracking-tight text-white">Watch History</h2>
+                </div>
+                <div className="flex items-center gap-3">
+                  {selectedHistoryKeys.length > 0 ? (
+                    <>
+                      <span className="font-mono text-[11px] text-white">
+                        {selectedHistoryKeys.length} selected
+                      </span>
+                      <button
+                        onClick={deleteSelectedHistory}
+                        title="Delete selected history"
+                        aria-label="Delete selected history"
+                        className="w-8 h-8 rounded-full liquid-glass-pill text-white hover:text-rose-300 flex items-center justify-center transition-colors"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                      <button
+                        onClick={() => setSelectedHistoryKeys([])}
+                        className="text-xs text-[#8A8F98] hover:text-white transition-colors"
+                      >
+                        Cancel
+                      </button>
+                    </>
+                  ) : (
+                    <span className="font-mono text-[11px] text-[#8A8F98]">
+                      {historyItems.length} entries
+                    </span>
                   )}
                 </div>
               </div>
 
               <LiquidGlass radius={26} bezelWidth={18} refract>
                 <div className="divide-y divide-white/[0.06]">
-                  {historyItems.map((item, idx) => (
-                    <motion.div
-                      key={`${item.subject_id}-${item.season}-${item.episode}`}
-                      initial={{ opacity: 0, x: -8 }}
-                      animate={{ opacity: 1, x: 0 }}
-                      transition={{ ...SPRING_SOFT, delay: Math.min(idx, 10) * 0.04 }}
-                      onClick={() =>
-                        openDetail(
-                          {
-                            id: {
-                              provider: (item.provider as ProviderKind) || 'moviebox',
-                              value: item.subject_id,
-                            },
-                            title: item.title,
-                            media_type: item.stype === 2 ? 'series' : 'movie',
-                            year: item.release_year || null,
-                            poster_url: item.cover_url,
-                            season_count: null,
-                          },
-                          item.season,
-                          item.episode,
-                        )
-                      }
-                      className="p-4 flex items-center justify-between hover:bg-white/[0.04] cursor-pointer transition-colors"
-                    >
-                      <div className="min-w-0 pr-4">
-                        <div className="flex items-center gap-2.5">
-                          <span className="text-sm font-medium text-white truncate">
-                            {item.title}
-                          </span>
-                          {item.stype === 2 && item.season > 0 && (
-                            <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98]">
-                              S{String(item.season).padStart(2, '0')}E
-                              {String(item.episode).padStart(2, '0')}
-                            </span>
-                          )}
-                        </div>
-                        <p className="font-mono text-[11px] text-[#8A8F98] mt-1">
-                          {item.formatted_progress}
-                        </p>
-                      </div>
-
-                      <div className="flex items-center gap-4 shrink-0">
-                        <div className="w-28 h-1 rounded-full bg-white/[0.08] overflow-hidden">
-                          <div
-                            className="h-full bg-white rounded-full"
-                            style={{ width: `${item.percent}%` }}
-                          />
-                        </div>
-                        <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            handleRemoveHistory(item)
-                          }}
-                          title="Remove from history"
-                          aria-label={`Remove ${item.title} from history`}
-                          className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </motion.div>
-                  ))}
+                  {historyItems.map((item) => {
+                    const k = historyKeyOf(item)
+                    return (
+                      <HistoryItemRow
+                        key={k}
+                        item={item}
+                        selectionMode={selectedHistoryKeys.length > 0}
+                        selected={selectedHistoryKeys.includes(k)}
+                        showProgressBar
+                        onOpen={() => openHistoryEntry(item)}
+                        onLongPress={() => startHistorySelection(item)}
+                        onToggleSelect={() => toggleHistorySelection(item)}
+                      />
+                    )
+                  })}
                   {historyItems.length === 0 && (
                     <p className="text-xs text-[#8A8F98] text-center py-8">
                       No watch history recorded yet.
@@ -1955,79 +1940,6 @@ export default function App() {
                   )}
                 </div>
               </LiquidGlass>
-
-              {/* Watch History embedded inside Settings for clean mobile access */}
-              <div className="pt-3 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-medium tracking-tight text-white">Watch History</h3>
-                  <span className="font-mono text-[11px] text-[#8A8F98]">
-                    {historyItems.length} entries
-                  </span>
-                </div>
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="divide-y divide-white/[0.06] max-h-[45vh] overflow-y-auto">
-                    {historyItems.map((item) => (
-                      <div
-                        key={`settings-hist-${item.subject_id}-${item.season}-${item.episode}`}
-                        onClick={() =>
-                          openDetail(
-                            {
-                              id: {
-                                provider: (item.provider as ProviderKind) || 'moviebox',
-                                value: item.subject_id,
-                              },
-                              title: item.title,
-                              media_type: item.stype === 2 ? 'series' : 'movie',
-                              year: item.release_year || null,
-                              poster_url: item.cover_url,
-                              season_count: null,
-                            },
-                            item.season,
-                            item.episode,
-                          )
-                        }
-                        className="p-4 flex items-center justify-between hover:bg-white/[0.04] cursor-pointer transition-colors"
-                      >
-                        <div className="min-w-0 pr-3">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-medium text-white truncate">
-                              {item.title}
-                            </span>
-                            {item.stype === 2 && item.season > 0 && (
-                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] shrink-0">
-                                S{String(item.season).padStart(2, '0')}E
-                                {String(item.episode).padStart(2, '0')}
-                              </span>
-                            )}
-                          </div>
-                          <p className="font-mono text-[11px] text-[#8A8F98] mt-1">
-                            {item.formatted_progress}
-                          </p>
-                        </div>
-<div className="flex items-center gap-3 shrink-0">
-                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              handleRemoveHistory(item)
-                            }}
-                            title="Remove from history"
-                            aria-label={`Remove ${item.title} from history`}
-                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                    {historyItems.length === 0 && (
-                      <p className="text-xs text-[#8A8F98] text-center py-6">
-                        No watch history recorded yet.
-                      </p>
-                    )}
-                  </div>
-                </LiquidGlass>
-              </div>
             </motion.div>
           ) : page === 'live' ? (
             /* Live TV Page */
@@ -2123,79 +2035,6 @@ export default function App() {
                   )}
                 </div>
               </LiquidGlass>
-
-              {/* Watch History embedded inside Settings for clean mobile access */}
-              <div className="pt-3 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-medium tracking-tight text-white">Watch History</h3>
-                  <span className="font-mono text-[11px] text-[#8A8F98]">
-                    {historyItems.length} entries
-                  </span>
-                </div>
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="divide-y divide-white/[0.06] max-h-[45vh] overflow-y-auto">
-                    {historyItems.map((item) => (
-                      <div
-                        key={`settings-hist-${item.subject_id}-${item.season}-${item.episode}`}
-                        onClick={() =>
-                          openDetail(
-                            {
-                              id: {
-                                provider: (item.provider as ProviderKind) || 'moviebox',
-                                value: item.subject_id,
-                              },
-                              title: item.title,
-                              media_type: item.stype === 2 ? 'series' : 'movie',
-                              year: item.release_year || null,
-                              poster_url: item.cover_url,
-                              season_count: null,
-                            },
-                            item.season,
-                            item.episode,
-                          )
-                        }
-                        className="p-4 flex items-center justify-between hover:bg-white/[0.04] cursor-pointer transition-colors"
-                      >
-                        <div className="min-w-0 pr-3">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-medium text-white truncate">
-                              {item.title}
-                            </span>
-                            {item.stype === 2 && item.season > 0 && (
-                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] shrink-0">
-                                S{String(item.season).padStart(2, '0')}E
-                                {String(item.episode).padStart(2, '0')}
-                              </span>
-                            )}
-                          </div>
-                          <p className="font-mono text-[11px] text-[#8A8F98] mt-1">
-                            {item.formatted_progress}
-                          </p>
-                        </div>
-<div className="flex items-center gap-3 shrink-0">
-                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              handleRemoveHistory(item)
-                            }}
-                            title="Remove from history"
-                            aria-label={`Remove ${item.title} from history`}
-                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                    {historyItems.length === 0 && (
-                      <p className="text-xs text-[#8A8F98] text-center py-6">
-                        No watch history recorded yet.
-                      </p>
-                    )}
-                  </div>
-                </LiquidGlass>
-              </div>
             </motion.div>
           ) : page === 'downloads' ? (
             /* Downloads Queue & Offline Library Page */
@@ -2464,75 +2303,172 @@ export default function App() {
             <motion.div
               key="settings"
               {...PAGE_TRANSITION}
-              className="max-w-2xl mx-auto pt-8 space-y-5"
+              className="max-w-2xl mx-auto pt-8 space-y-6"
             >
               <h2 className="text-lg font-medium tracking-tight text-white">Settings</h2>
-              <LiquidGlass radius={26} bezelWidth={18} refract>
-                <div className="divide-y divide-white/[0.06]">
-                  <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div className="flex items-center gap-3">
-                      <MonitorPlay className="w-4 h-4 text-[#8A8F98] shrink-0" />
-                      <div>
-                        <p className="text-xs font-medium text-white">Media Player</p>
-                        <p className="text-[11px] text-[#8A8F98]">
-                          Built-in player; MPV is the desktop fallback only
-                        </p>
+
+              {/* 1. Playback & Sources */}
+              <div className="space-y-2.5">
+                <h3 className="text-xs font-medium uppercase tracking-wider text-[#8A8F98] px-1">
+                  Playback & Sources
+                </h3>
+                <LiquidGlass radius={26} bezelWidth={18} refract>
+                  <div className="divide-y divide-white/[0.06]">
+                    <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="flex items-center gap-3">
+                        <MonitorPlay className="w-4 h-4 text-[#8A8F98] shrink-0" />
+                        <div>
+                          <p className="text-xs font-medium text-white">Media Player</p>
+                          <p className="text-[11px] text-[#8A8F98]">
+                            Built-in player; MPV is the desktop fallback only
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1 bg-black/30 p-1 rounded-2xl sm:rounded-full border border-white/[0.08] self-start sm:self-auto max-w-full">
+                        {(isAndroid
+                          ? (['builtin'] as const)
+                          : (['embedded', 'mpv'] as const)
+                        ).map((p) => (
+                          <button
+                            key={p}
+                            onClick={() => persistSettings(p, provider, downloadDir)}
+                            className={`relative px-2.5 sm:px-3 py-1.5 sm:py-1 rounded-full text-[11px] sm:text-xs font-mono transition-colors z-10 ${
+                              player === p ? 'text-white' : 'text-[#8A8F98] hover:text-white'
+                            }`}
+                          >
+                            {player === p && (
+                              <motion.span
+                                layoutId="settings-player-pill"
+                                transition={SPRING_SNAPPY}
+                                className="absolute inset-0 rounded-full liquid-active-indicator -z-10"
+                              />
+                            )}
+                            {formatPlayerName(p)}
+                          </button>
+                        ))}
                       </div>
                     </div>
-                    <div className="flex flex-wrap gap-1 bg-black/30 p-1 rounded-2xl sm:rounded-full border border-white/[0.08] self-start sm:self-auto max-w-full">
-                      {(isAndroid
-                        ? (['builtin'] as const)
-                        : (['embedded', 'mpv'] as const)
-                      ).map((p) => (
-                        <button
-                          key={p}
-                          onClick={() => persistSettings(p, provider, downloadDir)}
-                          className={`relative px-2.5 sm:px-3 py-1.5 sm:py-1 rounded-full text-[11px] sm:text-xs font-mono transition-colors z-10 ${
-                            player === p ? 'text-white' : 'text-[#8A8F98] hover:text-white'
-                          }`}
-                        >
-                          {player === p && (
-                            <motion.span
-                              layoutId="settings-player-pill"
-                              transition={SPRING_SNAPPY}
-                              className="absolute inset-0 rounded-full liquid-active-indicator -z-10"
-                            />
-                          )}
-                          {formatPlayerName(p)}
-                        </button>
-                      ))}
+
+                    <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-medium text-white">Active Provider</p>
+                        <p className="text-[11px] text-[#8A8F98]">Default search & stream source</p>
+                      </div>
+                      <div className="flex flex-wrap gap-1 bg-black/30 p-1 rounded-full border border-white/[0.08] self-start sm:self-auto">
+                        {PROVIDERS.map((prov) => (
+                          <button
+                            key={prov.id}
+                            onClick={() => persistSettings(player, prov.id, downloadDir)}
+                            className={`relative px-3 py-1 rounded-full text-xs transition-colors z-10 ${
+                              provider === prov.id
+                                ? 'text-white'
+                                : 'text-[#8A8F98] hover:text-white'
+                            }`}
+                          >
+                            {provider === prov.id && (
+                              <motion.span
+                                layoutId="settings-provider-pill"
+                                transition={SPRING_SNAPPY}
+                                className="absolute inset-0 rounded-full liquid-active-indicator -z-10"
+                              />
+                            )}
+                            {prov.label}
+                          </button>
+                        ))}
+                      </div>
                     </div>
                   </div>
+                </LiquidGlass>
+              </div>
 
-                  <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                    <div>
-                      <p className="text-xs font-medium text-white">Active Provider</p>
-                      <p className="text-[11px] text-[#8A8F98]">Default search & stream source</p>
-                    </div>
-                    <div className="flex flex-wrap gap-1 bg-black/30 p-1 rounded-full border border-white/[0.08] self-start sm:self-auto">
-                      {PROVIDERS.map((prov) => (
-                        <button
-                          key={prov.id}
-                          onClick={() => persistSettings(player, prov.id, downloadDir)}
-                          className={`relative px-3 py-1 rounded-full text-xs transition-colors z-10 ${
-                            provider === prov.id
-                              ? 'text-white'
-                              : 'text-[#8A8F98] hover:text-white'
-                          }`}
-                        >
-                          {provider === prov.id && (
-                            <motion.span
-                              layoutId="settings-provider-pill"
-                              transition={SPRING_SNAPPY}
-                              className="absolute inset-0 rounded-full liquid-active-indicator -z-10"
-                            />
-                          )}
-                          {prov.label}
-                        </button>
-                      ))}
-                    </div>
+              {/* 2. Watch History (folded to last 3; hold to select & delete) */}
+              <div className="space-y-2.5">
+                <div className="flex items-center justify-between px-1">
+                  <div className="flex items-center gap-2">
+                    <h3 className="text-xs font-medium uppercase tracking-wider text-[#8A8F98]">
+                      Watch History
+                    </h3>
+                    <span className="font-mono text-[11px] text-[#8A8F98]">
+                      ({historyItems.length})
+                    </span>
                   </div>
+                  <div className="flex items-center gap-3">
+                    {selectedHistoryKeys.length > 0 ? (
+                      <>
+                        <span className="font-mono text-[11px] text-white">
+                          {selectedHistoryKeys.length} selected
+                        </span>
+                        <button
+                          onClick={deleteSelectedHistory}
+                          title="Delete selected history"
+                          aria-label="Delete selected history"
+                          className="w-7 h-7 rounded-full liquid-glass-pill text-white hover:text-rose-300 flex items-center justify-center transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          onClick={() => setSelectedHistoryKeys([])}
+                          className="text-xs text-[#8A8F98] hover:text-white transition-colors"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      historyItems.length > 0 && (
+                        <button
+                          onClick={() => setPage('history')}
+                          className="flex items-center gap-1 text-xs font-medium text-[#8A8F98] hover:text-white transition-colors"
+                        >
+                          <span>
+                            {historyItems.length > 3 ? `More (${historyItems.length - 3})` : 'All'}
+                          </span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+                <LiquidGlass radius={26} bezelWidth={18} refract>
+                  <div className="divide-y divide-white/[0.06]">
+                    {historyItems.slice(0, 3).map((item) => {
+                      const k = historyKeyOf(item)
+                      return (
+                        <HistoryItemRow
+                          key={`settings-${k}`}
+                          item={item}
+                          selectionMode={selectedHistoryKeys.length > 0}
+                          selected={selectedHistoryKeys.includes(k)}
+                          compact
+                          onOpen={() => openHistoryEntry(item)}
+                          onLongPress={() => startHistorySelection(item)}
+                          onToggleSelect={() => toggleHistorySelection(item)}
+                        />
+                      )
+                    })}
+                    {historyItems.length > 3 && (
+                      <button
+                        onClick={() => setPage('history')}
+                        className="w-full px-4 py-3 flex items-center justify-between text-xs text-[#8A8F98] hover:text-white hover:bg-white/[0.04] transition-colors"
+                      >
+                        <span>More watch history ({historyItems.length - 3} more)</span>
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    )}
+                    {historyItems.length === 0 && (
+                      <p className="text-xs text-[#8A8F98] text-center py-6">
+                        No watch history recorded yet.
+                      </p>
+                    )}
+                  </div>
+                </LiquidGlass>
+              </div>
 
+              {/* 3. Storage & Updates */}
+              <div className="space-y-2.5">
+                <h3 className="text-xs font-medium uppercase tracking-wider text-[#8A8F98] px-1">
+                  Storage & Updates
+                </h3>
+                <LiquidGlass radius={26} bezelWidth={18} refract>
                   <div className="p-4 flex items-center justify-between">
                     <div className="flex items-center gap-3 min-w-0 pr-4">
                       <Folder className="w-4 h-4 text-[#8A8F98] shrink-0" />
@@ -2544,83 +2480,8 @@ export default function App() {
                       </div>
                     </div>
                   </div>
-                </div>
-              </LiquidGlass>
-
-              {/* App updates (Android first) */}
-              <AppUpdateCard {...updateCardProps} />
-
-              {/* Watch History embedded inside Settings for clean mobile access */}
-              <div className="pt-3 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-medium tracking-tight text-white">Watch History</h3>
-                  <span className="font-mono text-[11px] text-[#8A8F98]">
-                    {historyItems.length} entries
-                  </span>
-                </div>
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="divide-y divide-white/[0.06] max-h-[45vh] overflow-y-auto">
-                    {historyItems.map((item) => (
-                      <div
-                        key={`settings-hist-${item.subject_id}-${item.season}-${item.episode}`}
-                        onClick={() =>
-                          openDetail(
-                            {
-                              id: {
-                                provider: (item.provider as ProviderKind) || 'moviebox',
-                                value: item.subject_id,
-                              },
-                              title: item.title,
-                              media_type: item.stype === 2 ? 'series' : 'movie',
-                              year: item.release_year || null,
-                              poster_url: item.cover_url,
-                              season_count: null,
-                            },
-                            item.season,
-                            item.episode,
-                          )
-                        }
-                        className="p-4 flex items-center justify-between hover:bg-white/[0.04] cursor-pointer transition-colors"
-                      >
-                        <div className="min-w-0 pr-3">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-medium text-white truncate">
-                              {item.title}
-                            </span>
-                            {item.stype === 2 && item.season > 0 && (
-                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] shrink-0">
-                                S{String(item.season).padStart(2, '0')}E
-                                {String(item.episode).padStart(2, '0')}
-                              </span>
-                            )}
-                          </div>
-                          <p className="font-mono text-[11px] text-[#8A8F98] mt-1">
-                            {item.formatted_progress}
-                          </p>
-                        </div>
-<div className="flex items-center gap-3 shrink-0">
-                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              handleRemoveHistory(item)
-                            }}
-                            title="Remove from history"
-                            aria-label={`Remove ${item.title} from history`}
-                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                    {historyItems.length === 0 && (
-                      <p className="text-xs text-[#8A8F98] text-center py-6">
-                        No watch history recorded yet.
-                      </p>
-                    )}
-                  </div>
                 </LiquidGlass>
+                <AppUpdateCard {...updateCardProps} />
               </div>
             </motion.div>
           )}
@@ -2736,79 +2597,6 @@ export default function App() {
                   </div>
                 </div>
               </LiquidGlass>
-
-              {/* Watch History embedded inside Settings for clean mobile access */}
-              <div className="pt-3 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-medium tracking-tight text-white">Watch History</h3>
-                  <span className="font-mono text-[11px] text-[#8A8F98]">
-                    {historyItems.length} entries
-                  </span>
-                </div>
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="divide-y divide-white/[0.06] max-h-[45vh] overflow-y-auto">
-                    {historyItems.map((item) => (
-                      <div
-                        key={`settings-hist-${item.subject_id}-${item.season}-${item.episode}`}
-                        onClick={() =>
-                          openDetail(
-                            {
-                              id: {
-                                provider: (item.provider as ProviderKind) || 'moviebox',
-                                value: item.subject_id,
-                              },
-                              title: item.title,
-                              media_type: item.stype === 2 ? 'series' : 'movie',
-                              year: item.release_year || null,
-                              poster_url: item.cover_url,
-                              season_count: null,
-                            },
-                            item.season,
-                            item.episode,
-                          )
-                        }
-                        className="p-4 flex items-center justify-between hover:bg-white/[0.04] cursor-pointer transition-colors"
-                      >
-                        <div className="min-w-0 pr-3">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-medium text-white truncate">
-                              {item.title}
-                            </span>
-                            {item.stype === 2 && item.season > 0 && (
-                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] shrink-0">
-                                S{String(item.season).padStart(2, '0')}E
-                                {String(item.episode).padStart(2, '0')}
-                              </span>
-                            )}
-                          </div>
-                          <p className="font-mono text-[11px] text-[#8A8F98] mt-1">
-                            {item.formatted_progress}
-                          </p>
-                        </div>
-<div className="flex items-center gap-3 shrink-0">
-                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              handleRemoveHistory(item)
-                            }}
-                            title="Remove from history"
-                            aria-label={`Remove ${item.title} from history`}
-                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                    {historyItems.length === 0 && (
-                      <p className="text-xs text-[#8A8F98] text-center py-6">
-                        No watch history recorded yet.
-                      </p>
-                    )}
-                  </div>
-                </LiquidGlass>
-              </div>
             </motion.div>
           </>
         )}
@@ -2893,79 +2681,6 @@ export default function App() {
                   </div>
                 )}
               </LiquidGlass>
-
-              {/* Watch History embedded inside Settings for clean mobile access */}
-              <div className="pt-3 space-y-3">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-medium tracking-tight text-white">Watch History</h3>
-                  <span className="font-mono text-[11px] text-[#8A8F98]">
-                    {historyItems.length} entries
-                  </span>
-                </div>
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="divide-y divide-white/[0.06] max-h-[45vh] overflow-y-auto">
-                    {historyItems.map((item) => (
-                      <div
-                        key={`settings-hist-${item.subject_id}-${item.season}-${item.episode}`}
-                        onClick={() =>
-                          openDetail(
-                            {
-                              id: {
-                                provider: (item.provider as ProviderKind) || 'moviebox',
-                                value: item.subject_id,
-                              },
-                              title: item.title,
-                              media_type: item.stype === 2 ? 'series' : 'movie',
-                              year: item.release_year || null,
-                              poster_url: item.cover_url,
-                              season_count: null,
-                            },
-                            item.season,
-                            item.episode,
-                          )
-                        }
-                        className="p-4 flex items-center justify-between hover:bg-white/[0.04] cursor-pointer transition-colors"
-                      >
-                        <div className="min-w-0 pr-3">
-                          <div className="flex items-center gap-2">
-                            <span className="text-xs font-medium text-white truncate">
-                              {item.title}
-                            </span>
-                            {item.stype === 2 && item.season > 0 && (
-                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] shrink-0">
-                                S{String(item.season).padStart(2, '0')}E
-                                {String(item.episode).padStart(2, '0')}
-                              </span>
-                            )}
-                          </div>
-                          <p className="font-mono text-[11px] text-[#8A8F98] mt-1">
-                            {item.formatted_progress}
-                          </p>
-                        </div>
-<div className="flex items-center gap-3 shrink-0">
-                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation()
-                              handleRemoveHistory(item)
-                            }}
-                            title="Remove from history"
-                            aria-label={`Remove ${item.title} from history`}
-                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                    {historyItems.length === 0 && (
-                      <p className="text-xs text-[#8A8F98] text-center py-6">
-                        No watch history recorded yet.
-                      </p>
-                    )}
-                  </div>
-                </LiquidGlass>
-              </div>
             </motion.div>
           </motion.div>
         )}
