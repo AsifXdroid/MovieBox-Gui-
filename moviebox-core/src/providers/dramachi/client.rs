@@ -397,8 +397,15 @@ impl DramachiClient {
         let mut episodes = data.episode_list.unwrap_or_default();
         episodes.sort_by_key(|ep| parse_episode_number(&ep.f_title).unwrap_or(usize::MAX));
         if let Ok(mut lock) = self.eplist_cache.lock() {
+            lock.retain(|_, (ts, _)| ts.elapsed() < Duration::from_secs(60));
             if lock.len() >= 16 {
-                lock.clear();
+                if let Some(oldest_key) = lock
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    lock.remove(&oldest_key);
+                }
             }
             lock.insert(key, (std::time::Instant::now(), episodes.clone()));
         }
@@ -443,11 +450,19 @@ impl DramachiClient {
             .or_else(|| file_info.f_title.clone())
             .unwrap_or_else(|| format!("{fid}.mkv"));
 
+        let host = host_info.host.trim().trim_end_matches('/');
+        if host.is_empty() || host.contains("://") || host.contains('/') || host.contains('@') {
+            return Err(DramachiError::Parsing("invalid hostInfo host in getFile".to_string()));
+        }
         let stream_url = format!(
-            "https://{}/cdn/{}",
-            host_info.host.trim_end_matches('/'),
+            "https://{host}/cdn/{}",
             raw_url.trim_start_matches('/')
         );
+        let parsed = url::Url::parse(&stream_url)
+            .map_err(|e| DramachiError::Parsing(format!("invalid stream url: {e}")))?;
+        if parsed.scheme() != "https" && parsed.scheme() != "http" {
+            return Err(DramachiError::Parsing("unsupported stream url scheme".to_string()));
+        }
 
         Ok((stream_url, filename))
     }
@@ -475,8 +490,12 @@ impl DramachiClient {
             let mut resolved_rip = None;
             if let Some(seasons_map) = &data.seasons {
                 if season > 0 {
-                    let target_season_key = format!("Season {:02}", season);
-                    if let Some(group) = seasons_map.get(&target_season_key) {
+                    let padded_key = format!("Season {:02}", season);
+                    let plain_key = format!("Season {season}");
+                    if let Some(group) = seasons_map
+                        .get(&padded_key)
+                        .or_else(|| seasons_map.get(&plain_key))
+                    {
                         resolved_rip = group
                             .versions
                             .as_ref()

@@ -182,6 +182,10 @@ export default function App() {
   const [selectedEpisode, setSelectedEpisode] = useState(1)
   const detailSeqRef = useRef(0)
   const streamSeqRef = useRef(0)
+  const launchingPlayerRef = useRef(false)
+  const browseItemsRef = useRef<CatalogItem[]>([])
+  browseItemsRef.current = browseItems
+  const prefsSaveTimerRef = useRef<number | null>(null)
   const [releases, setReleases] = useState<Release[]>([])
   const [subtitles, setSubtitles] = useState<SubtitleOption[]>([])
   const [streamsLoading, setStreamsLoading] = useState(false)
@@ -610,7 +614,7 @@ export default function App() {
     const q = cmdQuery.trim()
     if (!q) {
       cmdSearchSeqRef.current += 1
-      setCmdResults(browseItems.slice(0, 10))
+      setCmdResults(browseItemsRef.current.slice(0, 10))
       setCmdSearching(false)
       return
     }
@@ -633,7 +637,7 @@ export default function App() {
         })
     }, 300)
     return () => clearTimeout(timer)
-  }, [cmdQuery, cmdOpen, provider, browseItems, inTauri])
+  }, [cmdQuery, cmdOpen, provider, inTauri])
 
   useEffect(() => {
     setCmdIndex(0)
@@ -720,9 +724,20 @@ export default function App() {
       if (detailSeq !== detailSeqRef.current) return
       setDetails(d)
       const isSeries = d.media_type === 'series' || d.seasons.length > 0
-      const se = isSeries ? initialSeason ?? d.seasons[0]?.number ?? 1 : 0
+      const matchedSeason =
+        isSeries && initialSeason !== undefined
+          ? d.seasons.find((s) => s.number === initialSeason)
+          : undefined
+      const se = isSeries ? (matchedSeason?.number ?? d.seasons[0]?.number ?? 1) : 0
+      const activeSeasonObj = isSeries
+        ? d.seasons.find((s) => s.number === se) ?? d.seasons[0]
+        : undefined
+      const matchedEp =
+        isSeries && initialEpisode !== undefined
+          ? activeSeasonObj?.episodes.find((e) => e.number === initialEpisode)
+          : undefined
       const ep = isSeries
-        ? initialEpisode ?? d.seasons.find((s) => s.number === se)?.episodes[0]?.number ?? 1
+        ? (matchedEp?.number ?? activeSeasonObj?.episodes[0]?.number ?? 1)
         : 0
       setSelectedSeason(se)
       setSelectedEpisode(ep)
@@ -774,26 +789,32 @@ export default function App() {
   }
 
   const handlePlay = async (releaseOverride?: Release | null) => {
+    if (launchingPlayerRef.current || detailsLoading) return
     let rel = releaseOverride ?? selectedRelease
-    if (!details && !selectedCatalog) return
+    if (!details) {
+      if (selectedCatalog) showToast('Details are still unavailable — try reopening this title')
+      return
+    }
     const item = details
-    const title = item?.title ?? selectedCatalog?.title ?? 'Media'
-    const prov = item?.id.provider ?? selectedCatalog?.id.provider ?? 'moviebox'
-    const id = item?.id.value ?? selectedCatalog?.id.value ?? ''
+    const title = item.title
+    const prov = item.id.provider
+    const id = item.id.value
     if (!inTauri) {
       showToast(`Preview mode: launch via Tauri to play ${title} in ${player}`)
       return
     }
 
     const detailSeq = detailSeqRef.current
+    launchingPlayerRef.current = true
     setLaunchingPlayer(true)
     try {
       let activeSub = selectedSubtitle
       let allReleases = releases
       if (!rel) {
-        const siblings = item?.dubs.map((x) => x.subject_id) ?? []
+        const siblings = item.dubs.map((x) => x.subject_id)
+        const streamSeq = ++streamSeqRef.current
         const res = await getEpisodeStreams(prov, id, selectedSeason, selectedEpisode, siblings)
-        if (detailSeq !== detailSeqRef.current) return
+        if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
         setReleases(res.releases)
         setSubtitles(res.subtitles)
         allReleases = res.releases
@@ -842,6 +863,7 @@ export default function App() {
         ...req,
         player,
       })
+      if (detailSeq !== detailSeqRef.current) return
       showToast(msg)
       if ((isAndroid && player === 'builtin') || !isAndroid) {
         const hit = historyItems.find(
@@ -863,23 +885,29 @@ export default function App() {
         setPlayerPolling(true)
       }
     } catch (e) {
-      showToast(String(e))
+      if (detailSeq === detailSeqRef.current) showToast(String(e))
     } finally {
+      launchingPlayerRef.current = false
       setLaunchingPlayer(false)
     }
   }
 
   const playAdjacentEpisode = async (offset: 1 | -1) => {
-    if (!details || activeSeasons.length === 0) return
+    if (launchingPlayerRef.current || !details || activeSeasons.length === 0) return
     const target = getAdjacentEpisode(offset)
     if (!target) return
 
+    const detailSeq = detailSeqRef.current
+    const streamSeq = ++streamSeqRef.current
+    const item = details
+    launchingPlayerRef.current = true
     setSelectedSeason(target.se)
     setSelectedEpisode(target.ep)
     setLaunchingPlayer(true)
     try {
-      const siblings = details.dubs.map((x) => x.subject_id)
-      const res = await getEpisodeStreams(details.id.provider, details.id.value, target.se, target.ep, siblings)
+      const siblings = item.dubs.map((x) => x.subject_id)
+      const res = await getEpisodeStreams(item.id.provider, item.id.value, target.se, target.ep, siblings)
+      if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
       setReleases(res.releases)
       setSubtitles(res.subtitles)
       const nextRel = res.releases[0] ?? null
@@ -894,12 +922,12 @@ export default function App() {
       const preceding = getPrevEpisode(target.se, target.ep)
       const req = {
         player,
-        provider: details.id.provider,
-        subject_id: details.id.value,
-        title: details.title,
-        cover_url: details.poster_url,
-        media_type: details.media_type,
-        year: details.year,
+        provider: item.id.provider,
+        subject_id: item.id.value,
+        title: item.title,
+        cover_url: item.poster_url,
+        media_type: item.media_type,
+        year: item.year,
         season: target.se,
         episode: target.ep,
         release: nextRel,
@@ -923,22 +951,24 @@ export default function App() {
         ...req,
         player,
       })
+      if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
       showToast(msg)
       if ((isAndroid && player === 'builtin') || !isAndroid) {
         androidTrackRef.current = {
-          provider: details.id.provider,
-          subjectId: details.id.value,
+          provider: item.id.provider,
+          subjectId: item.id.value,
           season: target.se,
           episode: target.ep,
           duration: 0,
-          title: details.title,
+          title: item.title,
         }
         androidLastSavedRef.current = 0
         setPlayerPolling(true)
       }
     } catch (e) {
-      showToast(String(e))
+      if (detailSeq === detailSeqRef.current) showToast(String(e))
     } finally {
+      launchingPlayerRef.current = false
       setLaunchingPlayer(false)
     }
   }
@@ -1009,13 +1039,16 @@ export default function App() {
   }
 
   const updatePlayerPrefs = (patch: Partial<PlayerPrefs>) => {
-    setPlayerPrefs((prev) => {
-      const next = { ...prev, ...patch }
-      if (inTauri) {
-        savePlayerPrefs(next).catch((e) => showToast(String(e)))
-      }
-      return next
-    })
+    const next = { ...playerPrefs, ...patch }
+    setPlayerPrefs(next)
+    if (!inTauri) return
+    if (prefsSaveTimerRef.current !== null) {
+      window.clearTimeout(prefsSaveTimerRef.current)
+    }
+    prefsSaveTimerRef.current = window.setTimeout(() => {
+      prefsSaveTimerRef.current = null
+      savePlayerPrefs(next).catch((e) => showToast(String(e)))
+    }, 150)
   }
 
   const persistSettings = (nextPlayer: string, nextProvider: ProviderKind, nextDir: string) => {
@@ -1448,19 +1481,23 @@ export default function App() {
                         whileTap={{ scale: 0.97 }}
                         transition={SPRING_SNAPPY}
                         onClick={() => handlePlay()}
-                        disabled={launchingPlayer}
+                        disabled={launchingPlayer || detailsLoading || !details}
                         className="h-9 px-5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 disabled:opacity-60 text-xs font-medium inline-flex items-center gap-2 transition-colors shadow-lg"
                       >
-                        {launchingPlayer || streamsLoading ? (
+                        {launchingPlayer || streamsLoading || detailsLoading ? (
                           <Loader2 className="w-3.5 h-3.5 animate-spin" />
                         ) : (
                           <Play className="w-3.5 h-3.5 fill-current" />
                         )}
                         {launchingPlayer
                           ? `Launching ${formatPlayerName(player)}...`
-                          : streamsLoading
-                            ? 'Loading streams...'
-                            : `Play in ${formatPlayerName(player)}`}
+                          : detailsLoading
+                            ? 'Loading details...'
+                            : !details
+                              ? 'Details unavailable'
+                              : streamsLoading
+                                ? 'Loading streams...'
+                                : `Play in ${formatPlayerName(player)}`}
                       </motion.button>
 
                       {activeSeasons.length > 0 && (

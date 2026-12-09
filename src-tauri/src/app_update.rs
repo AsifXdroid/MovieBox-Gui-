@@ -51,19 +51,24 @@ fn now_secs() -> u64 {
 }
 
 /// Semver-ish comparison: true when `latest` is newer than `current`.
-/// Handles an optional leading `v`. Falls back to a plain string
-/// comparison for non-semver tags (any different tag counts as newer).
+/// Handles an optional leading `v`, `+build` metadata, and `-prerelease` tags
+/// (a stable release `0.2.2` is newer than `0.2.2-rc1`, never the reverse).
 pub fn is_newer_version(current: &str, latest: &str) -> bool {
-    let parse = |v: &str| {
-        let v = v.trim_start_matches('v');
-        let parts: Vec<u64> = v
-            .split(|c| c == '.' || c == '-')
+    let parse = |raw: &str| -> (Vec<u64>, Option<String>) {
+        let stripped = raw.trim_start_matches('v');
+        let no_build = stripped.split('+').next().unwrap_or(stripped);
+        let (core, pre) = match no_build.split_once('-') {
+            Some((c, p)) if !p.is_empty() => (c, Some(p.to_ascii_lowercase())),
+            _ => (no_build, None),
+        };
+        let parts: Vec<u64> = core
+            .split('.')
             .filter_map(|p| p.parse::<u64>().ok())
             .collect();
-        parts
+        (parts, pre)
     };
-    let cur = parse(current);
-    let lat = parse(latest);
+    let (cur, cur_pre) = parse(current);
+    let (lat, lat_pre) = parse(latest);
     if cur.is_empty() || lat.is_empty() {
         return latest.trim_start_matches('v') != current.trim_start_matches('v');
     }
@@ -75,7 +80,12 @@ pub fn is_newer_version(current: &str, latest: &str) -> bool {
             return l > c;
         }
     }
-    false
+    match (cur_pre, lat_pre) {
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (Some(c), Some(l)) => l > c,
+        (None, None) => false,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -499,36 +509,56 @@ pub async fn download_app_update(
         }
     }
 
-    // Verify SHA-256 checksum when SHA256SUMS is provided by the release.
+    // Strictly verify SHA-256 checksum whenever SHA256SUMS is advertised by the release.
     if let Some(sums_url) = sha256_url.as_deref().filter(|u| !u.trim().is_empty()) {
-        if let Ok(parsed_sums) = url::Url::parse(sums_url) {
-            let shost = parsed_sums.host_str().unwrap_or("");
-            if is_allowed_github_download_host(shost) {
-                if let Ok(sresp) = client.get(sums_url).send().await {
-                    let sfinal = sresp.url().host_str().unwrap_or("");
-                    if sresp.status().is_success() && is_allowed_github_download_host(sfinal) {
-                        if let Ok(sums_text) = sresp.text().await {
-                            if sums_text.contains(&filename) {
-                                let tmp_verify = tmp_path.clone();
-                                let fname_verify = filename.clone();
-                                let verify_res = tokio::task::spawn_blocking(move || {
-                                    moviebox_tui::updater::verify::verify_checksum(
-                                        &tmp_verify,
-                                        &sums_text,
-                                        &fname_verify,
-                                    )
-                                })
-                                .await
-                                .map_err(|e| format!("checksum verification failed: {e}"))?;
-                                if let Err(e) = verify_res {
-                                    let _ = tokio::fs::remove_file(&tmp_path).await;
-                                    return Err(format!("Update verification failed: {e}"));
-                                }
-                            }
-                        }
-                    }
-                }
+        let parsed_sums = match url::Url::parse(sums_url) {
+            Ok(u) => u,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!("Bad SHA256SUMS URL: {e}"));
             }
+        };
+        let shost = parsed_sums.host_str().unwrap_or("");
+        if !is_allowed_github_download_host(shost) {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("Refusing SHA256SUMS from unexpected host: {shost}"));
+        }
+        let sresp = match client.get(sums_url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!("Failed to download SHA256SUMS: {e}"));
+            }
+        };
+        let sfinal = sresp.url().host_str().unwrap_or("");
+        if !is_allowed_github_download_host(sfinal) {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!(
+                "Refusing SHA256SUMS redirected to unexpected host: {sfinal}"
+            ));
+        }
+        if !sresp.status().is_success() {
+            let status = sresp.status();
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("Failed to download SHA256SUMS: HTTP {status}"));
+        }
+        let sums_text = match sresp.text().await {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&tmp_path).await;
+                return Err(format!("Failed to read SHA256SUMS: {e}"));
+            }
+        };
+        let tmp_verify = tmp_path.clone();
+        let fname_verify = filename.clone();
+        let verify_res = tokio::task::spawn_blocking(move || {
+            moviebox_tui::updater::verify::verify_checksum(&tmp_verify, &sums_text, &fname_verify)
+        })
+        .await
+        .map_err(|e| format!("Checksum verification failed: {e}"))?;
+        if let Err(e) = verify_res {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("Update verification failed: {e}"));
         }
     }
 
@@ -705,6 +735,9 @@ mod tests {
         assert!(is_newer_version("v0.2.1", "v0.3.0"));
         assert!(!is_newer_version("0.2.1", "0.2.1"));
         assert!(!is_newer_version("0.2.2", "0.2.1"));
+        assert!(is_newer_version("0.2.2-rc1", "0.2.2"));
+        assert!(!is_newer_version("0.2.2", "0.2.2-rc1"));
+        assert!(is_newer_version("0.2.2-rc1", "0.2.2-rc2"));
     }
 
     #[test]

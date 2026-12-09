@@ -240,8 +240,10 @@ pub fn rotate_corrupt_file(path: &std::path::Path, label: &str) {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let corrupt_path = path.with_extension(format!("corrupt.{stamp}"));
+        .as_millis();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".corrupt.{stamp}.{}", std::process::id()));
+    let corrupt_path = PathBuf::from(name);
     log::error!(
         "failed to parse {label} from {}, rotating to {}",
         crate::logging::sanitize_path(path),

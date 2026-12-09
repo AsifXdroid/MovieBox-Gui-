@@ -806,20 +806,28 @@ fn parse_content_range(value: &str) -> Result<(u64, Option<u64>), DownloadError>
     let (range, total) = value
         .split_once('/')
         .ok_or_else(|| DownloadError::InvalidRange(value.into()))?;
-    let (start, _) = range
+    let (start_str, end_str) = range
         .split_once('-')
         .ok_or_else(|| DownloadError::InvalidRange(value.into()))?;
-    let start = start
+    let start: u64 = start_str
         .parse()
         .map_err(|_| DownloadError::InvalidRange(value.into()))?;
+    let end: u64 = end_str
+        .parse()
+        .map_err(|_| DownloadError::InvalidRange(value.into()))?;
+    if start > end {
+        return Err(DownloadError::InvalidRange(value.into()));
+    }
     let total = if total == "*" {
         None
     } else {
-        Some(
-            total
-                .parse()
-                .map_err(|_| DownloadError::InvalidRange(value.into()))?,
-        )
+        let t: u64 = total
+            .parse()
+            .map_err(|_| DownloadError::InvalidRange(value.into()))?;
+        if end >= t {
+            return Err(DownloadError::InvalidRange(value.into()));
+        }
+        Some(t)
     };
     Ok((start, total))
 }

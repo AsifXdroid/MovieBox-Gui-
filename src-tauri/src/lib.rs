@@ -380,7 +380,7 @@ async fn play_media(
                 }
                 guard.clone().ok_or("Stream proxy unavailable")?
             };
-            let (proxied_url, proxied_sub, _) = proxy
+            let (proxied_url, proxied_sub) = proxy
                 .register(StreamEntry {
                     url: stream_url.clone(),
                     headers: headers.clone(),
@@ -428,7 +428,7 @@ async fn play_media(
                         }
                         guard.clone().ok_or("Stream proxy unavailable")?
                     };
-                    let (p_url, _, _) = proxy
+                    let (p_url, _) = proxy
                         .register(StreamEntry {
                             url: r_url.clone(),
                             headers: r_headers.clone(),
@@ -595,7 +595,7 @@ async fn play_media(
                     }
                     guard.clone().ok_or("Stream proxy unavailable")?
                 };
-                let (proxied_url, _, _) = proxy
+                let (proxied_url, _) = proxy
                     .register(StreamEntry {
                         url: stream_url.clone(),
                         headers: headers.clone(),
@@ -886,7 +886,7 @@ async fn spawn_download_worker(
                 }
                 guard.clone().ok_or("Stream proxy unavailable")?
             };
-            let (proxy_url, _, _) = proxy
+            let (proxy_url, _) = proxy
                 .register(StreamEntry {
                     url: download_url,
                     headers: dl_headers,

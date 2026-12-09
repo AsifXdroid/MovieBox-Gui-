@@ -624,21 +624,6 @@ class PlayerActivity : AppCompatActivity() {
       col.addView(hScroll)
     }
 
-    fun makeChoicePill(label: String, active: Boolean, onClick: () -> Unit): TextView {
-      return TextView(this).apply {
-        text = label
-        textSize = 11.5f
-        gravity = Gravity.CENTER
-        setPadding(dp(11), dp(4), dp(11), dp(4))
-        styleGlassPill(this, active)
-        layoutParams = LinearLayout.LayoutParams(
-          LinearLayout.LayoutParams.WRAP_CONTENT,
-          LinearLayout.LayoutParams.WRAP_CONTENT,
-        ).apply { rightMargin = dp(6) }
-        setOnClickListener { onClick() }
-      }
-    }
-
     // 1. Video Quality
     addSectionLabel("Video Quality")
     addPillRow { row ->
@@ -651,7 +636,7 @@ class PlayerActivity : AppCompatActivity() {
     captionTogglePills.clear()
     captionThemePills.clear()
     addPillRow { row ->
-      val offPill = makeChoicePill("Off", !captionsEnabled) {
+      val offPill = makeSettingsPill("Off", !captionsEnabled) {
         if (captionsEnabled) {
           toggleCaptions()
         }
@@ -662,7 +647,7 @@ class PlayerActivity : AppCompatActivity() {
 
       val themes = listOf("default" to "Default", "yellow" to "Yellow", "large" to "Large")
       themes.forEach { (key, label) ->
-        val pill = makeChoicePill(label, captionsEnabled && captionTheme == key) {
+        val pill = makeSettingsPill(label, captionsEnabled && captionTheme == key) {
           if (!captionsEnabled) {
             toggleCaptions()
           }
@@ -681,7 +666,7 @@ class PlayerActivity : AppCompatActivity() {
     addPillRow { row ->
       speeds.forEachIndexed { idx, s ->
         val label = if (s == 1.0f) "1x" else "${s}x"
-        val pill = makeChoicePill(label, idx == speedIndex) {
+        val pill = makeSettingsPill(label, idx == speedIndex) {
           speedIndex = idx
           exoPlayer?.setPlaybackSpeed(speeds[speedIndex])
           refreshSettingsSelections()
@@ -696,7 +681,7 @@ class PlayerActivity : AppCompatActivity() {
     aspectPills.clear()
     addPillRow { row ->
       aspectLabels.forEachIndexed { idx, label ->
-        val pill = makeChoicePill(label, idx == aspectIndex) {
+        val pill = makeSettingsPill(label, idx == aspectIndex) {
           aspectIndex = idx
           playerView.resizeMode = aspectModes[aspectIndex]
           refreshSettingsSelections()
@@ -793,7 +778,7 @@ class PlayerActivity : AppCompatActivity() {
   private fun refreshSettingsSelections() {
     qualityPills.forEach { (q, tv) ->
       val isSelected = q.equals(qualityPref, ignoreCase = true) ||
-        (releaseQualities.size <= 1 && detectedTrackHeights.size == 1)
+        (qualityPills.size == 1 && q.contains("Single Source"))
       styleGlassPill(tv, isSelected)
     }
     captionTogglePills.forEach { (en, tv) -> styleGlassPill(tv, en == captionsEnabled) }
@@ -1303,6 +1288,7 @@ class PlayerActivity : AppCompatActivity() {
       it.release()
     }
     exoPlayer = null
+    trackSelector = null
     playerView.player = null
   }
 

@@ -1,16 +1,14 @@
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{BuildHasher, Hasher};
-use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use futures::StreamExt;
 use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE};
 use reqwest::Client;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
 use tokio::sync::RwLock;
 use url::Url;
 
@@ -118,7 +116,7 @@ impl LocalStreamProxy {
         Ok(proxy)
     }
 
-    pub async fn register(&self, entry: StreamEntry) -> (String, Option<String>, String) {
+    pub async fn register(&self, entry: StreamEntry) -> (String, Option<String>) {
         let token = generate_token();
         let has_sub = entry
             .subtitle_url
@@ -133,13 +131,12 @@ impl LocalStreamProxy {
         }
 
         let stream_url = format!("http://127.0.0.1:{}/p/{}/{}", self.port, token, filename);
-        let transmux_url = format!("http://127.0.0.1:{}/transmux/{}.mp4", self.port, token);
         let sub_url = if has_sub {
             Some(format!("http://127.0.0.1:{}/sub/{}.vtt", self.port, token))
         } else {
             None
         };
-        (stream_url, sub_url, transmux_url)
+        (stream_url, sub_url)
     }
 }
 
@@ -319,109 +316,7 @@ async fn handle_connection(
         return Ok(());
     }
 
-    // 2. Live ffmpeg transmux via local proxy (handles HEVC/MKV/DASH -> H.264/AAC MP4)
-    if let Some(token) = path_only
-        .strip_prefix("/transmux/")
-        .and_then(|s| s.strip_suffix(".mp4"))
-    {
-        let entry = entries.write().await.get_and_touch(token);
-        let Some(entry) = entry else {
-            writer.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await?;
-            return Ok(());
-        };
-
-        if method == "HEAD" {
-            let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: none\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-            writer.write_all(header.as_bytes()).await?;
-            return Ok(());
-        }
-
-        let filename = filename_from_url(&entry.url);
-        let local_input = format!("http://127.0.0.1:{port}/p/{token}/{filename}");
-
-        let mut cmd = Command::new("ffmpeg");
-        for var in [
-            "LD_LIBRARY_PATH",
-            "LD_PRELOAD",
-            "APPIMAGE",
-            "APPDIR",
-            "OWD",
-            "GST_PLUGIN_PATH",
-            "GST_PLUGIN_SYSTEM_PATH",
-            "QT_PLUGIN_PATH",
-        ] {
-            cmd.env_remove(var);
-        }
-
-        // Parse optional ?start=SEC for seeking during transmux
-        let start_sec = raw_target
-            .split('?')
-            .nth(1)
-            .and_then(|q| {
-                q.split('&')
-                    .find_map(|kv| kv.strip_prefix("start="))
-                    .and_then(|v| v.parse::<f64>().ok())
-            })
-            .filter(|&s| s > 0.5);
-
-        cmd.arg("-loglevel").arg("error");
-        if let Some(sec) = start_sec {
-            cmd.arg("-ss").arg(format!("{sec:.2}"));
-        }
-        cmd.args([
-            "-i",
-            &local_input,
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a:0?",
-            "-vf",
-            "scale='min(1280,iw)':-2",
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-tune",
-            "zerolatency",
-            "-pix_fmt",
-            "yuv420p",
-            "-crf",
-            "23",
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-movflags",
-            "frag_keyframe+empty_moov+default_base_moof",
-            "-f",
-            "mp4",
-            "pipe:1",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-        let mut child = cmd.spawn()?;
-        let mut stdout = child.stdout.take().ok_or("ffmpeg stdout missing")?;
-        let header = "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: none\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
-        writer.write_all(header.as_bytes()).await?;
-
-        let mut buf = vec![0u8; 32 * 1024];
-        loop {
-            let n = stdout.read(&mut buf).await?;
-            if n == 0 {
-                break;
-            }
-            if writer.write_all(&buf[..n]).await.is_err() {
-                break;
-            }
-        }
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Ok(());
-    }
-
-    // 3. Resolve /p/<token>/<subpath?query> or /u/<token>/<scheme>/<rest?query>
+    // 2. Resolve /p/<token>/<subpath?query> or /u/<token>/<scheme>/<rest?query>
     let resolved: Option<(String, StreamEntry)> = if let Some(rest) = raw_target.strip_prefix("/p/") {
         if let Some((token, rel_path)) = rest.split_once('/') {
             let entry = entries.write().await.get_and_touch(token);

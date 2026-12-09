@@ -51,6 +51,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   prepare-release:
     name: Prepare Release
@@ -73,18 +77,13 @@ jobs:
             exit 1
           fi
 
-      - name: Read version & ensure GitHub Release exists
+      - name: Read version from tauri.conf.json
         id: version
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           VERSION=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
           TAG="v${VERSION}"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --title "$TAG" --generate-notes --latest
-          fi
 
   build-android:
     name: Build Android APK
@@ -220,14 +219,13 @@ jobs:
           name: moviebox-android-debug-${{ needs.prepare-release.outputs.version }}
           path: MovieBox-Android-${{ needs.prepare-release.outputs.version }}-debug.apk
 
-      - name: Upload signed APK to GitHub Release
+      - name: Upload signed APK as workflow artifact
         if: steps.signing.outputs.signed == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG="${{ needs.prepare-release.outputs.tag }}"
-          VERSION="${{ needs.prepare-release.outputs.version }}"
-          gh release upload "$TAG" "MovieBox-Android-${VERSION}.apk" --clobber
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets-android
+          path: MovieBox-Android-${{ needs.prepare-release.outputs.version }}.apk
+          if-no-files-found: error
 
   build-desktop:
     name: Build Desktop Bundles
@@ -235,23 +233,36 @@ jobs:
     uses: ./.github/workflows/desktop-release.yml
     with:
       tag_name: ${{ needs.prepare-release.outputs.tag }}
+      upload_as_artifact: true
     secrets: inherit
 
-  finalize-checksums:
-    name: Publish SHA256SUMS
+  publish-release:
+    name: Publish Combined Release
     needs: [prepare-release, build-android, build-desktop]
-    if: always() && (needs.build-android.result == 'success' || needs.build-desktop.result == 'success')
     runs-on: ubuntu-latest
     steps:
-      - name: Compute and upload SHA256SUMS for release assets
+      - name: Download built release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-assets-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS & publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           TAG="${{ needs.prepare-release.outputs.tag }}"
-          mkdir -p "$RUNNER_TEMP/assets"
-          gh release download "$TAG" --dir "$RUNNER_TEMP/assets" --clobber || true
-          rm -f "$RUNNER_TEMP/assets/SHA256SUMS"
-          if [ -n "$(ls -A "$RUNNER_TEMP/assets")" ]; then
-            (cd "$RUNNER_TEMP/assets" && sha256sum * > SHA256SUMS)
-            gh release upload "$TAG" "$RUNNER_TEMP/assets/SHA256SUMS" --clobber
+          cd release-assets
+          rm -f SHA256SUMS
+          if [ -z "$(ls -A .)" ]; then
+            echo "::error::No release assets produced."
+            exit 1
+          fi
+          sha256sum * > SHA256SUMS
+          ls -la
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" * --clobber
+          else
+            gh release create "$TAG" * --title "$TAG" --generate-notes --latest
           fi
