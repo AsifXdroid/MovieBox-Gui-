@@ -458,7 +458,7 @@ pub fn moviebox_resource_item_to_release(item: &serde_json::Value) -> Release {
         .unwrap_or("Unknown Release")
         .to_string();
 
-    let resolution = item.get("resolution").and_then(|r| {
+    let mut resolution = item.get("resolution").and_then(|r| {
         if let Some(n) = r.as_u64() {
             Some(format!("{n}p"))
         } else if let Some(n) = r.as_i64() {
@@ -545,6 +545,14 @@ pub fn moviebox_resource_item_to_release(item: &serde_json::Value) -> Release {
             headers: vec![],
             direct_file: false,
         });
+    }
+
+    // A `/low/480p/` link is a 480p stream even when the item claims a
+    // higher resolution; trust the URL over the provider's field.
+    if let Some(link) = resource_link {
+        if let Some(hint) = url_quality_hint(link) {
+            resolution = Some(format!("{hint}p"));
+        }
     }
 
     Release {
@@ -779,6 +787,22 @@ pub fn resolve_dash_manifest_from_policy(sign_cookie: &str) -> Option<String> {
     None
 }
 
+/// Resolution the stream URL itself advertises, e.g. a `/low/480p/` CDN path is
+/// a 480p stream whatever the provider's `resolutions` list claims.
+/// Returns `None` when the URL carries no `/<N>p/` quality segment.
+fn url_quality_hint(url: &str) -> Option<u32> {
+    let lower = url.to_ascii_lowercase();
+    ["480p", "720p", "1080p", "2160p"]
+        .into_iter()
+        .filter_map(|tag| {
+            lower
+                .contains(&format!("/{tag}/"))
+                .then(|| tag.trim_end_matches('p').parse::<u32>().ok())
+                .flatten()
+        })
+        .min()
+}
+
 pub fn moviebox_play_info_json_to_releases(
     payload: &serde_json::Value,
     season: usize,
@@ -875,11 +899,18 @@ pub fn moviebox_play_info_json_to_releases(
         parsed_resolutions.sort_unstable_by(|a, b| b.cmp(a));
         parsed_resolutions.dedup();
 
-        let res_list = if parsed_resolutions.is_empty() {
+        let mut res_list = if parsed_resolutions.is_empty() {
             vec![1080]
         } else {
             parsed_resolutions
         };
+        // The provider's `resolutions` list is a claim about the title, not
+        // the URL: a `/low/480p/` manifest must not spawn 1080p/720p
+        // releases for itself. Clamp to what the URL actually advertises.
+        if let Some(hint) = url_quality_hint(&playable_url) {
+            let clamped: Vec<u32> = res_list.iter().copied().filter(|r| *r <= hint).collect();
+            res_list = if clamped.is_empty() { vec![hint] } else { clamped };
+        }
 
         let is_preview = playable_url.to_ascii_lowercase().contains("/preview/");
         let codec_disp = codec.as_deref().unwrap_or(format_type);
@@ -1665,5 +1696,47 @@ mod tests {
         let releases = moviebox_resource_json_to_releases(&payload);
         assert_eq!(releases.len(), 1);
         assert_eq!(releases[0].filename, "Valid Stream");
+    }
+
+    #[test]
+    fn test_play_info_low_480p_url_clamped_to_480p() {
+        // The provider lists "1080,720,480" but the URL itself is a
+        // /low/480p/ stream: it must yield exactly one 480p release, not
+        // three releases mislabeled up to 1080p.
+        let payload = json!({
+            "code": 0,
+            "data": {
+                "title": "Sample Movie",
+                "streams": [
+                    {
+                        "id": "9999",
+                        "format": "MP4",
+                        "codecName": "h264",
+                        "size": "500000000",
+                        "resolutions": "1080,720,480",
+                        "url": "https://cdn.example.com/low/480p/index.mpd",
+                        "signCookie": ""
+                    }
+                ]
+            }
+        });
+
+        let releases = moviebox_play_info_json_to_releases(&payload, 0, 0, "TestAgent/1.0");
+        assert_eq!(releases.len(), 1);
+        assert_eq!(releases[0].quality.as_deref(), Some("480p"));
+        assert_eq!(releases[0].resolution_u64(), 480);
+    }
+
+    #[test]
+    fn test_resource_item_low_480p_url_clamped_to_480p() {
+        let item = json!({
+            "resourceId": 123,
+            "title": "Sample Release",
+            "resolution": 1080,
+            "resourceLink": "https://cdn.example.com/low/480p/file.mp4"
+        });
+        let release = moviebox_resource_item_to_release(&item);
+        assert_eq!(release.quality.as_deref(), Some("480p"));
+        assert_eq!(release.resolution_u64(), 480);
     }
 }

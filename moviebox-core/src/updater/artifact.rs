@@ -106,12 +106,6 @@ impl Release {
         }
         None
     }
-
-    pub fn is_compatible_with_current_platform(&self) -> bool {
-        TargetPlatform::current()
-            .and_then(|p| self.find_compatible_asset(p))
-            .is_some()
-    }
 }
 
 #[cfg(test)]

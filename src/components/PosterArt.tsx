@@ -1,11 +1,10 @@
-import React, { useState } from 'react'
+import React, { useId, useState } from 'react'
 
 interface PosterArtProps {
   title: string
   subtitle?: string | null
   year?: string | null
   posterUrl?: string | null
-  accentColor?: string
   showOverlayText?: boolean
 }
 
@@ -31,14 +30,12 @@ export function PosterArt({
   subtitle,
   year,
   posterUrl,
-  accentColor,
   showOverlayText = true,
 }: PosterArtProps) {
   const [imgError, setImgError] = useState(false)
   const [loaded, setLoaded] = useState(false)
-  const [primary, secondary] = pickPalette(title)
-  const color = accentColor ?? primary
-  const gradId = `grad-${title.replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || 'poster'}`
+  const [color, secondary] = pickPalette(title)
+  const gradId = `grad-${useId().replace(/:/g, '')}`
   const hasRealImage = Boolean(posterUrl && !imgError)
   const initial = title.trim().charAt(0).toUpperCase() || 'M'
 

@@ -4,13 +4,13 @@ mod stream_proxy;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 
 use stream_proxy::{LocalStreamProxy, StreamEntry};
 
-use moviebox_tui::config::{self, Config};
+use moviebox_tui::config;
 use moviebox_tui::download::{self, safe_file_stem};
 use moviebox_tui::favorites::{FavoriteItem, FavoritesManager};
 use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
@@ -22,7 +22,7 @@ use moviebox_tui::providers::tv::{Channel, M3UParser};
 use moviebox_tui::providers::ReleaseProvider;
 use moviebox_tui::service::MovieBoxService;
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, State};
+use tauri::State;
 use tokio::sync::Mutex;
 
 #[cfg(target_os = "android")]
@@ -59,18 +59,39 @@ pub struct LocalMediaFile {
     pub modified: u64,
 }
 
+#[cfg(not(target_os = "android"))]
+static DESKTOP_SESSION_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(not(target_os = "android"))]
+pub struct DesktopPlaybackState {
+    pub session_id: u64,
+    pub is_mpv: bool,
+    pub state_file: Option<PathBuf>,
+    pub provider: String,
+    pub subject_id: String,
+    pub title: String,
+    pub cover_url: Option<String>,
+    pub stype: i64,
+    pub release_year: String,
+    pub season: usize,
+    pub episode: usize,
+    pub resume_seconds: u64,
+    pub started_at: std::time::Instant,
+    pub auto_next: bool,
+    pub has_next: bool,
+    pub running: bool,
+    pub ended: bool,
+    pub next_requested: bool,
+    pub last_position: u64,
+}
+
 pub struct AppState {
     pub service: Arc<MovieBoxService>,
     pub downloads: Arc<Mutex<Vec<UiDownloadItem>>>,
     pub download_controls: Arc<Mutex<HashMap<String, DownloadControl>>>,
     pub proxy: Arc<Mutex<Option<LocalStreamProxy>>>,
-}
-
-#[derive(Serialize)]
-pub struct PreparedStream {
-    pub stream_url: String,
-    pub subtitle_vtt_url: Option<String>,
-    pub transmux_url: String,
+    #[cfg(not(target_os = "android"))]
+    pub desktop_player: Arc<std::sync::Mutex<Option<DesktopPlaybackState>>>,
 }
 
 #[derive(Serialize)]
@@ -135,6 +156,30 @@ pub struct PlayRequest {
     pub direct_url: Option<String>,
     pub subtitle_url: Option<String>,
     pub resume_seconds: Option<u64>,
+    #[serde(default)]
+    pub next_season: Option<usize>,
+    #[serde(default)]
+    pub next_episode: Option<usize>,
+    #[serde(default)]
+    pub prev_season: Option<usize>,
+    #[serde(default)]
+    pub prev_episode: Option<usize>,
+    #[serde(default)]
+    pub auto_next: Option<bool>,
+    #[serde(default)]
+    pub caption_theme: Option<String>,
+    #[serde(default)]
+    pub brightness: Option<f32>,
+    #[serde(default)]
+    pub volume: Option<f32>,
+    #[serde(default)]
+    pub speed: Option<f32>,
+    #[serde(default)]
+    pub captions_enabled: Option<bool>,
+    #[serde(default)]
+    pub quality: Option<String>,
+    #[serde(default)]
+    pub all_releases: Option<Vec<Release>>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -231,7 +276,7 @@ async fn get_episode_streams(
         }
         ProviderKind::Addons => {
             let addons = config::load_addons();
-            let (rels, _errs) = moviebox_tui::providers::addons::aggregate_streams(
+            let (rels, errs) = moviebox_tui::providers::addons::aggregate_streams(
                 &state.service.addon_client,
                 &addons,
                 &id,
@@ -240,6 +285,9 @@ async fn get_episode_streams(
                 season > 0 || episode > 0,
             )
             .await;
+            if rels.is_empty() && !errs.is_empty() {
+                return Err(errs.join("; "));
+            }
             rels
         }
         ProviderKind::BdixCircleFtp => state
@@ -332,7 +380,7 @@ async fn play_media(
                 }
                 guard.clone().ok_or("Stream proxy unavailable")?
             };
-            let (proxied_url, proxied_sub, _) = proxy
+            let (proxied_url, proxied_sub) = proxy
                 .register(StreamEntry {
                     url: stream_url.clone(),
                     headers: headers.clone(),
@@ -348,6 +396,78 @@ async fn play_media(
             flat_headers.push(k.clone());
             flat_headers.push(v.clone());
         }
+        let mut quality_opts: Vec<serde_json::Value> = Vec::new();
+        let mut seen_labels = std::collections::HashSet::new();
+        if let Some(all_rels) = req.all_releases.as_ref() {
+            for rel in all_rels {
+                if rel.provider == ProviderKind::FourKHdHub {
+                    continue;
+                }
+                let Some(mirror) = rel.mirrors.first() else {
+                    continue;
+                };
+                let r_url = mirror.resolver_url.clone();
+                let base_label = rel
+                    .quality
+                    .clone()
+                    .filter(|q| !q.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        let h = rel.resolution_u64();
+                        if h > 0 { format!("{h}p") } else { "Auto".to_string() }
+                    });
+                // A preview MPD and a full stream share the same base quality
+                // (e.g. "1080p"); the URL is the only signal that tells them
+                // apart, so carry it in the label and as an explicit flag.
+                let is_preview = r_url.to_ascii_lowercase().contains("/preview/");
+                let label = if is_preview {
+                    format!("{base_label} (Preview)")
+                } else {
+                    base_label
+                };
+                if !seen_labels.insert(label.clone()) {
+                    continue;
+                }
+                let r_headers = &mirror.headers;
+                let r_local = r_url.starts_with('/');
+                let r_proxy_url = if !r_local && !r_headers.is_empty() {
+                    let proxy = {
+                        let mut guard = state.proxy.lock().await;
+                        if guard.is_none() {
+                            *guard = Some(LocalStreamProxy::start().await?);
+                        }
+                        guard.clone().ok_or("Stream proxy unavailable")?
+                    };
+                    let (p_url, _) = proxy
+                        .register(StreamEntry {
+                            url: r_url.clone(),
+                            headers: r_headers.clone(),
+                            subtitle_url: req.subtitle_url.clone(),
+                        })
+                        .await;
+                    p_url
+                } else {
+                    r_url.clone()
+                };
+                let mut r_flat: Vec<String> = Vec::with_capacity(r_headers.len() * 2);
+                for (k, v) in r_headers {
+                    r_flat.push(k.clone());
+                    r_flat.push(v.clone());
+                }
+                quality_opts.push(serde_json::json!({
+                    "label": label,
+                    "url": r_url,
+                    "proxyUrl": r_proxy_url,
+                    "headers": r_flat,
+                    "isLocal": r_local,
+                    "isPreview": is_preview,
+                }));
+            }
+        }
+        let quality_options_json = if quality_opts.is_empty() {
+            None
+        } else {
+            serde_json::to_string(&quality_opts).ok()
+        };
         let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
         let payload = serde_json::json!({
             "url": launch_url,
@@ -358,6 +478,17 @@ async fn play_media(
             "directSubtitleUrl": req.subtitle_url,
             "headers": flat_headers,
             "isLocal": is_local,
+            "resumeSeconds": req.resume_seconds,
+            "nextSeason": req.next_season,
+            "nextEpisode": req.next_episode,
+            "prevSeason": req.prev_season,
+            "prevEpisode": req.prev_episode,
+            "autoNext": req.auto_next,
+            "captionTheme": req.caption_theme,
+            "brightness": req.brightness,
+            "volume": req.volume,
+            "quality": req.quality,
+            "qualityOptions": quality_options_json,
         });
         let resp: serde_json::Value = handle
             .0
@@ -376,6 +507,7 @@ async fn play_media(
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
+            let initial_pos = req.resume_seconds.unwrap_or(0);
             let entry = WatchHistoryItem {
                 provider: kind.cache_key().to_string(),
                 subject_id: req.subject_id,
@@ -387,11 +519,11 @@ async fn play_media(
                 episode: req.episode,
                 timestamp: now,
                 duration_seconds: None,
-                progress_seconds: 0,
+                progress_seconds: initial_pos,
                 completed: false,
                 stream_filename: None,
             };
-            hist.record_start(&entry, 0);
+            hist.record_start(&entry, initial_pos);
             hist.save();
         }
         return Ok(launch_msg);
@@ -415,25 +547,133 @@ async fn play_media(
             None
         };
 
-        let player_kind = PlayerKind::parse(&req.player)
-            .or_else(|| player::detect().into_iter().next())
-            .ok_or_else(|| "No supported media player (mpv, vlc, iina) detected".to_string())?;
+        // Desktop supports MPV and VLC natively. Pick the requested one (if installed),
+        // route DASH (.mpd) streams to MPV, or fall back when unparseable.
+        let mut detected = player::detect();
+        if detected.is_empty() {
+            player::clear_cached_player_executables();
+            detected = player::detect();
+        }
+        let requested_kind = match PlayerKind::parse(&req.player) {
+            Some(kind @ (PlayerKind::Mpv | PlayerKind::Vlc | PlayerKind::Iina)) => kind,
+            _ => detected
+                .iter()
+                .copied()
+                .find(|k| *k == PlayerKind::Mpv || *k == PlayerKind::Vlc)
+                .ok_or_else(|| "No supported media player (mpv or vlc) detected".to_string())?,
+        };
+        let mut routed_dash = false;
+        let player_kind = if requested_kind == PlayerKind::Vlc && player::is_dash_url(&stream_url) {
+            if detected.contains(&PlayerKind::Mpv) {
+                routed_dash = true;
+                PlayerKind::Mpv
+            } else {
+                return Err("DASH (.mpd) streams require MPV; VLC cannot play MPEG-DASH".to_string());
+            }
+        } else if !detected.contains(&requested_kind) {
+            player::clear_cached_player_executables();
+            detected = player::detect();
+            if !detected.contains(&requested_kind) {
+                let avail = if detected.is_empty() {
+                    "none".to_string()
+                } else {
+                    detected
+                        .iter()
+                        .filter(|k| matches!(k, PlayerKind::Mpv | PlayerKind::Vlc | PlayerKind::Iina))
+                        .map(|k| k.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                return Err(format!(
+                    "{} is not installed (detected: {avail})",
+                    requested_kind.label()
+                ));
+            }
+            requested_kind
+        } else {
+            requested_kind
+        };
+
+        // VLC CLI cannot forward arbitrary custom HTTP headers cleanly across
+        // platforms; route non-local header-protected streams through LocalStreamProxy.
+        let (launch_url, launch_headers) =
+            if player_kind == PlayerKind::Vlc && !headers.is_empty() && !stream_url.starts_with('/') {
+                let proxy = {
+                    let mut guard = state.proxy.lock().await;
+                    if guard.is_none() {
+                        *guard = Some(LocalStreamProxy::start().await?);
+                    }
+                    guard.clone().ok_or("Stream proxy unavailable")?
+                };
+                let (proxied_url, _) = proxy
+                    .register(StreamEntry {
+                        url: stream_url.clone(),
+                        headers: headers.clone(),
+                        subtitle_url: req.subtitle_url.clone(),
+                    })
+                    .await;
+                (proxied_url, Vec::new())
+            } else {
+                (stream_url.clone(), headers.clone())
+            };
+
+        let tracker_args = if !req.subject_id.is_empty() && req.provider != "live" {
+            Some((
+                kind.cache_key(),
+                req.subject_id.as_str(),
+                req.season,
+                req.episode,
+            ))
+        } else {
+            None
+        };
+        let state_file = if player_kind == PlayerKind::Mpv {
+            tracker_args.and_then(|(p, id, se, ep)| player::tracker::state_file_path(p, id, se, ep))
+        } else {
+            None
+        };
 
         let mut cmd = player::command(
             player_kind,
-            &stream_url,
+            &launch_url,
             subtitle_path.as_deref(),
-            &headers,
+            &launch_headers,
             None,
             req.resume_seconds,
-            Some((
-                kind.cache_key(),
-                &req.subject_id,
-                req.season,
-                req.episode,
-            )),
+            tracker_args,
             max_height,
         );
+        let cfg = config::load();
+        let display_title = if req.season > 0 && req.episode > 0 {
+            format!("{} · S{:02}E{:02}", req.title, req.season, req.episode)
+        } else {
+            req.title.clone()
+        };
+        let vol = req.volume.unwrap_or(cfg.player_volume).clamp(0.0, 1.5);
+        let speed = req.speed.unwrap_or(cfg.playback_speed).clamp(0.25, 4.0);
+        let captions_on = req.captions_enabled.unwrap_or(cfg.captions_enabled);
+
+        if player_kind == PlayerKind::Mpv {
+            cmd.arg(format!("--force-media-title={display_title}"));
+            let vol_pct = (vol * 100.0).round() as i32;
+            cmd.arg(format!("--volume={vol_pct}"));
+            if (speed - 1.0).abs() > 0.01 {
+                cmd.arg(format!("--speed={speed:.2}"));
+            }
+            if !captions_on {
+                cmd.arg("--sub-visibility=no");
+            }
+        } else if player_kind == PlayerKind::Vlc {
+            cmd.arg(format!("--meta-title={display_title}"));
+            cmd.arg(format!("--gain={vol:.2}"));
+            if (speed - 1.0).abs() > 0.01 {
+                cmd.arg(format!("--rate={speed:.2}"));
+            }
+            if !captions_on {
+                cmd.arg("--no-spu");
+            }
+        }
+
         player::configure_detached_process(&mut cmd);
         for var in [
             "LD_LIBRARY_PATH",
@@ -447,41 +687,161 @@ async fn play_media(
         ] {
             cmd.env_remove(var);
         }
-        cmd.spawn()
+        let mut child = cmd
+            .spawn()
             .map_err(|e| format!("Failed to launch {}: {e}", player_kind.label()))?;
 
-        // Persist playback start to MovieBox watch history
+        // Persist playback start to watch history
+        let stype = if req.media_type.eq_ignore_ascii_case("series") {
+            2
+        } else {
+            1
+        };
+        let release_year = req.year.unwrap_or_default();
+        let initial_pos = req.resume_seconds.unwrap_or(0);
         if !req.subject_id.is_empty() && req.provider != "live" {
             let mut hist = HistoryManager::new();
-            let stype = if req.media_type.eq_ignore_ascii_case("series") {
-                2
-            } else {
-                1
-            };
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs();
             let entry = WatchHistoryItem {
                 provider: kind.cache_key().to_string(),
-                subject_id: req.subject_id,
+                subject_id: req.subject_id.clone(),
                 title: req.title.clone(),
-                cover_url: req.cover_url,
+                cover_url: req.cover_url.clone(),
                 stype,
-                release_year: req.year.unwrap_or_default(),
+                release_year: release_year.clone(),
                 season: req.season,
                 episode: req.episode,
                 timestamp: now,
                 duration_seconds: None,
-                progress_seconds: 0,
+                progress_seconds: initial_pos,
                 completed: false,
                 stream_filename: None,
             };
-            hist.record_start(&entry, 0);
+            hist.record_start(&entry, initial_pos);
             hist.save();
         }
 
-        Ok(format!("Launched {} for {}", player_kind.label(), req.title))
+        let session_id = DESKTOP_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let auto_next = req.auto_next.unwrap_or(cfg.auto_next);
+        let has_next = req.next_season.is_some() && req.next_episode.is_some();
+        let is_mpv = player_kind == PlayerKind::Mpv;
+        let state_file_wait = state_file.clone();
+        let provider_key = kind.cache_key().to_string();
+        let subject_id_wait = req.subject_id.clone();
+        let title_wait = req.title.clone();
+        let cover_wait = req.cover_url.clone();
+        let year_wait = release_year;
+        let season_wait = req.season;
+        let episode_wait = req.episode;
+        let started_at = std::time::Instant::now();
+
+        if let Ok(mut guard) = state.desktop_player.lock() {
+            *guard = Some(DesktopPlaybackState {
+                session_id,
+                is_mpv,
+                state_file,
+                provider: provider_key.clone(),
+                subject_id: subject_id_wait.clone(),
+                title: title_wait.clone(),
+                cover_url: cover_wait.clone(),
+                stype,
+                release_year: year_wait.clone(),
+                season: season_wait,
+                episode: episode_wait,
+                resume_seconds: initial_pos,
+                started_at,
+                auto_next,
+                has_next,
+                running: true,
+                ended: false,
+                next_requested: false,
+                last_position: initial_pos,
+            });
+        }
+
+        let desktop_player_arc = Arc::clone(&state.desktop_player);
+        std::thread::spawn(move || {
+            let status = child.wait();
+            let elapsed = started_at.elapsed().as_secs();
+            let mut mpv_completed = false;
+            let mut final_pos = initial_pos;
+
+            if is_mpv {
+                if let Some(ref sf) = state_file_wait {
+                    if let Ok(raw) = std::fs::read_to_string(sf) {
+                        if let Ok(st) =
+                            serde_json::from_str::<moviebox_tui::history::PendingPlaybackState>(&raw)
+                        {
+                            mpv_completed = st.completed;
+                            final_pos = st.progress_seconds;
+                        }
+                    }
+                }
+                let mut hist = HistoryManager::new();
+                hist.reconcile_pending_playback_states();
+            } else if status.as_ref().is_ok_and(|s| s.success())
+                && elapsed >= 15
+                && !subject_id_wait.is_empty()
+                && provider_key != "live"
+            {
+                final_pos = initial_pos.saturating_add(elapsed);
+                let mut hist = HistoryManager::new();
+                if let Some(existing) = hist
+                    .get_item(&provider_key, &subject_id_wait, season_wait, episode_wait, Some(&title_wait))
+                    .cloned()
+                {
+                    let completed = existing
+                        .duration_seconds
+                        .is_some_and(|d| d > 0 && final_pos as f64 >= d as f64 * 0.9);
+                    hist.update_progress(existing, final_pos, None, completed);
+                    hist.save();
+                } else {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    let entry = WatchHistoryItem {
+                        provider: provider_key,
+                        subject_id: subject_id_wait,
+                        title: title_wait,
+                        cover_url: cover_wait,
+                        stype,
+                        release_year: year_wait,
+                        season: season_wait,
+                        episode: episode_wait,
+                        timestamp: now,
+                        duration_seconds: None,
+                        progress_seconds: final_pos,
+                        completed: false,
+                        stream_filename: None,
+                    };
+                    hist.record_start(&entry, final_pos);
+                    hist.save();
+                }
+            }
+
+            if let Ok(mut guard) = desktop_player_arc.lock() {
+                if let Some(sess) = guard.as_mut() {
+                    if sess.session_id == session_id {
+                        sess.running = false;
+                        sess.ended = true;
+                        sess.last_position = final_pos;
+                        if mpv_completed && sess.auto_next && sess.has_next {
+                            sess.next_requested = true;
+                        }
+                    }
+                }
+            }
+        });
+
+        if routed_dash {
+            Ok(format!("Launched MPV (DASH stream) for {}", req.title))
+        } else {
+            Ok(format!("Launched {} for {}", player_kind.label(), req.title))
+        }
     }
 }
 
@@ -536,7 +896,7 @@ async fn spawn_download_worker(
                 }
                 guard.clone().ok_or("Stream proxy unavailable")?
             };
-            let (proxy_url, _, _) = proxy
+            let (proxy_url, _) = proxy
                 .register(StreamEntry {
                     url: download_url,
                     headers: dl_headers,
@@ -786,6 +1146,17 @@ async fn start_download(
 
 #[tauri::command]
 async fn pause_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+    {
+        let mut list = state.downloads.lock().await;
+        let Some(entry) = list.iter_mut().find(|d| d.id == id) else {
+            return Err("Download entry not found".to_string());
+        };
+        if entry.status != "Downloading" {
+            return Err(format!("Cannot pause download in state: {}", entry.status));
+        }
+        entry.status = "Paused".to_string();
+        entry.bytes_per_second = 0.0;
+    }
     let ctrl = state.download_controls.lock().await.get(&id).cloned();
     if let Some(c) = ctrl {
         c.cancel.store(true, Ordering::SeqCst);
@@ -795,40 +1166,53 @@ async fn pause_download(state: State<'_, AppState>, id: String) -> Result<(), St
                 .status();
         }
     }
-    let mut list = state.downloads.lock().await;
-    if let Some(entry) = list.iter_mut().find(|d| d.id == id) {
-        entry.status = "Paused".to_string();
-        entry.bytes_per_second = 0.0;
-    }
     Ok(())
 }
 
 #[tauri::command]
 async fn retry_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    let ctrl = state
-        .download_controls
-        .lock()
-        .await
-        .get(&id)
-        .cloned()
-        .ok_or_else(|| "Download entry not found".to_string())?;
-    ctrl.cancel.store(false, Ordering::SeqCst);
     {
         let mut list = state.downloads.lock().await;
-        if let Some(entry) = list.iter_mut().find(|d| d.id == id) {
-            entry.status = "Downloading".to_string();
-            entry.bytes_per_second = 0.0;
+        let Some(entry) = list.iter_mut().find(|d| d.id == id) else {
+            return Err("Download entry not found".to_string());
+        };
+        if entry.status == "Downloading" {
+            return Err("Download is already active".to_string());
         }
+        if entry.status == "Completed" {
+            return Err("Download is already completed".to_string());
+        }
+        entry.status = "Downloading".to_string();
+        entry.bytes_per_second = 0.0;
     }
+    let (req, dest, cancel, pid_slot) = {
+        let mut ctrls = state.download_controls.lock().await;
+        let existing = ctrls
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| "Download entry not found".to_string())?;
+        let fresh_cancel = Arc::new(AtomicBool::new(false));
+        let fresh_pid = Arc::new(Mutex::new(None));
+        ctrls.insert(
+            id.clone(),
+            DownloadControl {
+                cancel: Arc::clone(&fresh_cancel),
+                pid: Arc::clone(&fresh_pid),
+                req: existing.req.clone(),
+                dest: existing.dest.clone(),
+            },
+        );
+        (existing.req, existing.dest, fresh_cancel, fresh_pid)
+    };
     spawn_download_worker(
         Arc::clone(&state.service),
         Arc::clone(&state.downloads),
         Arc::clone(&state.proxy),
         id,
-        ctrl.dest,
-        ctrl.req,
-        ctrl.cancel,
-        ctrl.pid,
+        dest,
+        req,
+        cancel,
+        pid_slot,
     )
     .await
 }
@@ -927,9 +1311,25 @@ fn get_downloaded_library() -> Result<Vec<LocalMediaFile>, String> {
 #[tauri::command]
 fn delete_local_file(path: String) -> Result<(), String> {
     let p = PathBuf::from(&path);
-    if p.exists() {
-        std::fs::remove_file(&p).map_err(|e| format!("Failed to delete file: {e}"))?;
+    if !p.exists() {
+        return Ok(());
     }
+    let canonical = std::fs::canonicalize(&p)
+        .map_err(|e| format!("Failed to resolve file path: {e}"))?;
+    let cfg = config::load();
+    let dl_dir = moviebox_tui::service::resolve_download_dir(
+        cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
+    );
+    let cache_dir = config::cache_dir();
+    let allowed = [dl_dir, cache_dir].into_iter().any(|root| {
+        std::fs::canonicalize(&root)
+            .map(|r| canonical.starts_with(r))
+            .unwrap_or(false)
+    });
+    if !allowed {
+        return Err("Refusing to delete file outside MovieBox directories".to_string());
+    }
+    std::fs::remove_file(&canonical).map_err(|e| format!("Failed to delete file: {e}"))?;
     Ok(())
 }
 
@@ -990,6 +1390,23 @@ fn get_history() -> Result<Vec<UiHistoryItem>, String> {
         .collect();
     items.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
     Ok(items)
+}
+
+/// Batch 3: remove one entry from watch history (also removes its watched
+/// state), or clear the whole history. Used by the History page, the
+/// Browse-feed history section and the embedded history lists.
+#[tauri::command]
+fn remove_history_item(provider: String, subject_id: String, season: usize, episode: usize) -> Result<(), String> {
+    let mut hist = HistoryManager::new();
+    hist.remove(&provider, &subject_id, season, episode);
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_history() -> Result<(), String> {
+    let mut hist = HistoryManager::new();
+    hist.clear();
+    Ok(())
 }
 
 #[tauri::command]
@@ -1070,44 +1487,94 @@ async fn add_tv_playlist(url: String) -> Result<usize, String> {
     Ok(count)
 }
 
+/// Built-in/default player name for this target ("builtin" on Android,
+/// "mpv" or "vlc" on desktop).
+fn builtin_player_name() -> String {
+    #[cfg(target_os = "android")]
+    return "builtin".to_string();
+    #[cfg(not(target_os = "android"))]
+    {
+        let detected = player::detect();
+        if detected.iter().any(|k| *k == PlayerKind::Mpv) {
+            "mpv".to_string()
+        } else if detected.iter().any(|k| *k == PlayerKind::Vlc) {
+            "vlc".to_string()
+        } else {
+            "mpv".to_string()
+        }
+    }
+}
+
+/// Normalize legacy or platform-mismatched player values cleanly.
+fn normalize_default_player(value: &str) -> String {
+    #[cfg(target_os = "android")]
+    {
+        let _ = value;
+        return "builtin".to_string();
+    }
+    #[cfg(not(target_os = "android"))]
+    match value.to_ascii_lowercase().as_str() {
+        "mpv" => "mpv".to_string(),
+        "vlc" => "vlc".to_string(),
+        _ => builtin_player_name(),
+    }
+}
+
 #[tauri::command]
 fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
     let cfg = config::load();
 
     #[cfg(target_os = "android")]
     let detected: Vec<String> = {
+        // Only the built-in player is offered now; the plugin is still
+        // queried, but its result is filtered down to "builtin".
         let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
         let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("detectPlayers", ());
-        res.ok()
+        let found: Vec<String> = res
+            .ok()
             .and_then(|v| v.get("players").and_then(|p| p.as_array()).cloned())
             .map(|arr| {
                 arr.into_iter()
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .filter(|s| s == "builtin")
                     .collect()
             })
-            .filter(|v: &Vec<String>| !v.is_empty())
-            .unwrap_or_else(|| vec!["chooser".into(), "builtin".into(), "mx".into(), "vlc".into()])
+            .unwrap_or_default();
+        if found.is_empty() {
+            vec!["builtin".to_string()]
+        } else {
+            found
+        }
     };
 
     #[cfg(not(target_os = "android"))]
     let detected: Vec<String> = {
         let _ = app;
-        player::detect()
+        let mut found = player::detect();
+        if found.is_empty() {
+            player::clear_cached_player_executables();
+            found = player::detect();
+        }
+        found
             .into_iter()
-            .map(|p| p.config_key().to_string())
+            .filter_map(|k| match k {
+                PlayerKind::Mpv => Some("mpv".to_string()),
+                PlayerKind::Vlc => Some("vlc".to_string()),
+                _ => None,
+            })
             .collect()
     };
 
     let dl_dir = moviebox_tui::service::resolve_download_dir(
         cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
     );
-    #[cfg(target_os = "android")]
-    let fallback_player = "builtin".to_string();
-    #[cfg(not(target_os = "android"))]
-    let fallback_player = detected.first().cloned().unwrap_or_else(|| "mpv".to_string());
+    let fallback_player = builtin_player_name();
 
     Ok(UiSettings {
-        default_player: cfg.default_player.unwrap_or(fallback_player),
+        default_player: cfg
+            .default_player
+            .map(|p| normalize_default_player(&p))
+            .unwrap_or(fallback_player),
         active_provider: cfg.active_provider.cache_key().to_string(),
         download_dir: dl_dir.to_string_lossy().into_owned(),
         detected_players: detected,
@@ -1123,132 +1590,21 @@ fn save_settings(
     active_provider: String,
     download_dir: Option<String>,
 ) -> Result<(), String> {
-    let mut cfg: Config = config::load();
-    cfg.default_player = Some(default_player);
-    if let Some(kind) = ProviderKind::parse(&active_provider) {
-        cfg.active_provider = kind;
-    }
-    if let Some(dir) = download_dir {
-        let trimmed = dir.trim().to_string();
-        cfg.download_dir = if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed)
-        };
-    }
-    config::save(&cfg);
+    config::update(|cfg| {
+        cfg.default_player = Some(normalize_default_player(&default_player));
+        if let Some(kind) = ProviderKind::parse(&active_provider) {
+            cfg.active_provider = kind;
+        }
+        if let Some(dir) = download_dir {
+            let trimmed = dir.trim().to_string();
+            cfg.download_dir = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            };
+        }
+    });
     Ok(())
-}
-
-#[tauri::command]
-async fn prepare_embedded_stream(
-    state: State<'_, AppState>,
-    req: PlayRequest,
-) -> Result<PreparedStream, String> {
-    let kind = parse_provider(Some(&req.provider));
-    let mut headers: Vec<(String, String)> = Vec::new();
-
-    let mut is_hevc_or_dash = false;
-    let raw_url = if let Some(direct) = req.direct_url {
-        direct
-    } else if let Some(release) = req.release {
-        let codec_lower = release.codec.as_deref().unwrap_or("").to_ascii_lowercase();
-        let fname_lower = release.filename.to_ascii_lowercase();
-        is_hevc_or_dash = codec_lower.contains("hevc")
-            || codec_lower.contains("265")
-            || fname_lower.contains("hevc")
-            || fname_lower.contains("265");
-
-        if release.provider == ProviderKind::FourKHdHub {
-            let client = state
-                .service
-                .fourk_client
-                .as_ref()
-                .ok_or_else(|| "4KHDHub unavailable".to_string())?;
-            let resolved = client
-                .resolve_release(&release, ResolutionIntent::Playback)
-                .await
-                .map_err(|e| e.user_message())?;
-            headers = resolved.headers;
-            resolved.url
-        } else {
-            let mirror = release
-                .mirrors
-                .first()
-                .ok_or_else(|| "No playable mirror found for release".to_string())?;
-            headers = mirror.headers.clone();
-            mirror.resolver_url.clone()
-        }
-    } else {
-        return Err("No stream URL or release provided".to_string());
-    };
-
-    if raw_url.to_ascii_lowercase().contains("h265") || raw_url.to_ascii_lowercase().contains(".mpd")
-    {
-        is_hevc_or_dash = true;
-    }
-
-    // Ensure local proxy is running
-    let proxy = {
-        let mut guard = state.proxy.lock().await;
-        if guard.is_none() {
-            *guard = Some(LocalStreamProxy::start().await?);
-        }
-        guard.clone().ok_or("Stream proxy unavailable")?
-    };
-
-    let (stream_url, subtitle_vtt_url, transmux_url) = proxy
-        .register(StreamEntry {
-            url: raw_url,
-            headers,
-            subtitle_url: req.subtitle_url,
-        })
-        .await;
-
-    // On Linux WebKitGTK without HEVC GStreamer decoder, start HEVC/DASH streams
-    // directly on the live H.264 transmux endpoint so playback starts cleanly.
-    let primary_url = if is_hevc_or_dash {
-        transmux_url.clone()
-    } else {
-        stream_url
-    };
-
-    // Record watch start
-    if !req.subject_id.is_empty() && req.provider != "live" {
-        let mut hist = HistoryManager::new();
-        let stype = if req.media_type.eq_ignore_ascii_case("series") {
-            2
-        } else {
-            1
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let entry = WatchHistoryItem {
-            provider: kind.cache_key().to_string(),
-            subject_id: req.subject_id,
-            title: req.title,
-            cover_url: req.cover_url,
-            stype,
-            release_year: req.year.unwrap_or_default(),
-            season: req.season,
-            episode: req.episode,
-            timestamp: now,
-            duration_seconds: None,
-            progress_seconds: req.resume_seconds.unwrap_or(0),
-            completed: false,
-            stream_filename: None,
-        };
-        hist.record_start(&entry, req.resume_seconds.unwrap_or(0));
-        hist.save();
-    }
-
-    Ok(PreparedStream {
-        stream_url: primary_url,
-        subtitle_vtt_url,
-        transmux_url,
-    })
 }
 
 #[tauri::command]
@@ -1259,6 +1615,7 @@ fn save_watch_progress(
     episode: usize,
     position_seconds: u64,
     duration_seconds: u64,
+    title: Option<String>,
 ) -> Result<(), String> {
     if subject_id.is_empty() || provider == "live" {
         return Ok(());
@@ -1266,7 +1623,7 @@ fn save_watch_progress(
     let kind = parse_provider(Some(&provider));
     let mut hist = HistoryManager::new();
     if let Some(existing) = hist
-        .get_item(kind.cache_key(), &subject_id, season, episode, None)
+        .get_item(kind.cache_key(), &subject_id, season, episode, title.as_deref())
         .cloned()
     {
         let dur_opt = if duration_seconds > 0 {
@@ -1277,8 +1634,184 @@ fn save_watch_progress(
         let completed = dur_opt.is_some_and(|d| d > 0 && position_seconds as f64 >= d as f64 * 0.9);
         hist.update_progress(existing, position_seconds, dur_opt, completed);
         hist.save();
+    } else {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let dur_opt = if duration_seconds > 0 {
+            Some(duration_seconds)
+        } else {
+            None
+        };
+        let completed = dur_opt.is_some_and(|d| d > 0 && position_seconds as f64 >= d as f64 * 0.9);
+        let entry = WatchHistoryItem {
+            provider: kind.cache_key().to_string(),
+            subject_id: subject_id.clone(),
+            title: title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(subject_id),
+            cover_url: None,
+            stype: if season > 0 || episode > 0 { 2 } else { 1 },
+            release_year: String::new(),
+            season,
+            episode,
+            timestamp: now,
+            duration_seconds: dur_opt,
+            progress_seconds: position_seconds,
+            completed,
+            stream_filename: None,
+        };
+        hist.update_progress(entry, position_seconds, dur_opt, completed);
+        hist.save();
     }
     Ok(())
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlayerPrefs {
+    #[serde(rename = "quality", alias = "player_quality")]
+    pub player_quality: String,
+    pub captions_enabled: bool,
+    pub caption_theme: String,
+    pub caption_size: u32,
+    #[serde(rename = "brightness", alias = "player_brightness")]
+    pub player_brightness: f32,
+    #[serde(rename = "volume", alias = "player_volume")]
+    pub player_volume: f32,
+    #[serde(rename = "speed", alias = "playback_speed")]
+    pub playback_speed: f32,
+    pub auto_next: bool,
+}
+
+impl Default for PlayerPrefs {
+    fn default() -> Self {
+        Self {
+            player_quality: "auto".to_string(),
+            captions_enabled: true,
+            caption_theme: "default".to_string(),
+            caption_size: 100,
+            player_brightness: 1.0,
+            player_volume: 1.0,
+            playback_speed: 1.0,
+            auto_next: true,
+        }
+    }
+}
+
+#[tauri::command]
+fn get_player_prefs() -> Result<PlayerPrefs, String> {
+    let cfg = config::load();
+    Ok(PlayerPrefs {
+        player_quality: cfg.player_quality,
+        captions_enabled: cfg.captions_enabled,
+        caption_theme: cfg.caption_theme,
+        caption_size: cfg.caption_size,
+        player_brightness: cfg.player_brightness,
+        player_volume: cfg.player_volume,
+        playback_speed: cfg.playback_speed,
+        auto_next: cfg.auto_next,
+    })
+}
+
+#[tauri::command]
+fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
+    config::update(|cfg| {
+        cfg.player_quality = prefs.player_quality;
+        cfg.captions_enabled = prefs.captions_enabled;
+        cfg.caption_theme = prefs.caption_theme;
+        cfg.caption_size = prefs.caption_size.clamp(50, 200);
+        cfg.player_brightness = if prefs.player_brightness < 0.0 {
+            -1.0
+        } else {
+            prefs.player_brightness.clamp(0.02, 1.0)
+        };
+        cfg.player_volume = prefs.player_volume.clamp(0.0, 1.5);
+        cfg.playback_speed = prefs.playback_speed.clamp(0.25, 4.0);
+        cfg.auto_next = prefs.auto_next;
+    });
+    Ok(())
+}
+
+#[derive(Serialize)]
+pub struct PlayerState {
+    pub position_seconds: u64,
+    pub next_requested: bool,
+    pub prev_requested: bool,
+    pub ended: bool,
+}
+
+#[tauri::command]
+fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> PlayerState {
+    #[cfg(target_os = "android")]
+    {
+        let _ = state;
+        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+        let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("getPlayerState", ());
+        match res {
+            Ok(v) => PlayerState {
+                position_seconds: v
+                    .get("positionSeconds")
+                    .and_then(|x| x.as_u64())
+                    .unwrap_or(0),
+                next_requested: v
+                    .get("nextRequested")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                prev_requested: v
+                    .get("prevRequested")
+                    .and_then(|x| x.as_bool())
+                    .unwrap_or(false),
+                ended: v.get("ended").and_then(|x| x.as_bool()).unwrap_or(false),
+            },
+            Err(_) => PlayerState {
+                position_seconds: 0,
+                next_requested: false,
+                prev_requested: false,
+                ended: false,
+            },
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        let Ok(mut guard) = state.desktop_player.lock() else {
+            return PlayerState {
+                position_seconds: 0,
+                next_requested: false,
+                prev_requested: false,
+                ended: false,
+            };
+        };
+        let Some(sess) = guard.as_mut() else {
+            return PlayerState {
+                position_seconds: 0,
+                next_requested: false,
+                prev_requested: false,
+                ended: false,
+            };
+        };
+        if sess.running {
+            if let Some(ref sf) = sess.state_file {
+                if let Ok(raw) = std::fs::read_to_string(sf) {
+                    if let Ok(st) =
+                        serde_json::from_str::<moviebox_tui::history::PendingPlaybackState>(&raw)
+                    {
+                        sess.last_position = st.progress_seconds;
+                    }
+                }
+            }
+        }
+        let next_req = sess.next_requested;
+        sess.next_requested = false;
+        PlayerState {
+            position_seconds: sess.last_position,
+            next_requested: next_req,
+            prev_requested: false,
+            ended: sess.ended,
+        }
+    }
 }
 
 #[cfg(target_os = "android")]
@@ -1299,6 +1832,8 @@ pub fn run() {
         downloads: Arc::new(Mutex::new(Vec::new())),
         download_controls: Arc::new(Mutex::new(HashMap::new())),
         proxy: Arc::new(Mutex::new(None)),
+        #[cfg(not(target_os = "android"))]
+        desktop_player: Arc::new(std::sync::Mutex::new(None)),
     };
 
     let builder = tauri::Builder::default()
@@ -1316,11 +1851,11 @@ pub fn run() {
                         std::env::set_var("MOVIEBOX_CONFIG_DIR", &cfg_dir);
                         std::env::set_var("MOVIEBOX_DATA_DIR", &data_dir);
                     }
-                    let mut cfg = config::load();
-                    if cfg.download_dir.is_none() {
-                        cfg.download_dir = Some(dl_dir.to_string_lossy().into_owned());
-                        config::save(&cfg);
-                    }
+                    config::update(|cfg| {
+                        if cfg.download_dir.is_none() {
+                            cfg.download_dir = Some(dl_dir.to_string_lossy().into_owned());
+                        }
+                    });
                 }
                 if let Ok(cache_dir) = app.path().app_cache_dir() {
                     let _ = std::fs::create_dir_all(&cache_dir);
@@ -1344,7 +1879,6 @@ pub fn run() {
             get_media_details,
             get_episode_streams,
             play_media,
-            prepare_embedded_stream,
             save_watch_progress,
             start_download,
             pause_download,
@@ -1355,12 +1889,17 @@ pub fn run() {
             delete_local_file,
             open_in_folder,
             get_history,
+            remove_history_item,
+            clear_history,
             get_favorites,
             toggle_favorite,
             get_live_channels,
             add_tv_playlist,
             get_settings,
             save_settings,
+            get_player_prefs,
+            save_player_prefs,
+            get_player_state,
             app_update::check_app_update,
             app_update::download_app_update,
             app_update::install_app_update,

@@ -806,20 +806,28 @@ fn parse_content_range(value: &str) -> Result<(u64, Option<u64>), DownloadError>
     let (range, total) = value
         .split_once('/')
         .ok_or_else(|| DownloadError::InvalidRange(value.into()))?;
-    let (start, _) = range
+    let (start_str, end_str) = range
         .split_once('-')
         .ok_or_else(|| DownloadError::InvalidRange(value.into()))?;
-    let start = start
+    let start: u64 = start_str
         .parse()
         .map_err(|_| DownloadError::InvalidRange(value.into()))?;
+    let end: u64 = end_str
+        .parse()
+        .map_err(|_| DownloadError::InvalidRange(value.into()))?;
+    if start > end {
+        return Err(DownloadError::InvalidRange(value.into()));
+    }
     let total = if total == "*" {
         None
     } else {
-        Some(
-            total
-                .parse()
-                .map_err(|_| DownloadError::InvalidRange(value.into()))?,
-        )
+        let t: u64 = total
+            .parse()
+            .map_err(|_| DownloadError::InvalidRange(value.into()))?;
+        if end >= t {
+            return Err(DownloadError::InvalidRange(value.into()));
+        }
+        Some(t)
     };
     Ok((start, total))
 }
@@ -853,9 +861,34 @@ async fn finalize(
     metadata: &Path,
     destination: &Path,
 ) -> Result<(), std::io::Error> {
+    if tokio::fs::metadata(destination)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "destination is a directory",
+        ));
+    }
     if tokio::fs::rename(partial, destination).await.is_err() {
-        let _ = tokio::fs::remove_file(destination).await;
-        tokio::fs::rename(partial, destination).await?;
+        let backup = sidecar_path(destination, "bak");
+        let is_file = tokio::fs::metadata(destination)
+            .await
+            .is_ok_and(|m| m.is_file());
+        let backed_up = is_file && tokio::fs::rename(destination, &backup).await.is_ok();
+        match tokio::fs::rename(partial, destination).await {
+            Ok(()) => {
+                if backed_up {
+                    let _ = tokio::fs::remove_file(&backup).await;
+                }
+            }
+            Err(e) => {
+                if backed_up {
+                    let _ = tokio::fs::rename(&backup, destination).await;
+                }
+                return Err(e);
+            }
+        }
     }
     let _ = tokio::fs::remove_file(metadata).await;
     Ok(())

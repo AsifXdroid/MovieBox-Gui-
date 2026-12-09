@@ -163,12 +163,25 @@ fn durable_replace(
     path: &std::path::Path,
     suffix: &str,
 ) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!(
+                "destination is a directory: {}",
+                crate::logging::sanitize_path(path)
+            ),
+        ));
+    }
     if fs::rename(temporary, path).is_ok() {
         sync_parent_dir(path);
         return Ok(());
     }
-    let _ = fs::remove_file(path);
+    let backup = path.with_extension(format!("bak-{}-{suffix}", std::process::id()));
+    let backed_up = path.is_file() && fs::rename(path, &backup).is_ok();
     if fs::rename(temporary, path).is_ok() {
+        if backed_up {
+            let _ = fs::remove_file(&backup);
+        }
         sync_parent_dir(path);
         return Ok(());
     }
@@ -178,20 +191,25 @@ fn durable_replace(
             let file = fs::File::open(&copy_target)?;
             file.sync_all()
         })
-        .and_then(|_| {
-            let _ = fs::remove_file(path);
-            fs::rename(&copy_target, path)
-        });
+        .and_then(|_| fs::rename(&copy_target, path));
     let _ = fs::remove_file(&copy_target);
     match outcome {
         Ok(()) => {
+            if backed_up {
+                let _ = fs::remove_file(&backup);
+            }
             sync_parent_dir(path);
             Ok(())
         }
-        Err(_) => Err(std::io::Error::other(format!(
-            "atomic replace failed for {}",
-            crate::logging::sanitize_path(path)
-        ))),
+        Err(_) => {
+            if backed_up && !path.exists() {
+                let _ = fs::rename(&backup, path);
+            }
+            Err(std::io::Error::other(format!(
+                "atomic replace failed for {}",
+                crate::logging::sanitize_path(path)
+            )))
+        }
     }
 }
 
@@ -288,8 +306,6 @@ fn min_stream_cookie_expiry(releases: &[Release]) -> Option<u64> {
             let trimmed = part.trim();
             if let Some(policy_raw) = trimmed.strip_prefix("CloudFront-Policy=") {
                 cf_policy_date_less_than(policy_raw)
-            } else if let Some(edge_cookie) = trimmed.strip_prefix("Edge-Cache-Cookie=") {
-                edge_cache_cookie_expiry(edge_cookie)
             } else {
                 None
             }
@@ -297,17 +313,10 @@ fn min_stream_cookie_expiry(releases: &[Release]) -> Option<u64> {
         .min()
 }
 
-fn edge_cache_cookie_expiry(cookie_val: &str) -> Option<u64> {
-    for field in cookie_val.split(':') {
-        let trimmed = field.trim();
-        if let Some(raw_ts) = trimmed.strip_prefix("t=") {
-            if let Ok(ts) = raw_ts.parse::<u64>() {
-                return Some(ts);
-            }
-        }
-    }
-    None
-}
+// NOTE: Edge-Cache-Cookie t= is the cookie ISSUE time, not expiry
+// (live diagnostic: 46-min-old cookies still 200 OK). It must not expire
+// cached streams, so it is deliberately ignored here; only a real
+// CloudFront-Policy DateLessThan counts as an expiry.
 
 fn stream_cache_ttl_secs(releases: &[Release]) -> u64 {
     let now = std::time::SystemTime::now()
@@ -916,20 +925,9 @@ mod tests {
     }
 
     #[test]
-    fn test_edge_cache_cookie_expiry_parsing() {
-        let cookie = "urlprefix=aHR0cHM6Ly9zYmNkbjMuaGFrdW5heW1hdGF0YS5jb20v:sign=abc:t=1790486259";
-        assert_eq!(edge_cache_cookie_expiry(cookie), Some(1790486259));
-
-        let cookie_no_t = "urlprefix=aHR0cHM6Ly9zYmNkbjMuaGFrdW5heW1hdGF0YS5jb20v:sign=abc";
-        assert_eq!(edge_cache_cookie_expiry(cookie_no_t), None);
-
-        let cookie_invalid_t =
-            "urlprefix=aHR0cHM6Ly9zYmNkbjMuaGFrdW5heW1hdGF0YS5jb20v:sign=abc:t=not_a_number";
-        assert_eq!(edge_cache_cookie_expiry(cookie_invalid_t), None);
-    }
-
-    #[test]
-    fn test_min_stream_cookie_expiry_with_edge_cache_cookie() {
+    fn test_min_stream_cookie_expiry_ignores_edge_cache_cookie() {
+        // Edge-Cache-Cookie t= is the cookie ISSUE time, not expiry, so a
+        // release carrying only that cookie must not report any expiry.
         let release = Release {
             provider: ProviderKind::MovieBox,
             filename: "Test S01E01".to_string(),
@@ -950,6 +948,37 @@ mod tests {
             }],
             resource_id: Some("res1".to_string()),
         };
-        assert_eq!(min_stream_cookie_expiry(&[release]), Some(1899999999));
+        assert_eq!(min_stream_cookie_expiry(&[release]), None);
+    }
+
+    #[test]
+    fn test_min_stream_cookie_expiry_with_cloudfront_policy() {
+        use base64::Engine as _;
+        let policy_json = r#"{"Statement":[{"Resource":"https://sacdn.example.com/dash/12345/*","Condition":{"DateLessThan":{"AWS:EpochTime":1899999999}}}]}"#;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(policy_json.as_bytes());
+        let release = Release {
+            provider: ProviderKind::MovieBox,
+            filename: "Test S01E01".to_string(),
+            quality: Some("1080p".to_string()),
+            codec: None,
+            language: None,
+            size_bytes: None,
+            season: Some(1),
+            episode: Some(1),
+            mirrors: vec![crate::models::SourceMirror {
+                label: "MovieBox CDN".to_string(),
+                resolver_url: "https://example.com/index.mpd".to_string(),
+                headers: vec![(
+                    "Cookie".to_string(),
+                    format!("CloudFront-Policy={b64};CloudFront-Signature=abc;CloudFront-Key-Pair-Id=K123;"),
+                )],
+                direct_file: true,
+            }],
+            resource_id: Some("res1".to_string()),
+        };
+        assert_eq!(
+            min_stream_cookie_expiry(&[release]),
+            Some(1899999999)
+        );
     }
 }

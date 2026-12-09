@@ -12,7 +12,7 @@ const MAX_LINE_BYTES: usize = 8 * 1024;
 const MAX_HEADERS: usize = 64;
 const MAX_MANIFEST_BYTES: usize = 10 * 1024 * 1024;
 const CHUNK_IDLE_TIMEOUT_SECS: u64 = 60;
-const WATCHDOG_IDLE_SECS: u64 = 600;
+const WATCHDOG_IDLE_SECS: u64 = 14_400;
 const DASH_RANGE_CHUNK_BYTES: usize = 95 * 1024;
 const MAX_CACHED_SEGMENTS: usize = 24;
 const MAX_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
@@ -803,9 +803,9 @@ async fn fetch_or_get_segment(
         None
     };
 
-    let (status, content_type, data) =
+    let (status, content_type, data, cacheable) =
         fetch_m4s_chunked(client, url, auth_headers, forward_all_headers).await?;
-    if status.is_success() && !data.is_empty() && data.len() <= MAX_SEGMENT_BYTES {
+    if cacheable && status.is_success() && !data.is_empty() && data.len() <= MAX_SEGMENT_BYTES {
         cache.insert(url.to_string(), content_type.clone(), Arc::clone(&data));
     }
     Ok((status, content_type, data))
@@ -816,7 +816,7 @@ async fn fetch_m4s_chunked(
     url: &str,
     auth_headers: &[(String, String)],
     forward_all_headers: bool,
-) -> Result<(reqwest::StatusCode, String, Arc<[u8]>), reqwest::Error> {
+) -> Result<(reqwest::StatusCode, String, Arc<[u8]>, bool), reqwest::Error> {
     let first_end = DASH_RANGE_CHUNK_BYTES - 1;
     let mut req = client
         .get(url)
@@ -838,15 +838,17 @@ async fn fetch_m4s_chunked(
 
     if !status.is_success() {
         let body = res.bytes().await.unwrap_or_default();
-        return Ok((status, content_type, Arc::from(body.as_ref())));
+        return Ok((status, content_type, Arc::from(body.as_ref()), false));
     }
 
     if status == reqwest::StatusCode::OK {
         let body = res.bytes().await?;
+        let cacheable = body.len() <= MAX_SEGMENT_BYTES;
         return Ok((
             reqwest::StatusCode::OK,
             content_type,
             Arc::from(body.as_ref()),
+            cacheable,
         ));
     }
 
@@ -857,13 +859,52 @@ async fn fetch_m4s_chunked(
         .and_then(parse_content_range_total);
     let first_chunk = res.bytes().await?;
 
-    let Some(total) = total_opt.filter(|&t| t > first_chunk.len() && t <= MAX_SEGMENT_BYTES) else {
+    if let Some(total) = total_opt {
+        if total <= first_chunk.len() {
+            return Ok((
+                reqwest::StatusCode::OK,
+                content_type,
+                Arc::from(first_chunk.as_ref()),
+                true,
+            ));
+        }
+        if total > MAX_SEGMENT_BYTES {
+            // Segment exceeds cache limit; fetch full unchunked body without caching.
+            let mut full_req = client.get(url);
+            for (name, val) in auth_headers {
+                if should_forward_header(forward_all_headers, name) {
+                    full_req = full_req.header(name.as_str(), val.as_str());
+                }
+            }
+            let full_res = full_req.send().await?.error_for_status()?;
+            let full_body = full_res.bytes().await?;
+            return Ok((
+                reqwest::StatusCode::OK,
+                content_type,
+                Arc::from(full_body.as_ref()),
+                false,
+            ));
+        }
+    } else {
+        // Unknown total size on 206; do not return/cache a truncated 95KB chunk as 200 OK.
+        let mut full_req = client.get(url);
+        for (name, val) in auth_headers {
+            if should_forward_header(forward_all_headers, name) {
+                full_req = full_req.header(name.as_str(), val.as_str());
+            }
+        }
+        let full_res = full_req.send().await?.error_for_status()?;
+        let full_body = full_res.bytes().await?;
+        let cacheable = full_body.len() <= MAX_SEGMENT_BYTES;
         return Ok((
             reqwest::StatusCode::OK,
             content_type,
-            Arc::from(first_chunk.as_ref()),
+            Arc::from(full_body.as_ref()),
+            cacheable,
         ));
-    };
+    }
+
+    let total = total_opt.unwrap();
 
     let mut ranges = Vec::new();
     let mut pos = first_chunk.len();
@@ -894,7 +935,7 @@ async fn fetch_m4s_chunked(
         }
     }
 
-    Ok((reqwest::StatusCode::OK, content_type, Arc::from(assembled)))
+    Ok((reqwest::StatusCode::OK, content_type, Arc::from(assembled), true))
 }
 fn format_proxy_response_headers(
     headers: &reqwest::header::HeaderMap,

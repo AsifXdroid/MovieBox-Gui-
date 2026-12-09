@@ -171,6 +171,10 @@ export interface AppUpdateInfo {
   notes: string
   apk_url: string | null
   apk_size: number | null
+  sha256_url?: string | null
+  asset_name?: string | null
+  release_url?: string | null
+  install_mode?: string
   update_available: boolean
   /** True when the 6h throttle skipped the network check. */
   throttled: boolean
@@ -231,28 +235,34 @@ export async function getEpisodeStreams(
   })
 }
 
-export interface PreparedStream {
-  stream_url: string
-  subtitle_vtt_url: string | null
-  transmux_url: string
+export interface PlayerPrefs {
+  quality: string
+  captions_enabled: boolean
+  caption_theme: string
+  caption_size: number
+  brightness: number
+  volume: number
+  speed: number
+  auto_next: boolean
 }
 
-export async function prepareEmbeddedStream(req: {
-  player: string
-  provider: string
-  subject_id: string
-  title: string
-  cover_url: string | null
-  media_type: string
-  year: string | null
-  season: number
-  episode: number
-  release: Release | null
-  direct_url: string | null
-  subtitle_url: string | null
-  resume_seconds?: number | null
-}): Promise<PreparedStream> {
-  return invoke<PreparedStream>('prepare_embedded_stream', { req })
+export async function getPlayerPrefs(): Promise<PlayerPrefs> {
+  return invoke<PlayerPrefs>('get_player_prefs')
+}
+
+export async function savePlayerPrefs(prefs: PlayerPrefs): Promise<void> {
+  return invoke<void>('save_player_prefs', { prefs })
+}
+
+export interface PlayerState {
+  position_seconds: number
+  next_requested: boolean
+  prev_requested: boolean
+  ended: boolean
+}
+
+export async function getPlayerState(): Promise<PlayerState> {
+  return invoke<PlayerState>('get_player_state')
 }
 
 export async function saveWatchProgress(
@@ -262,6 +272,7 @@ export async function saveWatchProgress(
   episode: number,
   positionSeconds: number,
   durationSeconds: number,
+  title?: string,
 ): Promise<void> {
   return invoke<void>('save_watch_progress', {
     provider,
@@ -270,6 +281,7 @@ export async function saveWatchProgress(
     episode,
     positionSeconds,
     durationSeconds,
+    title: title ?? null,
   })
 }
 
@@ -287,6 +299,18 @@ export async function playMedia(req: {
   direct_url: string | null
   subtitle_url: string | null
   resume_seconds?: number | null
+  next_season?: number | null
+  next_episode?: number | null
+  prev_season?: number | null
+  prev_episode?: number | null
+  auto_next?: boolean
+  captions_enabled?: boolean
+  caption_theme?: string
+  brightness?: number
+  volume?: number
+  speed?: number
+  quality?: string
+  all_releases?: Release[] | null
 }): Promise<string> {
   return invoke<string>('play_media', { req })
 }
@@ -334,6 +358,20 @@ export async function getHistory(): Promise<UiHistoryItem[]> {
   return invoke<UiHistoryItem[]>('get_history')
 }
 
+export async function removeHistoryItem(
+  provider: string,
+  subjectId: string,
+  season: number,
+  episode: number,
+): Promise<void> {
+  return invoke<void>('remove_history_item', {
+    provider,
+    subject_id: subjectId,
+    season,
+    episode,
+  })
+}
+
 export async function getFavorites(): Promise<FavoriteItem[]> {
   return invoke<FavoriteItem[]>('get_favorites')
 }
@@ -369,10 +407,12 @@ export async function checkAppUpdate(forced = false): Promise<AppUpdateInfo> {
 export async function downloadAppUpdate(
   apkUrl: string,
   expectedSize?: number | null,
+  sha256Url?: string | null,
 ): Promise<DownloadedUpdate> {
   return invoke<DownloadedUpdate>('download_app_update', {
     apkUrl,
     expectedSize: expectedSize ?? null,
+    sha256Url: sha256Url ?? null,
   })
 }
 
@@ -382,10 +422,6 @@ export async function installAppUpdate(path: string): Promise<InstallUpdateResul
 
 export async function openInstallSettings(): Promise<void> {
   return invoke<void>('open_install_settings')
-}
-
-export async function getUpdateSettings(): Promise<UpdateSettings> {
-  return invoke<UpdateSettings>('get_update_settings')
 }
 
 export async function saveUpdateSettings(autoUpdate: boolean): Promise<UpdateSettings> {

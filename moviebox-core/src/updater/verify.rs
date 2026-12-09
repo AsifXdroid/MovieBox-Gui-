@@ -44,7 +44,7 @@ pub fn parse_sha256sums(content: &str, expected_filename: &str) -> Result<String
             None => continue,
         };
 
-        if filename_part == target || filename_part.ends_with(&format!("/{target}")) {
+        if filename_part == target || filename_part == format!("./{target}") {
             return Ok(hash.to_ascii_lowercase());
         }
     }

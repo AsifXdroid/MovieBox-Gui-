@@ -22,6 +22,14 @@ pub struct Config {
     pub tv_enabled: bool,
     pub addons_enabled: bool,
     pub default_player: Option<String>,
+    pub player_quality: String,
+    pub captions_enabled: bool,
+    pub caption_theme: String,
+    pub caption_size: u32,
+    pub player_brightness: f32,
+    pub player_volume: f32,
+    pub playback_speed: f32,
+    pub auto_next: bool,
     pub download_dir: Option<String>,
     pub vlc_path: Option<String>,
     pub mpv_path: Option<String>,
@@ -45,6 +53,14 @@ impl Default for Config {
             tv_enabled: true,
             addons_enabled: false,
             default_player: None,
+            player_quality: "auto".to_string(),
+            captions_enabled: true,
+            caption_theme: "default".to_string(),
+            caption_size: 100,
+            player_brightness: 1.0,
+            player_volume: 1.0,
+            playback_speed: 1.0,
+            auto_next: true,
             download_dir: None,
             vlc_path: None,
             mpv_path: None,
@@ -224,8 +240,10 @@ pub fn rotate_corrupt_file(path: &std::path::Path, label: &str) {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_secs();
-    let corrupt_path = path.with_extension(format!("corrupt.{stamp}"));
+        .as_millis();
+    let mut name = path.as_os_str().to_os_string();
+    name.push(format!(".corrupt.{stamp}.{}", std::process::id()));
+    let corrupt_path = PathBuf::from(name);
     log::error!(
         "failed to parse {label} from {}, rotating to {}",
         crate::logging::sanitize_path(path),
@@ -234,7 +252,10 @@ pub fn rotate_corrupt_file(path: &std::path::Path, label: &str) {
     let _ = std::fs::rename(path, corrupt_path);
 }
 
-pub fn load() -> Config {
+static CONFIG_IO_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+fn load_unlocked() -> Config {
     let Some(path) = config_path() else {
         return Config::default();
     };
@@ -243,8 +264,9 @@ pub fn load() -> Config {
             let mut val: serde_json::Value = match serde_json::from_str(&content) {
                 Ok(v) => v,
                 Err(e) => {
-                    log::warn!("config invalid JSON: {e}; resetting");
-                    serde_json::Value::default()
+                    log::warn!("config invalid JSON: {e}; rotating");
+                    rotate_corrupt_file(&path, "config");
+                    return Config::default();
                 }
             };
             let old_bdix = val
@@ -267,7 +289,7 @@ pub fn load() -> Config {
     Config::default()
 }
 
-pub fn save(config: &Config) {
+fn save_unlocked(config: &Config) {
     let Some(path) = config_path() else {
         return;
     };
@@ -279,6 +301,24 @@ pub fn save(config: &Config) {
             log::warn!("failed to write config: {error}");
         }
     }
+}
+
+pub fn load() -> Config {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_unlocked()
+}
+
+pub fn save(config: &Config) {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_unlocked(config);
+}
+
+pub fn update<F: FnOnce(&mut Config)>(f: F) -> Config {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = load_unlocked();
+    f(&mut cfg);
+    save_unlocked(&cfg);
+    cfg
 }
 
 pub fn load_addons() -> Vec<InstalledAddon> {

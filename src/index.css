@@ -7,6 +7,29 @@
     border-color: rgba(255, 255, 255, 0.08);
   }
 
+  /* Batch 3: smoother scrolling everywhere, with a calm fallback for
+     users who prefer reduced motion. */
+  html,
+  body,
+  main {
+    scroll-behavior: smooth;
+    overscroll-behavior-y: contain;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html,
+    body,
+    main {
+      scroll-behavior: auto;
+    }
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+
   ::-webkit-scrollbar {
     width: 6px;
     height: 6px;
@@ -31,14 +54,6 @@
   background-color: #08090a;
 }
 
-.ambient-orb-a {
-  transform: translate3d(0, 0, 0);
-}
-
-.ambient-orb-b {
-  transform: translate3d(0, 0, 0);
-}
-
 /*
  * Aave + LiquidGlassDesign Glass Surface:
  * - Inner luminous sheen + deep ambient shadow + inner bezel highlight
@@ -47,7 +62,6 @@
  */
 .liquid-glass {
   position: relative;
-  corner-shape: squircle;
   background:
     radial-gradient(circle at 12% 0%, rgba(255, 255, 255, 0.11), transparent 55%),
     linear-gradient(
@@ -100,7 +114,6 @@
 /* Floating Pill & Quick-Button Specular Glass */
 .liquid-glass-pill {
   position: relative;
-  corner-shape: squircle;
   background:
     radial-gradient(circle at 20% 0%, rgba(255, 255, 255, 0.1), transparent 60%),
     linear-gradient(
@@ -109,13 +122,24 @@
       rgba(255, 255, 255, 0.025) 60%,
       rgba(255, 255, 255, 0.045) 100%
     );
-  backdrop-filter: blur(28px) saturate(210%) brightness(1.05);
-  -webkit-backdrop-filter: blur(28px) saturate(210%) brightness(1.05);
+  backdrop-filter: blur(10px) saturate(145%);
+  -webkit-backdrop-filter: blur(10px) saturate(145%);
   box-shadow:
     0 14px 36px -8px rgba(0, 0, 0, 0.68),
     inset 0 1px 0 0 rgba(255, 255, 255, 0.28),
     inset 0 -1px 1px 0 rgba(0, 0, 0, 0.35);
   transform: translateZ(0);
+  transition:
+    background 0.25s ease,
+    box-shadow 0.25s ease;
+}
+
+.liquid-glass-pill:hover,
+.liquid-glass-pill:focus-within {
+  box-shadow:
+    0 14px 36px -8px rgba(0, 0, 0, 0.68),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.42),
+    inset 0 -1px 1px 0 rgba(0, 0, 0, 0.35);
 }
 
 .liquid-glass-pill::before {
@@ -141,7 +165,6 @@
 /* Poster Card Specular Rim Border */
 .poster-specular-frame {
   position: relative;
-  corner-shape: squircle;
   transform: translateZ(0);
 }
 
