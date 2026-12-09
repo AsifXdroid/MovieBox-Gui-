@@ -115,6 +115,11 @@ function mockToCatalog(): CatalogItem[] {
 const isPreviewRelease = (r: Release): boolean =>
   r.mirrors.some((m) => m.resolver_url.toLowerCase().includes('/preview/'))
 
+// localStorage key for the update version the user dismissed with "Not now".
+// A dismissal only hides that one version: a later check that finds a newer
+// latest_version no longer matches, so the notice comes back on its own.
+const DISMISSED_UPDATE_KEY = 'moviebox.dismissed_update_version'
+
 function formatPlayerName(id: string): string {
   switch (id.toLowerCase()) {
     case 'builtin':
@@ -245,6 +250,15 @@ export default function App() {
   const [updateStatus, setUpdateStatus] = useState<string | null>(null)
   const [updateLastChecked, setUpdateLastChecked] = useState(0)
   const updateAutoCheckedRef = useRef(false)
+  // Version whose update notice the user dismissed ("Not now"). Read once
+  // from localStorage so the dismissal survives app restarts.
+  const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem(DISMISSED_UPDATE_KEY)
+    } catch {
+      return null
+    }
+  })
 
   const toastTimerRef = useRef<number | null>(null)
   const showToast = (msg: string) => {
@@ -1077,9 +1091,6 @@ export default function App() {
       const info = await checkAppUpdate(true)
       setUpdateInfo(info)
       setUpdateLastChecked(info.checked_at)
-      if (!info.update_available && !info.throttled) {
-        setUpdateStatus('You are on the latest version.')
-      }
     } catch (e) {
       showToast(String(e))
     } finally {
@@ -1095,6 +1106,30 @@ export default function App() {
       setUpdateLastChecked(saved.last_update_check)
     } catch (e) {
       showToast(String(e))
+    }
+  }
+
+  // "Not now": hide the update notice for the current latest version only.
+  // A later check that finds a newer version does not match the stored one,
+  // so the notice reappears on its own.
+  const handleDismissUpdate = () => {
+    const v = updateInfo?.latest_version
+    if (!v) return
+    setDismissedUpdateVersion(v)
+    try {
+      window.localStorage.setItem(DISMISSED_UPDATE_KEY, v)
+    } catch {
+      /* storage unavailable — dismissal still applies for this session */
+    }
+  }
+
+  // Bring back a dismissed update notice for the current latest version.
+  const handleShowUpdate = () => {
+    setDismissedUpdateVersion(null)
+    try {
+      window.localStorage.removeItem(DISMISSED_UPDATE_KEY)
+    } catch {
+      /* storage unavailable — nothing to clear */
     }
   }
 
@@ -1248,7 +1283,13 @@ export default function App() {
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
 
-  // Shared props for the update card (Home banner + Settings section).
+  // The update notice is dismissed per version: only the version the user
+  // tapped "Not now" on stays hidden. A newer latest_version reappears.
+  const updateDismissed =
+    !!updateInfo?.latest_version && dismissedUpdateVersion === updateInfo.latest_version
+
+  // Shared props for the update card (Settings section only — the old Home
+  // banner was removed: updates live in Settings and nowhere else).
   const updateCardProps = {
     currentVersion: updateInfo?.current_version ?? '0.2.2',
     info: updateInfo,
@@ -1266,6 +1307,9 @@ export default function App() {
     onOpenInstallSettings: handleOpenInstallSettings,
     needsInstallPermission,
     status: updateStatus,
+    dismissed: updateDismissed,
+    onDismissUpdate: handleDismissUpdate,
+    onShowUpdate: handleShowUpdate,
   }
 
   return (
@@ -1356,12 +1400,6 @@ export default function App() {
           mobileSearchActive ? 'pb-3 sm:pb-10' : 'pb-24 sm:pb-10'
         }`}
       >
-        {/* Update banner: only when a newer release is available. */}
-        {!selectedCatalog && updateInfo?.update_available && (
-          <div className="max-w-2xl mx-auto pt-4">
-            <AppUpdateCard {...updateCardProps} compact />
-          </div>
-        )}
         <AnimatePresence mode="wait">
           {selectedCatalog ? (
             /* Detail View */
