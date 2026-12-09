@@ -406,7 +406,8 @@ async fn play_media(
                 let Some(mirror) = rel.mirrors.first() else {
                     continue;
                 };
-                let label = rel
+                let r_url = mirror.resolver_url.clone();
+                let base_label = rel
                     .quality
                     .clone()
                     .filter(|q| !q.trim().is_empty())
@@ -414,10 +415,18 @@ async fn play_media(
                         let h = rel.resolution_u64();
                         if h > 0 { format!("{h}p") } else { "Auto".to_string() }
                     });
+                // A preview MPD and a full stream share the same base quality
+                // (e.g. "1080p"); the URL is the only signal that tells them
+                // apart, so carry it in the label and as an explicit flag.
+                let is_preview = r_url.to_ascii_lowercase().contains("/preview/");
+                let label = if is_preview {
+                    format!("{base_label} (Preview)")
+                } else {
+                    base_label
+                };
                 if !seen_labels.insert(label.clone()) {
                     continue;
                 }
-                let r_url = mirror.resolver_url.clone();
                 let r_headers = &mirror.headers;
                 let r_local = r_url.starts_with('/');
                 let r_proxy_url = if !r_local && !r_headers.is_empty() {
@@ -450,6 +459,7 @@ async fn play_media(
                     "proxyUrl": r_proxy_url,
                     "headers": r_flat,
                     "isLocal": r_local,
+                    "isPreview": is_preview,
                 }));
             }
         }

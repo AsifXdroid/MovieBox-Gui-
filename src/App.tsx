@@ -110,6 +110,11 @@ function mockToCatalog(): CatalogItem[] {
   }))
 }
 
+// True when a release's stream is a MovieBox 15-minute preview: its mirror
+// URL carries a /preview/ segment (same signal the backend sort uses).
+const isPreviewRelease = (r: Release): boolean =>
+  r.mirrors.some((m) => m.resolver_url.toLowerCase().includes('/preview/'))
+
 function formatPlayerName(id: string): string {
   switch (id.toLowerCase()) {
     case 'builtin':
@@ -1522,6 +1527,7 @@ export default function App() {
                       >
                         <span>
                           {selectedRelease?.quality ?? 'Sources'}
+                          {selectedRelease && isPreviewRelease(selectedRelease) ? ' (Preview)' : ''}
                           {selectedSubtitle ? ` · ${selectedSubtitle.name}` : ''}
                         </span>
                       </motion.button>

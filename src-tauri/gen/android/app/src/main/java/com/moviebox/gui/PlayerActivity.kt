@@ -152,6 +152,7 @@ class PlayerActivity : AppCompatActivity() {
     val proxyUrl: String,
     val headers: ArrayList<String>,
     val isLocal: Boolean,
+    val isPreview: Boolean = false,
   )
   private val releaseQualities = mutableListOf<QualityOption>()
   private var qualityRow: LinearLayout? = null
@@ -717,12 +718,17 @@ class PlayerActivity : AppCompatActivity() {
 
     if (releaseQualities.size > 1) {
       releaseQualities.forEach { opt ->
-        val pill = makeSettingsPill(opt.label, opt.label.equals(qualityPref, ignoreCase = true)) {
-          if (!opt.label.equals(qualityPref, ignoreCase = true)) {
+        // Full and preview streams share the same base quality ("1080p"),
+        // so the active pill must match on URL, not label.
+        val isActive = isPlayingOption(opt)
+        val pill = makeSettingsPill(opt.label, isActive) {
+          if (!isPlayingOption(opt)) {
             switchReleaseQuality(opt)
           }
         }
-        qualityPills.add(opt.label to pill)
+        // Key the pill by URL so refreshSettingsSelections can highlight
+        // the playing option (label alone can't tell full vs preview apart).
+        qualityPills.add(opt.url to pill)
         row.addView(pill)
       }
     } else if (detectedTrackHeights.size > 1) {
@@ -761,8 +767,16 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
+  // True when `opt` is the stream currently playing. Full and preview
+  // streams share a base quality, so this matches on URL, not label.
+  private fun isPlayingOption(opt: QualityOption): Boolean =
+    (opt.url.isNotEmpty() && (opt.url == streamUrl || opt.url == proxyUrl)) ||
+      (opt.proxyUrl.isNotEmpty() && (opt.proxyUrl == streamUrl || opt.proxyUrl == proxyUrl))
+
   private fun switchReleaseQuality(opt: QualityOption) {
-    qualityPref = opt.label
+    // Keep the bare quality ("1080p") so maxHeight parsing and saved prefs
+    // keep working; the "(Preview)" tag lives on the pill label only.
+    qualityPref = opt.label.removeSuffix(" (Preview)")
     savedPosition = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: savedPosition
     savedPlayWhenReady = exoPlayer?.playWhenReady ?: true
     streamUrl = opt.url
@@ -777,7 +791,10 @@ class PlayerActivity : AppCompatActivity() {
 
   private fun refreshSettingsSelections() {
     qualityPills.forEach { (q, tv) ->
+      // Release-quality pills are keyed by URL (see rebuildQualityPills);
+      // the other branches key by quality string ("auto", "720p", ...).
       val isSelected = q.equals(qualityPref, ignoreCase = true) ||
+        q == streamUrl || q == proxyUrl ||
         (qualityPills.size == 1 && q.contains("Single Source"))
       styleGlassPill(tv, isSelected)
     }
@@ -967,6 +984,12 @@ class PlayerActivity : AppCompatActivity() {
           val rUrl = obj.optString("url", "")
           val rProxy = obj.optString("proxyUrl", rUrl)
           val rLocal = obj.optBoolean("isLocal", false)
+          // Fall back to deriving from the URL so old payloads without the
+          // flag still work.
+          val isPrev = obj.optBoolean(
+            "isPreview",
+            rUrl.lowercase().contains("/preview/") || rProxy.lowercase().contains("/preview/"),
+          )
           val hArr = obj.optJSONArray("headers")
           val hList = arrayListOf<String>()
           if (hArr != null) {
@@ -975,7 +998,7 @@ class PlayerActivity : AppCompatActivity() {
             }
           }
           if (label.isNotEmpty() && (rUrl.isNotBlank() || rProxy.isNotBlank())) {
-            releaseQualities.add(QualityOption(label, rUrl, rProxy, hList, rLocal))
+            releaseQualities.add(QualityOption(label, rUrl, rProxy, hList, rLocal, isPrev))
           }
         }
       } catch (_: Exception) {
