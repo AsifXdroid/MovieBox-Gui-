@@ -477,7 +477,19 @@ fn mpv_command(
     }
     command.arg(format!("{prefix}geometry=50%:50%"));
     let is_dash = is_dash_url(url);
-    command.arg(format!("{prefix}hwdec=auto-safe"));
+    // On Linux desktop Wayland/hybrid-GPU systems, Vulkan + nvdec zero-copy
+    // can stall and render black frames; OpenGL + software decode renders
+    // immediately and reliably across Intel/NVIDIA/AMD setups.
+    if cfg!(all(target_os = "linux", not(target_os = "android"))) && !crate::config::is_termux_environment() {
+        command.arg(format!("{prefix}vo=gpu"));
+        command.arg(format!("{prefix}gpu-api=opengl"));
+        command.arg(format!("{prefix}hwdec=no"));
+    } else {
+        command.arg(format!("{prefix}hwdec=auto-safe"));
+    }
+    if !iina {
+        command.arg("--force-window=immediate").arg("--osc=yes");
+    }
     command.arg(format!("{prefix}cache=yes"));
     command.arg(format!("{prefix}cache-secs=120"));
     command.arg(format!("{prefix}cache-pause=yes"));

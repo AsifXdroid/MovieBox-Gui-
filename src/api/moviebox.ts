@@ -171,6 +171,9 @@ export interface AppUpdateInfo {
   notes: string
   apk_url: string | null
   apk_size: number | null
+  asset_name?: string | null
+  release_url?: string | null
+  install_mode?: string
   update_available: boolean
   /** True when the 6h throttle skipped the network check. */
   throttled: boolean
@@ -231,16 +234,6 @@ export async function getEpisodeStreams(
   })
 }
 
-export interface PreparedStream {
-  stream_url: string
-  subtitle_vtt_url: string | null
-  transmux_url: string
-  /** True when stream_url points at a backend-transmuxed (≤720p) stream. */
-  is_transmuxed?: boolean
-  /** True when stream_url is an HLS (.m3u8) playlist. */
-  is_hls?: boolean
-}
-
 export interface PlayerPrefs {
   quality: string
   captions_enabled: boolean
@@ -269,24 +262,6 @@ export interface PlayerState {
 
 export async function getPlayerState(): Promise<PlayerState> {
   return invoke<PlayerState>('get_player_state')
-}
-
-export async function prepareEmbeddedStream(req: {
-  player: string
-  provider: string
-  subject_id: string
-  title: string
-  cover_url: string | null
-  media_type: string
-  year: string | null
-  season: number
-  episode: number
-  release: Release | null
-  direct_url: string | null
-  subtitle_url: string | null
-  resume_seconds?: number | null
-}): Promise<PreparedStream> {
-  return invoke<PreparedStream>('prepare_embedded_stream', { req })
 }
 
 export async function saveWatchProgress(

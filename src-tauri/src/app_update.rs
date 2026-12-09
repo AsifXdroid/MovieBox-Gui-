@@ -1,22 +1,19 @@
-//! Android-first in-app update for the MovieBox GUI.
+//! Cross-platform in-app updates for the MovieBox GUI (Android + Desktop).
 //!
-//! How it works (see docs/android-updates.md for the full story):
+//! How it works:
 //!   1. `check_app_update` asks the GitHub Releases API for the latest
 //!      release of **AsifXdroid/MovieBox-Gui-** (NOT the upstream
 //!      mesamirh/MovieBox-Tui repo - the updater in `moviebox-core` is for
-//!      the TUI binary only and must not be reused here) and compares its
-//!      tag with this build's version (`CARGO_PKG_VERSION`).
-//!   2. `download_app_update` streams the release APK into the app cache
-//!      dir and emits `app-update-progress` events while it does so.
-//!   3. `install_app_update` hands the downloaded APK to the Android
-//!      `PlayerPlugin.installUpdate` command, which opens the system
-//!      package installer via a FileProvider URI.
-//!
-//! Android CANNOT install silently: the user must tap Install in the
-//! system installer, and the new APK must be signed with the SAME key as
-//! the installed app or the install fails. A debug APK can never update
-//! a release install (and vice versa). This module never pretends
-//! otherwise - it only launches the installer and reports what happened.
+//!      the TUI binary only) and compares its tag with `CARGO_PKG_VERSION`.
+//!   2. `download_app_update` streams the platform-appropriate release asset
+//!      (`.apk` on Android; `.AppImage`/`.deb`/`.rpm` on Linux; `.exe`/`.msi`
+//!      on Windows; `.dmg` on macOS) into the app cache dir and emits
+//!      `app-update-progress` events.
+//!   3. `install_app_update` installs/launches the downloaded package:
+//!      - Android: hands the APK to `PlayerPlugin.installUpdate`.
+//!      - Linux AppImage: atomically replaces `$APPIMAGE`, spawns it, and exits.
+//!      - Linux `.deb`/`.rpm`, Windows `.exe`/`.msi`, macOS `.dmg`: opens the
+//!        native installer.
 //!
 //! Persistence: `auto_update` and `last_update_check` live in the same
 //! config.json as the rest of the app settings
@@ -29,7 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use moviebox_tui::config;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
+#[cfg(target_os = "android")]
+use tauri::Manager;
 
 /// GitHub repo that publishes the GUI releases. Do NOT point this at
 /// mesamirh/MovieBox-Tui - that repo ships the TUI binary, not this app.
@@ -40,9 +39,6 @@ pub const UPDATE_REPO: &str = "MovieBox-Gui-";
 pub const CHECK_THROTTLE_SECS: u64 = 6 * 60 * 60;
 
 /// Release asset produced by `.github/workflows/android-release.yml`.
-/// The checker only accepts this exact name, so an unsigned/debug APK
-/// (published under a `-debug` name, if at all) is never offered as an
-/// update to a release install.
 pub fn expected_apk_name(version: &str) -> String {
     format!("MovieBox-Android-{version}.apk")
 }
@@ -90,6 +86,10 @@ pub struct AppUpdateInfo {
     pub notes: String,
     pub apk_url: Option<String>,
     pub apk_size: Option<u64>,
+    pub asset_name: Option<String>,
+    pub release_url: Option<String>,
+    /// "android_apk" | "appimage_replace" | "installer" | "manual_release"
+    pub install_mode: String,
     pub update_available: bool,
     /// True when the 6h throttle skipped the network check.
     pub throttled: bool,
@@ -105,7 +105,7 @@ pub struct DownloadedUpdate {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InstallUpdateResult {
-    /// "launched" | "needs_permission" | "error"
+    /// "launched" | "restarting" | "needs_permission" | "error"
     pub status: String,
     pub message: String,
 }
@@ -145,6 +145,139 @@ fn github_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("HTTP client: {e}"))
 }
 
+#[derive(Debug, Clone)]
+struct SelectedAsset {
+    name: String,
+    url: String,
+    size: Option<u64>,
+    install_mode: &'static str,
+}
+
+fn arch_matches(name_lower: &str, arch: &str) -> bool {
+    match arch {
+        "x86_64" => name_lower.contains("amd64") || name_lower.contains("x86_64") || name_lower.contains("x64"),
+        "aarch64" => name_lower.contains("arm64") || name_lower.contains("aarch64"),
+        _ => true,
+    }
+}
+
+fn find_asset_by_ext<'a>(
+    assets: &'a [serde_json::Value],
+    ext: &str,
+    arch: &str,
+) -> Option<&'a serde_json::Value> {
+    let ext_lower = ext.to_ascii_lowercase();
+    assets
+        .iter()
+        .find(|a| {
+            let Some(n) = a["name"].as_str() else { return false };
+            let nl = n.to_ascii_lowercase();
+            nl.ends_with(&ext_lower) && arch_matches(&nl, arch)
+        })
+        .or_else(|| {
+            assets.iter().find(|a| {
+                a["name"]
+                    .as_str()
+                    .map(|n| n.to_ascii_lowercase().ends_with(&ext_lower))
+                    .unwrap_or(false)
+            })
+        })
+}
+
+fn select_release_asset(
+    assets: &[serde_json::Value],
+    latest: &str,
+    target_os: &str,
+    target_arch: &str,
+    running_appimage: bool,
+    is_debian: bool,
+) -> Option<SelectedAsset> {
+    if target_os == "android" {
+        let expected = expected_apk_name(latest);
+        let asset = assets
+            .iter()
+            .find(|a| a["name"].as_str() == Some(expected.as_str()))?;
+        return Some(SelectedAsset {
+            name: expected,
+            url: asset["browser_download_url"].as_str()?.to_string(),
+            size: asset["size"].as_u64(),
+            install_mode: "android_apk",
+        });
+    }
+
+    let candidates: Vec<(&str, &str)> = match target_os {
+        "linux" => {
+            if running_appimage {
+                vec![
+                    (".appimage", "appimage_replace"),
+                    (".deb", "installer"),
+                    (".rpm", "installer"),
+                    (".tar.gz", "installer"),
+                ]
+            } else if is_debian {
+                vec![
+                    (".deb", "installer"),
+                    (".appimage", "installer"),
+                    (".rpm", "installer"),
+                    (".tar.gz", "installer"),
+                ]
+            } else {
+                vec![
+                    (".appimage", "installer"),
+                    (".deb", "installer"),
+                    (".rpm", "installer"),
+                    (".tar.gz", "installer"),
+                ]
+            }
+        }
+        "windows" => vec![
+            ("-setup.exe", "installer"),
+            (".exe", "installer"),
+            (".msi", "installer"),
+            (".zip", "installer"),
+        ],
+        "macos" => vec![
+            (".dmg", "installer"),
+            (".app.tar.gz", "installer"),
+        ],
+        _ => vec![],
+    };
+
+    for (ext, mode) in candidates {
+        if let Some(asset) = find_asset_by_ext(assets, ext, target_arch) {
+            if let (Some(name), Some(url)) = (
+                asset["name"].as_str(),
+                asset["browser_download_url"].as_str(),
+            ) {
+                return Some(SelectedAsset {
+                    name: name.to_string(),
+                    url: url.to_string(),
+                    size: asset["size"].as_u64(),
+                    install_mode: mode,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn is_allowed_update_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".apk",
+        ".appimage",
+        ".deb",
+        ".rpm",
+        ".exe",
+        ".msi",
+        ".dmg",
+        ".tar.gz",
+        ".zip",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 #[tauri::command]
 pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
     let current = env!("CARGO_PKG_VERSION").to_string();
@@ -152,7 +285,10 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
     let now = now_secs();
 
     // Throttle automatic checks; a forced check from Settings always runs.
-    if !forced && cfg.last_update_check > 0 && now.saturating_sub(cfg.last_update_check) < CHECK_THROTTLE_SECS {
+    if !forced
+        && cfg.last_update_check > 0
+        && now.saturating_sub(cfg.last_update_check) < CHECK_THROTTLE_SECS
+    {
         return Ok(AppUpdateInfo {
             current_version: current.clone(),
             latest_version: current,
@@ -160,6 +296,13 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
             notes: String::new(),
             apk_url: None,
             apk_size: None,
+            asset_name: None,
+            release_url: None,
+            install_mode: if cfg!(target_os = "android") {
+                "android_apk".to_string()
+            } else {
+                "installer".to_string()
+            },
             update_available: false,
             throttled: true,
             checked_at: cfg.last_update_check,
@@ -181,7 +324,7 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
         return Err(format!("GitHub API rate limited ({status}) - try again later"));
     }
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Err("No GitHub Release published for MovieBox-Gui- yet - publish one first (see docs/android-updates.md)".to_string());
+        return Err("No GitHub Release published for MovieBox-Gui- yet".to_string());
     }
     if !status.is_success() {
         return Err(format!("GitHub API {status}"));
@@ -193,23 +336,38 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
     let tag = item["tag_name"].as_str().unwrap_or("").to_string();
     let latest = tag.trim_start_matches('v').to_string();
     let notes = item["body"].as_str().unwrap_or("").to_string();
+    let release_url = item["html_url"].as_str().map(|s| s.to_string());
 
-    // Only the signed release APK counts - never a debug/unsigned asset.
-    let expected = expected_apk_name(&latest);
-    let (apk_url, apk_size) = item["assets"]
-        .as_array()
-        .and_then(|assets| {
-            assets.iter().find(|a| a["name"].as_str() == Some(expected.as_str()))
-        })
-        .map(|a| {
-            (
-                a["browser_download_url"].as_str().map(|s| s.to_string()),
-                a["size"].as_u64(),
-            )
-        })
-        .unwrap_or((None, None));
+    let running_appimage = std::env::var_os("APPIMAGE").is_some();
+    let is_debian = cfg!(target_os = "linux") && std::path::Path::new("/etc/debian_version").exists();
+    let selected = item["assets"].as_array().and_then(|assets| {
+        select_release_asset(
+            assets,
+            &latest,
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            running_appimage,
+            is_debian,
+        )
+    });
 
-    let update_available = is_newer_version(&current, &latest) && apk_url.is_some();
+    let newer = is_newer_version(&current, &latest);
+    let (apk_url, apk_size, asset_name, install_mode, update_available) = match selected {
+        Some(asset) => (
+            Some(asset.url),
+            asset.size,
+            Some(asset.name),
+            asset.install_mode.to_string(),
+            newer,
+        ),
+        None => (
+            None,
+            None,
+            None,
+            "manual_release".to_string(),
+            newer && !cfg!(target_os = "android") && release_url.is_some(),
+        ),
+    };
 
     // Remember when we last checked, so the 6h throttle persists.
     let mut cfg = config::load();
@@ -223,6 +381,9 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
         notes,
         apk_url,
         apk_size,
+        asset_name,
+        release_url,
+        install_mode,
         update_available,
         throttled: false,
         checked_at: now,
@@ -243,16 +404,16 @@ pub async fn download_app_update(
     expected_size: Option<u64>,
 ) -> Result<DownloadedUpdate, String> {
     // Only allow downloads from GitHub release hosts.
-    let parsed = url::Url::parse(&apk_url).map_err(|e| format!("bad APK URL: {e}"))?;
+    let parsed = url::Url::parse(&apk_url).map_err(|e| format!("bad update URL: {e}"))?;
     let host = parsed.host_str().unwrap_or("");
     if host != "github.com" && host != "objects.githubusercontent.com" {
-        return Err(format!("refusing APK download from unexpected host: {host}"));
+        return Err(format!("refusing update download from unexpected host: {host}"));
     }
     let filename = parsed
         .path_segments()
         .and_then(|mut s| s.next_back())
-        .filter(|n| n.ends_with(".apk"))
-        .ok_or_else(|| "APK URL does not point at an .apk file".to_string())?
+        .filter(|n| is_allowed_update_filename(n))
+        .ok_or_else(|| "Update URL does not point at a supported installer package".to_string())?
         .to_string();
 
     let dir = update_cache_dir()?;
@@ -264,23 +425,23 @@ pub async fn download_app_update(
         .get(&apk_url)
         .send()
         .await
-        .map_err(|e| format!("APK download failed: {e}"))?;
+        .map_err(|e| format!("Update download failed: {e}"))?;
     if !resp.status().is_success() {
-        return Err(format!("APK download failed: HTTP {}", resp.status()));
+        return Err(format!("Update download failed: HTTP {}", resp.status()));
     }
     let total = resp.content_length().or(expected_size).unwrap_or(0);
 
     let mut file = tokio::fs::File::create(&tmp_path)
         .await
-        .map_err(|e| format!("failed to create APK file: {e}"))?;
+        .map_err(|e| format!("failed to create update file: {e}"))?;
     let mut downloaded: u64 = 0;
     let mut stream = resp.bytes_stream();
     use tokio::io::AsyncWriteExt;
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("APK download interrupted: {e}"))?;
+        let chunk = chunk.map_err(|e| format!("Update download interrupted: {e}"))?;
         file.write_all(&chunk)
             .await
-            .map_err(|e| format!("failed to write APK: {e}"))?;
+            .map_err(|e| format!("failed to write update file: {e}"))?;
         downloaded += chunk.len() as u64;
         // Progress events: the frontend listens for `app-update-progress`.
         let _ = app.emit(
@@ -295,13 +456,19 @@ pub async fn download_app_update(
         if expected > 0 && downloaded != expected {
             let _ = tokio::fs::remove_file(&tmp_path).await;
             return Err(format!(
-                "APK download incomplete: got {downloaded} bytes, expected {expected}"
+                "Update download incomplete: got {downloaded} bytes, expected {expected}"
             ));
         }
     }
     tokio::fs::rename(&tmp_path, &final_path)
         .await
-        .map_err(|e| format!("failed to finalise APK: {e}"))?;
+        .map_err(|e| format!("failed to finalise update file: {e}"))?;
+
+    #[cfg(unix)]
+    if filename.to_ascii_lowercase().ends_with(".appimage") {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&final_path, std::fs::Permissions::from_mode(0o755));
+    }
 
     Ok(DownloadedUpdate {
         path: final_path.to_string_lossy().into_owned(),
@@ -310,17 +477,19 @@ pub async fn download_app_update(
     })
 }
 
-/// Android only: open the system package installer for a downloaded APK.
-/// On desktop this is not supported yet - the user updates via the
-/// desktop installer / package manager instead.
+/// Install or launch a downloaded update package.
+/// - Android: opens the system APK installer via `PlayerPlugin.installUpdate`.
+/// - Desktop: replaces & restarts a running Linux AppImage, or launches the
+///   platform installer (`.deb`/`.rpm`/`.exe`/`.msi`/`.dmg`).
 #[tauri::command]
 pub async fn install_app_update(app: AppHandle, path: String) -> Result<InstallUpdateResult, String> {
+    let p = PathBuf::from(&path);
+    if !p.exists() {
+        return Err("Downloaded update not found - download it again".to_string());
+    }
+
     #[cfg(target_os = "android")]
     {
-        let p = PathBuf::from(&path);
-        if !p.exists() {
-            return Err("Downloaded APK not found - download it again".to_string());
-        }
         if p.extension().and_then(|e| e.to_str()) != Some("apk") {
             return Err("Not an APK file".to_string());
         }
@@ -343,10 +512,93 @@ pub async fn install_app_update(app: AppHandle, path: String) -> Result<InstallU
                 .to_string(),
         })
     }
-    #[cfg(not(target_os = "android"))]
+
+    #[cfg(target_os = "linux")]
     {
-        let _ = (app, path);
-        Err("In-app APK install is Android only - on desktop, download the new installer from the GitHub Release instead".to_string())
+        use std::os::unix::fs::PermissionsExt;
+        let lower = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        if lower.ends_with(".appimage") {
+            let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+            if let Some(current_appimage) = std::env::var_os("APPIMAGE").map(PathBuf::from) {
+                let staged = current_appimage.with_extension("AppImage.new");
+                std::fs::copy(&p, &staged)
+                    .map_err(|e| format!("Failed to stage AppImage update: {e}"))?;
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("Failed to mark AppImage executable: {e}"))?;
+                std::fs::rename(&staged, &current_appimage)
+                    .map_err(|e| format!("Failed to replace AppImage: {e}"))?;
+                std::process::Command::new(&current_appimage)
+                    .spawn()
+                    .map_err(|e| format!("Updated AppImage, but failed to relaunch: {e}"))?;
+                let app_handle = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    app_handle.exit(0);
+                });
+                return Ok(InstallUpdateResult {
+                    status: "restarting".to_string(),
+                    message: "AppImage updated — restarting MovieBox…".to_string(),
+                });
+            }
+            std::process::Command::new(&p)
+                .spawn()
+                .map_err(|e| format!("Failed to launch AppImage: {e}"))?;
+            return Ok(InstallUpdateResult {
+                status: "launched".to_string(),
+                message: "Launched updated AppImage".to_string(),
+            });
+        }
+
+        std::process::Command::new("xdg-open")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| format!("Failed to open installer package: {e}"))?;
+        Ok(InstallUpdateResult {
+            status: "launched".to_string(),
+            message: "Opened package installer — follow the system prompt to finish".to_string(),
+        })
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let _ = app;
+        let lower = p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if lower.ends_with(".msi") {
+            std::process::Command::new("msiexec")
+                .args(["/i", &path])
+                .spawn()
+                .map_err(|e| format!("Failed to launch MSI installer: {e}"))?;
+        } else {
+            std::process::Command::new(&p)
+                .spawn()
+                .map_err(|e| format!("Failed to launch installer: {e}"))?;
+        }
+        Ok(InstallUpdateResult {
+            status: "launched".to_string(),
+            message: "Installer launched — follow the setup wizard to finish".to_string(),
+        })
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        std::process::Command::new("open")
+            .arg(&p)
+            .spawn()
+            .map_err(|e| format!("Failed to open installer: {e}"))?;
+        Ok(InstallUpdateResult {
+            status: "launched".to_string(),
+            message: "Opened disk image — drag MovieBox to Applications to finish".to_string(),
+        })
     }
 }
 
@@ -367,5 +619,53 @@ pub async fn open_install_settings(app: AppHandle) -> Result<(), String> {
     {
         let _ = app;
         Err("Install settings are Android only".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn semver_comparison_works() {
+        assert!(is_newer_version("0.2.1", "0.2.2"));
+        assert!(is_newer_version("v0.2.1", "v0.3.0"));
+        assert!(!is_newer_version("0.2.1", "0.2.1"));
+        assert!(!is_newer_version("0.2.2", "0.2.1"));
+    }
+
+    #[test]
+    fn selects_appimage_when_running_as_appimage() {
+        let assets = vec![
+            json!({ "name": "MovieBox_0.2.2_amd64.deb", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_amd64.deb", "size": 100 }),
+            json!({ "name": "MovieBox_0.2.2_amd64.AppImage", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_amd64.AppImage", "size": 200 }),
+        ];
+        let picked = select_release_asset(&assets, "0.2.2", "linux", "x86_64", true, true).unwrap();
+        assert_eq!(picked.name, "MovieBox_0.2.2_amd64.AppImage");
+        assert_eq!(picked.install_mode, "appimage_replace");
+    }
+
+    #[test]
+    fn selects_deb_on_debian_when_not_appimage() {
+        let assets = vec![
+            json!({ "name": "MovieBox_0.2.2_amd64.AppImage", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_amd64.AppImage", "size": 200 }),
+            json!({ "name": "MovieBox_0.2.2_amd64.deb", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_amd64.deb", "size": 100 }),
+        ];
+        let picked = select_release_asset(&assets, "0.2.2", "linux", "x86_64", false, true).unwrap();
+        assert_eq!(picked.name, "MovieBox_0.2.2_amd64.deb");
+        assert_eq!(picked.install_mode, "installer");
+    }
+
+    #[test]
+    fn selects_windows_and_macos_assets() {
+        let assets = vec![
+            json!({ "name": "MovieBox_0.2.2_x64-setup.exe", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_x64-setup.exe", "size": 300 }),
+            json!({ "name": "MovieBox_0.2.2_aarch64.dmg", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_aarch64.dmg", "size": 400 }),
+        ];
+        let win = select_release_asset(&assets, "0.2.2", "windows", "x86_64", false, false).unwrap();
+        assert_eq!(win.name, "MovieBox_0.2.2_x64-setup.exe");
+        let mac = select_release_asset(&assets, "0.2.2", "macos", "aarch64", false, false).unwrap();
+        assert_eq!(mac.name, "MovieBox_0.2.2_aarch64.dmg");
     }
 }

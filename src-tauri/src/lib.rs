@@ -22,7 +22,7 @@ use moviebox_tui::providers::tv::{Channel, M3UParser};
 use moviebox_tui::providers::ReleaseProvider;
 use moviebox_tui::service::MovieBoxService;
 use serde::{Deserialize, Serialize};
-use tauri::{Manager, State};
+use tauri::State;
 use tokio::sync::Mutex;
 
 #[cfg(target_os = "android")]
@@ -64,17 +64,6 @@ pub struct AppState {
     pub downloads: Arc<Mutex<Vec<UiDownloadItem>>>,
     pub download_controls: Arc<Mutex<HashMap<String, DownloadControl>>>,
     pub proxy: Arc<Mutex<Option<LocalStreamProxy>>>,
-}
-
-#[derive(Serialize)]
-pub struct PreparedStream {
-    pub stream_url: String,
-    pub subtitle_vtt_url: Option<String>,
-    pub transmux_url: String,
-    /// True when the primary url is the transmux endpoint (HEVC/DASH case).
-    pub is_transmuxed: bool,
-    /// True when the primary url ends in .m3u8.
-    pub is_hls: bool,
 }
 
 #[derive(Serialize)]
@@ -512,28 +501,45 @@ async fn play_media(
             None
         };
 
-        // External players other than mpv are no longer offered: VLC/IINA/MX
-        // and the old chooser all fall back to mpv (embedded is the default
-        // in the UI; mpv stays only as the desktop external fallback).
+        // Desktop supports MPV and VLC natively. Pick the requested one or
+        // fall back to whichever of MPV/VLC is installed.
+        let detected = player::detect();
         let player_kind = match PlayerKind::parse(&req.player) {
-            Some(PlayerKind::Vlc) | Some(PlayerKind::Iina) => PlayerKind::Mpv,
-            Some(kind) => kind,
-            None => match req.player.to_ascii_lowercase().as_str() {
-                "mx" | "chooser" => PlayerKind::Mpv,
-                // Unknown player name: only mpv is an acceptable fallback;
-                // never silently fall back to VLC/IINA.
-                _ => player::detect()
-                    .into_iter()
-                    .find(|k| *k == PlayerKind::Mpv)
-                    .ok_or_else(|| "No supported media player (mpv) detected".to_string())?,
-            },
+            Some(kind @ (PlayerKind::Mpv | PlayerKind::Vlc | PlayerKind::Iina)) => kind,
+            _ => detected
+                .into_iter()
+                .find(|k| *k == PlayerKind::Mpv || *k == PlayerKind::Vlc)
+                .ok_or_else(|| "No supported media player (mpv or vlc) detected".to_string())?,
         };
+
+        // VLC CLI cannot forward arbitrary custom HTTP headers cleanly across
+        // platforms; route non-local header-protected streams through LocalStreamProxy.
+        let (launch_url, launch_headers) =
+            if player_kind == PlayerKind::Vlc && !headers.is_empty() && !stream_url.starts_with('/') {
+                let proxy = {
+                    let mut guard = state.proxy.lock().await;
+                    if guard.is_none() {
+                        *guard = Some(LocalStreamProxy::start().await?);
+                    }
+                    guard.clone().ok_or("Stream proxy unavailable")?
+                };
+                let (proxied_url, _, _) = proxy
+                    .register(StreamEntry {
+                        url: stream_url.clone(),
+                        headers: headers.clone(),
+                        subtitle_url: req.subtitle_url.clone(),
+                    })
+                    .await;
+                (proxied_url, Vec::new())
+            } else {
+                (stream_url.clone(), headers.clone())
+            };
 
         let mut cmd = player::command(
             player_kind,
-            &stream_url,
+            &launch_url,
             subtitle_path.as_deref(),
-            &headers,
+            &launch_headers,
             None,
             req.resume_seconds,
             Some((
@@ -544,6 +550,23 @@ async fn play_media(
             )),
             max_height,
         );
+        if player_kind == PlayerKind::Mpv {
+            let cfg = config::load();
+            let display_title = if req.season > 0 && req.episode > 0 {
+                format!("{} · S{:02}E{:02}", req.title, req.season, req.episode)
+            } else {
+                req.title.clone()
+            };
+            cmd.arg(format!("--force-media-title={display_title}"));
+            let vol_pct = (cfg.player_volume.clamp(0.0, 1.5) * 100.0).round() as i32;
+            cmd.arg(format!("--volume={vol_pct}"));
+            if (cfg.playback_speed - 1.0).abs() > 0.01 {
+                cmd.arg(format!("--speed={:.2}", cfg.playback_speed));
+            }
+            if !cfg.captions_enabled {
+                cmd.arg("--sub-visibility=no");
+            }
+        }
         player::configure_detached_process(&mut cmd);
         for var in [
             "LD_LIBRARY_PATH",
@@ -1197,21 +1220,36 @@ async fn add_tv_playlist(url: String) -> Result<usize, String> {
     Ok(count)
 }
 
-/// Built-in player name for this target ("builtin" on Android, "embedded"
-/// on desktop).
+/// Built-in/default player name for this target ("builtin" on Android,
+/// "mpv" or "vlc" on desktop).
 fn builtin_player_name() -> String {
     #[cfg(target_os = "android")]
     return "builtin".to_string();
     #[cfg(not(target_os = "android"))]
-    return "embedded".to_string();
+    {
+        let detected = player::detect();
+        if detected.iter().any(|k| *k == PlayerKind::Mpv) {
+            "mpv".to_string()
+        } else if detected.iter().any(|k| *k == PlayerKind::Vlc) {
+            "vlc".to_string()
+        } else {
+            "mpv".to_string()
+        }
+    }
 }
 
-/// Map legacy external-player names (MX/VLC/IINA/chooser) to the built-in
-/// player; anything else passes through unchanged.
+/// Normalize legacy or platform-mismatched player values cleanly.
 fn normalize_default_player(value: &str) -> String {
+    #[cfg(target_os = "android")]
+    {
+        let _ = value;
+        return "builtin".to_string();
+    }
+    #[cfg(not(target_os = "android"))]
     match value.to_ascii_lowercase().as_str() {
-        "mx" | "vlc" | "iina" | "chooser" => builtin_player_name(),
-        _ => value.to_string(),
+        "mpv" => "mpv".to_string(),
+        "vlc" => "vlc".to_string(),
+        _ => builtin_player_name(),
     }
 }
 
@@ -1245,7 +1283,19 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
     #[cfg(not(target_os = "android"))]
     let detected: Vec<String> = {
         let _ = app;
-        vec!["embedded".to_string(), "mpv".to_string()]
+        let mut list: Vec<String> = player::detect()
+            .into_iter()
+            .filter_map(|k| match k {
+                PlayerKind::Mpv => Some("mpv".to_string()),
+                PlayerKind::Vlc => Some("vlc".to_string()),
+                _ => None,
+            })
+            .collect();
+        if list.is_empty() {
+            list.push("mpv".to_string());
+            list.push("vlc".to_string());
+        }
+        list
     };
 
     let dl_dir = moviebox_tui::service::resolve_download_dir(
@@ -1288,119 +1338,6 @@ fn save_settings(
     }
     config::save(&cfg);
     Ok(())
-}
-
-#[tauri::command]
-async fn prepare_embedded_stream(
-    state: State<'_, AppState>,
-    req: PlayRequest,
-) -> Result<PreparedStream, String> {
-    let kind = parse_provider(Some(&req.provider));
-    let mut headers: Vec<(String, String)> = Vec::new();
-
-    let mut is_hevc_or_dash = false;
-    let raw_url = if let Some(direct) = req.direct_url {
-        direct
-    } else if let Some(release) = req.release {
-        let codec_lower = release.codec.as_deref().unwrap_or("").to_ascii_lowercase();
-        let fname_lower = release.filename.to_ascii_lowercase();
-        is_hevc_or_dash = codec_lower.contains("hevc")
-            || codec_lower.contains("265")
-            || fname_lower.contains("hevc")
-            || fname_lower.contains("265");
-
-        if release.provider == ProviderKind::FourKHdHub {
-            let client = state
-                .service
-                .fourk_client
-                .as_ref()
-                .ok_or_else(|| "4KHDHub unavailable".to_string())?;
-            let resolved = client
-                .resolve_release(&release, ResolutionIntent::Playback)
-                .await
-                .map_err(|e| e.user_message())?;
-            headers = resolved.headers;
-            resolved.url
-        } else {
-            let mirror = release
-                .mirrors
-                .first()
-                .ok_or_else(|| "No playable mirror found for release".to_string())?;
-            headers = mirror.headers.clone();
-            mirror.resolver_url.clone()
-        }
-    } else {
-        return Err("No stream URL or release provided".to_string());
-    };
-
-    if raw_url.to_ascii_lowercase().contains("h265") || raw_url.to_ascii_lowercase().contains(".mpd")
-    {
-        is_hevc_or_dash = true;
-    }
-
-    // Ensure local proxy is running
-    let proxy = {
-        let mut guard = state.proxy.lock().await;
-        if guard.is_none() {
-            *guard = Some(LocalStreamProxy::start().await?);
-        }
-        guard.clone().ok_or("Stream proxy unavailable")?
-    };
-
-    let (stream_url, subtitle_vtt_url, transmux_url) = proxy
-        .register(StreamEntry {
-            url: raw_url,
-            headers,
-            subtitle_url: req.subtitle_url,
-        })
-        .await;
-
-    // On Linux WebKitGTK without HEVC GStreamer decoder, start HEVC/DASH streams
-    // directly on the live H.264 transmux endpoint so playback starts cleanly.
-    let primary_url = if is_hevc_or_dash {
-        transmux_url.clone()
-    } else {
-        stream_url
-    };
-
-    // Record watch start
-    if !req.subject_id.is_empty() && req.provider != "live" {
-        let mut hist = HistoryManager::new();
-        let stype = if req.media_type.eq_ignore_ascii_case("series") {
-            2
-        } else {
-            1
-        };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        let entry = WatchHistoryItem {
-            provider: kind.cache_key().to_string(),
-            subject_id: req.subject_id,
-            title: req.title,
-            cover_url: req.cover_url,
-            stype,
-            release_year: req.year.unwrap_or_default(),
-            season: req.season,
-            episode: req.episode,
-            timestamp: now,
-            duration_seconds: None,
-            progress_seconds: req.resume_seconds.unwrap_or(0),
-            completed: false,
-            stream_filename: None,
-        };
-        hist.record_start(&entry, req.resume_seconds.unwrap_or(0));
-        hist.save();
-    }
-
-    Ok(PreparedStream {
-        stream_url: primary_url.clone(),
-        subtitle_vtt_url,
-        transmux_url: transmux_url.clone(),
-        is_transmuxed: primary_url == transmux_url,
-        is_hls: primary_url.to_ascii_lowercase().ends_with(".m3u8"),
-    })
 }
 
 #[tauri::command]
@@ -1604,7 +1541,6 @@ pub fn run() {
             get_media_details,
             get_episode_streams,
             play_media,
-            prepare_embedded_stream,
             save_watch_progress,
             start_download,
             pause_download,

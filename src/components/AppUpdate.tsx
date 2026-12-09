@@ -1,5 +1,5 @@
 import React from 'react'
-import { Download, Loader2, RefreshCw } from 'lucide-react'
+import { Download, ExternalLink, Loader2, RefreshCw } from 'lucide-react'
 import { AppUpdateInfo, formatBytes } from '../api/moviebox'
 import { LiquidGlass } from './LiquidGlass'
 
@@ -32,13 +32,7 @@ function formatCheckedAt(epochSecs: number): string {
 }
 
 /**
- * App updates card. Android only in practice: on desktop the backend
- * returns a clear "Android only" error and the buttons stay disabled
- * via the `isAndroid` prop passed as `compact` usage from App.
- *
- * NOTE: Android cannot install silently. Downloading only fetches the
- * APK; the user must tap Install in the system installer, and the new
- * APK must be signed with the same key as the installed app.
+ * Cross-platform in-app updates card (Android + Desktop).
  */
 export function AppUpdateCard(props: AppUpdateCardProps) {
   const {
@@ -116,6 +110,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
           <div className="rounded-[16px] bg-white/[0.06] border border-white/[0.1] p-3.5 space-y-2.5">
             <p className="text-xs font-medium text-white">
               Update available: v{info.latest_version}
+              {info.asset_name ? ` · ${info.asset_name}` : ''}
               {info.apk_size ? ` · ${formatBytes(info.apk_size)}` : ''}
             </p>
             {!compact && shortNotes && (
@@ -140,33 +135,49 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
               </div>
             )}
             <div className="flex flex-wrap gap-2">
-              {!downloadedPath ? (
-                <button
-                  onClick={onDownload}
-                  disabled={downloading || !info.apk_url}
-                  className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+              {info.apk_url ? (
+                !downloadedPath ? (
+                  <button
+                    onClick={onDownload}
+                    disabled={downloading}
+                    className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                  >
+                    {downloading ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    Download update
+                  </button>
+                ) : (
+                  <button
+                    onClick={onInstall}
+                    disabled={installing}
+                    className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                  >
+                    {installing ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    {info.install_mode === 'appimage_replace'
+                      ? 'Install & Restart'
+                      : info.install_mode === 'installer'
+                        ? 'Open Installer'
+                        : 'Install update'}
+                  </button>
+                )
+              ) : info.release_url ? (
+                <a
+                  href={info.release_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5"
                 >
-                  {downloading ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Download className="w-3.5 h-3.5" />
-                  )}
-                  Download update
-                </button>
-              ) : (
-                <button
-                  onClick={onInstall}
-                  disabled={installing}
-                  className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
-                >
-                  {installing ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Download className="w-3.5 h-3.5" />
-                  )}
-                  Install update
-                </button>
-              )}
+                  <ExternalLink className="w-3.5 h-3.5" />
+                  Open Release
+                </a>
+              ) : null}
               {needsInstallPermission && (
                 <button
                   onClick={onOpenInstallSettings}
@@ -177,8 +188,13 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
               )}
             </div>
             <p className="text-[10px] text-[#8A8F98] leading-relaxed">
-              Android opens the system installer — tap Install there. The update must be
-              signed with the same key as this install, or Android will refuse it.
+              {info.install_mode === 'appimage_replace'
+                ? 'Downloads the new AppImage, replaces this executable, and restarts MovieBox.'
+                : info.install_mode === 'installer'
+                  ? 'Downloads the platform installer and opens it with your system package handler.'
+                  : info.install_mode === 'manual_release'
+                    ? 'No matching installer asset was attached for this platform yet — open the GitHub Release to download manually.'
+                    : 'Android opens the system installer — tap Install there. The update must be signed with the same key as this install.'}
             </p>
           </div>
         )}

@@ -51,7 +51,7 @@ export function LiquidGlass({
 
   useEffect(() => {
     const el = ref.current
-    if (!el || !refract) return
+    if (!el || !refract || !supportsUrlBackdropFilter()) return
 
     const update = () => {
       const rect = el.getBoundingClientRect()
@@ -74,28 +74,17 @@ export function LiquidGlass({
     setMapUrl(url)
   }, [refract, size.w, size.h, radius, bezelWidth])
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (interactive && ref.current) {
-      const rect = ref.current.getBoundingClientRect()
-      ref.current.style.setProperty('--mx', `${e.clientX - rect.left}px`)
-      ref.current.style.setProperty('--my', `${e.clientY - rect.top}px`)
-    }
-    onMouseMove?.(e)
-  }
-
   const useSvgRefraction = refract && Boolean(mapUrl) && supportsUrlBackdropFilter()
-  const backdropValue = useSvgRefraction
-    ? `url(#${filterId}) blur(18px) saturate(185%) brightness(1.04)`
-    : 'blur(20px) saturate(175%) brightness(1.04)'
 
   return (
     <div
       ref={ref}
-      onMouseMove={handleMouseMove}
+      onMouseMove={onMouseMove}
       style={{
         borderRadius: `${radius}px`,
-        backdropFilter: backdropValue,
-        WebkitBackdropFilter: 'blur(20px) saturate(175%) brightness(1.04)',
+        ...(useSvgRefraction
+          ? { backdropFilter: `url(#${filterId}) blur(14px) saturate(160%) brightness(1.04)` }
+          : {}),
         ...style,
       }}
       className={`liquid-glass ${interactive ? 'glass-interactive group/glass' : ''} overflow-hidden ${className}`}
