@@ -853,9 +853,34 @@ async fn finalize(
     metadata: &Path,
     destination: &Path,
 ) -> Result<(), std::io::Error> {
+    if tokio::fs::metadata(destination)
+        .await
+        .is_ok_and(|m| m.is_dir())
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            "destination is a directory",
+        ));
+    }
     if tokio::fs::rename(partial, destination).await.is_err() {
-        let _ = tokio::fs::remove_file(destination).await;
-        tokio::fs::rename(partial, destination).await?;
+        let backup = sidecar_path(destination, "bak");
+        let is_file = tokio::fs::metadata(destination)
+            .await
+            .is_ok_and(|m| m.is_file());
+        let backed_up = is_file && tokio::fs::rename(destination, &backup).await.is_ok();
+        match tokio::fs::rename(partial, destination).await {
+            Ok(()) => {
+                if backed_up {
+                    let _ = tokio::fs::remove_file(&backup).await;
+                }
+            }
+            Err(e) => {
+                if backed_up {
+                    let _ = tokio::fs::rename(&backup, destination).await;
+                }
+                return Err(e);
+            }
+        }
     }
     let _ = tokio::fs::remove_file(metadata).await;
     Ok(())

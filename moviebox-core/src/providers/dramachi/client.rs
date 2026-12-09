@@ -485,11 +485,12 @@ impl DramachiClient {
                     }
                 }
                 if resolved_rip.is_none() {
-                    resolved_rip = seasons_map
-                        .values()
-                        .next()
-                        .and_then(|g| g.versions.as_ref())
-                        .and_then(|v| v.first())
+                    let mut keys: Vec<&String> = seasons_map.keys().collect();
+                    keys.sort();
+                    resolved_rip = keys
+                        .into_iter()
+                        .filter_map(|k| seasons_map.get(k))
+                        .find_map(|g| g.versions.as_ref().and_then(|v| v.first()))
                         .map(|v| v.rip.clone());
                 }
             }

@@ -1,9 +1,13 @@
 name: Desktop Release
 
 on:
-  push:
-    tags:
-      - 'v*'
+  workflow_call:
+    inputs:
+      tag_name:
+        description: Release tag name
+        required: false
+        type: string
+        default: 'v__VERSION__'
   workflow_dispatch:
 
 permissions:
@@ -29,7 +33,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '20'
           cache: npm
 
       - name: Install Rust stable
@@ -51,8 +55,8 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tagName: v__VERSION__
-          releaseName: 'v__VERSION__'
+          tagName: ${{ inputs.tag_name || 'v__VERSION__' }}
+          releaseName: ${{ inputs.tag_name || 'v__VERSION__' }}
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}

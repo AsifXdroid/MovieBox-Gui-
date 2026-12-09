@@ -250,7 +250,10 @@ pub fn rotate_corrupt_file(path: &std::path::Path, label: &str) {
     let _ = std::fs::rename(path, corrupt_path);
 }
 
-pub fn load() -> Config {
+static CONFIG_IO_LOCK: std::sync::LazyLock<std::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(()));
+
+fn load_unlocked() -> Config {
     let Some(path) = config_path() else {
         return Config::default();
     };
@@ -259,8 +262,9 @@ pub fn load() -> Config {
             let mut val: serde_json::Value = match serde_json::from_str(&content) {
                 Ok(v) => v,
                 Err(e) => {
-                    log::warn!("config invalid JSON: {e}; resetting");
-                    serde_json::Value::default()
+                    log::warn!("config invalid JSON: {e}; rotating");
+                    rotate_corrupt_file(&path, "config");
+                    return Config::default();
                 }
             };
             let old_bdix = val
@@ -283,7 +287,7 @@ pub fn load() -> Config {
     Config::default()
 }
 
-pub fn save(config: &Config) {
+fn save_unlocked(config: &Config) {
     let Some(path) = config_path() else {
         return;
     };
@@ -295,6 +299,24 @@ pub fn save(config: &Config) {
             log::warn!("failed to write config: {error}");
         }
     }
+}
+
+pub fn load() -> Config {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    load_unlocked()
+}
+
+pub fn save(config: &Config) {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    save_unlocked(config);
+}
+
+pub fn update<F: FnOnce(&mut Config)>(f: F) -> Config {
+    let _guard = CONFIG_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cfg = load_unlocked();
+    f(&mut cfg);
+    save_unlocked(&cfg);
+    cfg
 }
 
 pub fn load_addons() -> Vec<InstalledAddon> {

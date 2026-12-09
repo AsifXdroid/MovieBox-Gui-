@@ -52,13 +52,45 @@ permissions:
   contents: write
 
 jobs:
-  build-android:
-    name: Build Android APK
+  prepare-release:
+    name: Prepare Release
     runs-on: ubuntu-latest
-    timeout-minutes: 60
     outputs:
       version: ${{ steps.version.outputs.version }}
-      signed: ${{ steps.signing.outputs.signed }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Enforce main-only gate for v* tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          git fetch origin main --depth=50 || true
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Tag ${{ github.ref_name }} is not on main; refusing to publish release."
+            exit 1
+          fi
+
+      - name: Read version & ensure GitHub Release exists
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(python3 -c "import json; print(json.load(open('src-tauri/tauri.conf.json'))['version'])")
+          TAG="v${VERSION}"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "$TAG" --generate-notes --latest
+          fi
+
+  build-android:
+    name: Build Android APK
+    needs: prepare-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -142,7 +174,14 @@ jobs:
       - name: Locate built APK
         id: apk
         run: |
-          APK=$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' | head -n 1)
+          if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
+            APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -path '*/release/*.apk' | sort | head -n 1)
+          else
+            APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -path '*/debug/*.apk' | sort | head -n 1)
+          fi
+          if [ -z "$APK" ]; then
+            APK=$(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort | head -n 1)
+          fi
           if [ -z "$APK" ]; then
             echo "::error::No APK produced by the Tauri Android build."
             exit 1
@@ -154,7 +193,7 @@ jobs:
         if: steps.signing.outputs.signed == 'true'
         run: |
           BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.prepare-release.outputs.version }}"
           OUT="MovieBox-Android-${VERSION}.apk"
           "$BUILD_TOOLS/zipalign" -f 4 "${{ steps.apk.outputs.apk }}" "$RUNNER_TEMP/aligned.apk"
           "$BUILD_TOOLS/apksigner" sign \
@@ -165,14 +204,12 @@ jobs:
             --out "$OUT" "$RUNNER_TEMP/aligned.apk"
           "$BUILD_TOOLS/apksigner" verify --verbose "$OUT"
           echo "Signed APK: $OUT"
-          sha256sum "$OUT" > SHA256SUMS
-          echo "asset=$OUT" >> "$GITHUB_OUTPUT"
         id: sign
 
       - name: Prepare debug APK artifact (unsigned builds only)
         if: steps.signing.outputs.signed != 'true'
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
+          VERSION="${{ needs.prepare-release.outputs.version }}"
           cp "${{ steps.apk.outputs.apk }}" "MovieBox-Android-${VERSION}-debug.apk"
           echo "::warning::DEBUG APK MovieBox-Android-${VERSION}-debug.apk cannot update a release install. Add the signing secrets and re-run for a signed release."
 
@@ -180,17 +217,41 @@ jobs:
         if: steps.signing.outputs.signed != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: moviebox-android-debug-${{ steps.version.outputs.version }}
-          path: MovieBox-Android-${{ steps.version.outputs.version }}-debug.apk
+          name: moviebox-android-debug-${{ needs.prepare-release.outputs.version }}
+          path: MovieBox-Android-${{ needs.prepare-release.outputs.version }}-debug.apk
 
-      - name: Publish signed APK to GitHub Release
+      - name: Upload signed APK to GitHub Release
         if: steps.signing.outputs.signed == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ steps.version.outputs.version }}
-          name: v${{ steps.version.outputs.version }}
-          generate_release_notes: true
-          make_latest: true
-          files: |
-            MovieBox-Android-${{ steps.version.outputs.version }}.apk
-            SHA256SUMS
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          VERSION="${{ needs.prepare-release.outputs.version }}"
+          gh release upload "$TAG" "MovieBox-Android-${VERSION}.apk" --clobber
+
+  build-desktop:
+    name: Build Desktop Bundles
+    needs: prepare-release
+    uses: ./.github/workflows/desktop-release.yml
+    with:
+      tag_name: ${{ needs.prepare-release.outputs.tag }}
+    secrets: inherit
+
+  finalize-checksums:
+    name: Publish SHA256SUMS
+    needs: [prepare-release, build-android, build-desktop]
+    if: always() && (needs.build-android.result == 'success' || needs.build-desktop.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Compute and upload SHA256SUMS for release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.prepare-release.outputs.tag }}"
+          mkdir -p "$RUNNER_TEMP/assets"
+          gh release download "$TAG" --dir "$RUNNER_TEMP/assets" --clobber || true
+          rm -f "$RUNNER_TEMP/assets/SHA256SUMS"
+          if [ -n "$(ls -A "$RUNNER_TEMP/assets")" ]; then
+            (cd "$RUNNER_TEMP/assets" && sha256sum * > SHA256SUMS)
+            gh release upload "$TAG" "$RUNNER_TEMP/assets/SHA256SUMS" --clobber
+          fi

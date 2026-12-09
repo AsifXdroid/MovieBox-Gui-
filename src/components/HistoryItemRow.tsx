@@ -113,7 +113,10 @@ export function HistoryItemRow({
       <div className="flex items-center gap-3 shrink-0">
         {showProgressBar && (
           <div className="w-24 h-1 rounded-full bg-white/[0.08] overflow-hidden hidden sm:block">
-            <div className="h-full bg-white rounded-full" style={{ width: `${item.percent}%` }} />
+            <div
+              className="h-full bg-white rounded-full"
+              style={{ width: `${Math.max(0, Math.min(100, item.percent))}%` }}
+            />
           </div>
         )}
         {!selectionMode && <span className="text-xs text-[#8A8F98] font-mono">Open →</span>}

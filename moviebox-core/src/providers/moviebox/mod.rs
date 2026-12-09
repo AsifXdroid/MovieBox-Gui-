@@ -295,39 +295,6 @@ impl MovieBoxClient {
         self.get(&path).await
     }
 
-    pub async fn get_resources(
-        &self,
-        subject_id: &str,
-        season: usize,
-        episode: usize,
-        page: usize,
-        resolution: Option<&str>,
-        per_page: usize,
-    ) -> Result<Value, ScraperError> {
-        let res_param = if let Some(r) = resolution {
-            if r.is_empty() {
-                String::new()
-            } else {
-                format!("&resolution={}", r)
-            }
-        } else {
-            String::new()
-        };
-
-        let path = if season == 0 && episode == 0 {
-            format!(
-                "/wefeed-mobile-bff/subject-api/resource?subjectId={}&page={}&perPage={}{}",
-                subject_id, page, per_page, res_param
-            )
-        } else {
-            format!(
-                "/wefeed-mobile-bff/subject-api/resource?subjectId={}&se={}&ep={}&page={}&perPage={}{}",
-                subject_id, season, episode, page, per_page, res_param
-            )
-        };
-        self.get(&path).await
-    }
-
     pub async fn fetch_resource_page(
         &self,
         subject_id: &str,

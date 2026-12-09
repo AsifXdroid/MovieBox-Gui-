@@ -107,11 +107,6 @@ impl WatchHistoryItem {
         ("━".repeat(filled), "─".repeat(empty))
     }
 
-    pub fn progress_bar(&self, width: usize) -> String {
-        let (filled, empty) = self.progress_bar_parts(width);
-        format!("{filled}{empty}")
-    }
-
     pub fn formatted_progress(&self) -> String {
         let pos = crate::tui::text::format_duration(self.progress_seconds);
         if let Some(dur) = self.duration_seconds {
@@ -567,6 +562,7 @@ impl HistoryManager {
 
         let mut modified = false;
         for (path, state) in pending_files {
+            let mut applied = false;
             let key = Self::key(
                 &state.provider,
                 &state.subject_id,
@@ -575,6 +571,7 @@ impl HistoryManager {
             );
 
             if state.completed {
+                applied = true;
                 if self.watched.insert(key.clone()) {
                     modified = true;
                 }
@@ -603,6 +600,7 @@ impl HistoryManager {
                 if !existing.completed {
                     self.watched.remove(&key);
                 }
+                applied = true;
                 modified = true;
             } else if let Some(existing_series) = self.recent.iter_mut().find(|i| {
                 let same_provider = Self::same_provider(&i.provider, &state.provider);
@@ -624,6 +622,7 @@ impl HistoryManager {
                     if !existing_series.completed {
                         self.watched.remove(&key);
                     }
+                    applied = true;
                     modified = true;
                 }
             } else if let Some(title) = state.title.filter(|t| !t.trim().is_empty()) {
@@ -657,9 +656,12 @@ impl HistoryManager {
                     let excess = self.recent.len() - 100;
                     self.recent.drain(0..excess);
                 }
+                applied = true;
                 modified = true;
             }
-            let _ = fs::remove_file(&path);
+            if applied {
+                let _ = fs::remove_file(&path);
+            }
         }
 
         modified

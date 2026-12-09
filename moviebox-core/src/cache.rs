@@ -163,12 +163,25 @@ fn durable_replace(
     path: &std::path::Path,
     suffix: &str,
 ) -> std::io::Result<()> {
+    if path.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::IsADirectory,
+            format!(
+                "destination is a directory: {}",
+                crate::logging::sanitize_path(path)
+            ),
+        ));
+    }
     if fs::rename(temporary, path).is_ok() {
         sync_parent_dir(path);
         return Ok(());
     }
-    let _ = fs::remove_file(path);
+    let backup = path.with_extension(format!("bak-{}-{suffix}", std::process::id()));
+    let backed_up = path.is_file() && fs::rename(path, &backup).is_ok();
     if fs::rename(temporary, path).is_ok() {
+        if backed_up {
+            let _ = fs::remove_file(&backup);
+        }
         sync_parent_dir(path);
         return Ok(());
     }
@@ -178,20 +191,25 @@ fn durable_replace(
             let file = fs::File::open(&copy_target)?;
             file.sync_all()
         })
-        .and_then(|_| {
-            let _ = fs::remove_file(path);
-            fs::rename(&copy_target, path)
-        });
+        .and_then(|_| fs::rename(&copy_target, path));
     let _ = fs::remove_file(&copy_target);
     match outcome {
         Ok(()) => {
+            if backed_up {
+                let _ = fs::remove_file(&backup);
+            }
             sync_parent_dir(path);
             Ok(())
         }
-        Err(_) => Err(std::io::Error::other(format!(
-            "atomic replace failed for {}",
-            crate::logging::sanitize_path(path)
-        ))),
+        Err(_) => {
+            if backed_up && !path.exists() {
+                let _ = fs::rename(&backup, path);
+            }
+            Err(std::io::Error::other(format!(
+                "atomic replace failed for {}",
+                crate::logging::sanitize_path(path)
+            )))
+        }
     }
 }
 

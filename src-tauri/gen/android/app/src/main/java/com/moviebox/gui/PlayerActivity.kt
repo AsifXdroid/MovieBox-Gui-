@@ -95,6 +95,7 @@ class PlayerActivity : AppCompatActivity() {
   private var exoPlayer: ExoPlayer? = null
   private lateinit var playerView: PlayerView
   private lateinit var topBar: LinearLayout
+  private lateinit var titleView: TextView
   private lateinit var episodeBar: LinearLayout
   private lateinit var prevEpBtn: TextView
   private lateinit var nextEpBtn: TextView
@@ -338,7 +339,7 @@ class PlayerActivity : AppCompatActivity() {
 
     val backBtn = makeIconGlassButton("←") { finish() }
 
-    val titleView = TextView(this).apply {
+    titleView = TextView(this).apply {
       text = videoTitle
       textSize = 15f
       setTypeface(null, Typeface.BOLD)
@@ -375,36 +376,19 @@ class PlayerActivity : AppCompatActivity() {
       )
     }
 
-    val prevLabel = if (prevSeason > 0 && prevEpisode > 0) {
-      "⏮  Prev · S${prevSeason}E${prevEpisode}"
-    } else {
-      "⏮  Prev Ep"
-    }
-    prevEpBtn = makeGlassButton(prevLabel) { requestPrevEpisode() }.apply {
-      val hasPrev = prevSeason > 0 && prevEpisode > 0
-      isEnabled = hasPrev
-      alpha = if (hasPrev) 1f else 0.35f
-    }
+    prevEpBtn = makeGlassButton("⏮  Prev Ep") { requestPrevEpisode() }
 
     val episodeSpacer = View(this).apply {
       layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
     }
 
-    val nextLabel = if (nextSeason > 0 && nextEpisode > 0) {
-      "Next · S${nextSeason}E${nextEpisode}  ⏭"
-    } else {
-      "Next Ep  ⏭"
-    }
-    nextEpBtn = makeGlassButton(nextLabel) { requestNextEpisode() }.apply {
-      val hasNext = nextSeason > 0 && nextEpisode > 0
-      isEnabled = hasNext
-      alpha = if (hasNext) 1f else 0.35f
-    }
+    nextEpBtn = makeGlassButton("Next Ep  ⏭") { requestNextEpisode() }
 
     episodeBar.addView(prevEpBtn)
     episodeBar.addView(episodeSpacer)
     episodeBar.addView(nextEpBtn)
     root.addView(episodeBar)
+    refreshEpisodeUi()
 
     // --- Floating Liquid Glass Settings Panel (Quality, Captions, Speed, Aspect) ---
     settingsSheet = buildSettingsSheet()
@@ -900,7 +884,6 @@ class PlayerActivity : AppCompatActivity() {
               val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
               val targetStreamVol = (nextV * maxVol).roundToInt().coerceIn(0, maxVol)
               audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetStreamVol, 0)
-              exoPlayer?.volume = 1.0f
               showGestureHud("🔊", nextV, isLeft = false)
             }
           }
@@ -941,6 +924,27 @@ class PlayerActivity : AppCompatActivity() {
     seekHud.text = label
     seekHud.visibility = View.VISIBLE
     uiHandler.postDelayed(hideSeekHudRunnable, 750)
+  }
+
+  private fun refreshEpisodeUi() {
+    titleView.text = videoTitle
+    val hasPrev = prevSeason > 0 && prevEpisode > 0
+    prevEpBtn.text = if (hasPrev) {
+      "⏮  Prev · S${prevSeason}E${prevEpisode}"
+    } else {
+      "⏮  Prev Ep"
+    }
+    prevEpBtn.isEnabled = hasPrev
+    prevEpBtn.alpha = if (hasPrev) 1f else 0.35f
+
+    val hasNext = nextSeason > 0 && nextEpisode > 0
+    nextEpBtn.text = if (hasNext) {
+      "Next · S${nextSeason}E${nextEpisode}  ⏭"
+    } else {
+      "Next Ep  ⏭"
+    }
+    nextEpBtn.isEnabled = hasNext
+    nextEpBtn.alpha = if (hasNext) 1f else 0.35f
   }
 
   private fun readIntent(intent: Intent) {
@@ -994,19 +998,13 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
-  private fun applyBrightness() {
+  private fun applyBrightness(overrideOff: Boolean = false) {
     val lp = window.attributes
-    lp.screenBrightness = if (brightnessPref in 0.02f..1f) {
+    lp.screenBrightness = if (!overrideOff && brightnessPref in 0.02f..1f) {
       brightnessPref
     } else {
       WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
     }
-    window.attributes = lp
-  }
-
-  private fun restoreBrightness() {
-    val lp = window.attributes
-    lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
     window.attributes = lp
   }
 
@@ -1177,7 +1175,11 @@ class PlayerActivity : AppCompatActivity() {
     val renderersFactory = DefaultRenderersFactory(this)
       .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
 
-    val selector = DefaultTrackSelector(this)
+    val selector = DefaultTrackSelector(this).apply {
+      parameters = buildUponParameters()
+        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !captionsEnabled)
+        .build()
+    }
     trackSelector = selector
 
     val player = ExoPlayer.Builder(this, renderersFactory)
@@ -1198,21 +1200,32 @@ class PlayerActivity : AppCompatActivity() {
     val sub = subtitleUrl
     if (!sub.isNullOrBlank()) {
       val subUri = if (sub.startsWith("/")) {
-        FileProvider.getUriForFile(this, "${packageName}.fileprovider", File(sub))
+        val subFile = File(sub)
+        if (subFile.exists()) {
+          try {
+            FileProvider.getUriForFile(this, "${packageName}.fileprovider", subFile)
+          } catch (_: Exception) {
+            null
+          }
+        } else {
+          null
+        }
       } else {
         Uri.parse(sub)
       }
-      val mime = if (sub.contains(".srt", ignoreCase = true)) {
-        MimeTypes.APPLICATION_SUBRIP
-      } else {
-        MimeTypes.TEXT_VTT
+      if (subUri != null) {
+        val mime = when {
+          sub.contains(".srt", ignoreCase = true) -> MimeTypes.APPLICATION_SUBRIP
+          sub.contains(".ass", ignoreCase = true) || sub.contains(".ssa", ignoreCase = true) -> MimeTypes.TEXT_SSA
+          else -> MimeTypes.TEXT_VTT
+        }
+        val subCfg = MediaItem.SubtitleConfiguration.Builder(subUri)
+          .setMimeType(mime)
+          .setLanguage("en")
+          .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
+          .build()
+        itemBuilder.setSubtitleConfigurations(listOf(subCfg))
       }
-      val subCfg = MediaItem.SubtitleConfiguration.Builder(subUri)
-        .setMimeType(mime)
-        .setLanguage("en")
-        .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-        .build()
-      itemBuilder.setSubtitleConfigurations(listOf(subCfg))
     }
 
     player.setMediaItem(itemBuilder.build())
@@ -1250,6 +1263,9 @@ class PlayerActivity : AppCompatActivity() {
           if (autoNext && nextSeason > 0 && nextEpisode > 0) {
             startNextCountdown()
           }
+        } else if (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_READY) {
+          ended = false
+          cancelNextCountdown()
         }
       }
 
@@ -1257,7 +1273,7 @@ class PlayerActivity : AppCompatActivity() {
         if (!useProxyFallback && !retriedWithProxy && proxyUrl.isNotBlank() && proxyUrl != streamUrl) {
           retriedWithProxy = true
           savedPosition = player.currentPosition.coerceAtLeast(0L)
-          initializePlayer(useProxyFallback = true)
+          uiHandler.post { initializePlayer(useProxyFallback = true) }
           return
         }
         showError("Playback failed: ${error.errorCodeName}\n${error.cause?.localizedMessage ?: error.localizedMessage ?: ""}")
@@ -1275,13 +1291,15 @@ class PlayerActivity : AppCompatActivity() {
     errorBox.visibility = View.VISIBLE
   }
 
-  private fun releasePlayer() {
+  private fun releasePlayer(savePosition: Boolean = true) {
     stopPositionPolling()
     cancelNextCountdown()
     exoPlayer?.let {
-      savedPosition = it.currentPosition.coerceAtLeast(0L)
-      lastPositionSeconds = savedPosition / 1000L
-      savedPlayWhenReady = it.playWhenReady
+      if (savePosition) {
+        savedPosition = it.currentPosition.coerceAtLeast(0L)
+        lastPositionSeconds = savedPosition / 1000L
+        savedPlayWhenReady = it.playWhenReady
+      }
       it.release()
     }
     exoPlayer = null
@@ -1302,10 +1320,16 @@ class PlayerActivity : AppCompatActivity() {
   override fun onNewIntent(intent: Intent) {
     super.onNewIntent(intent)
     setIntent(intent)
+    // Release the old episode's player before resetting/reading the new intent
+    // so releasePlayer doesn't overwrite savedPosition with the old timestamp.
+    releasePlayer(savePosition = false)
     savedPosition = 0L
+    savedPlayWhenReady = true
     retriedWithProxy = false
     resetState()
     readIntent(intent)
+    refreshEpisodeUi()
+    applyBrightness()
     rebuildQualityPills()
     initializePlayer()
   }
@@ -1325,8 +1349,14 @@ class PlayerActivity : AppCompatActivity() {
     exoPlayer?.pause()
   }
 
+  override fun onStop() {
+    super.onStop()
+    exoPlayer?.pause()
+  }
+
   override fun onDestroy() {
-    restoreBrightness()
+    uiHandler.removeCallbacksAndMessages(null)
+    applyBrightness(overrideOff = true)
     releasePlayer()
     super.onDestroy()
   }

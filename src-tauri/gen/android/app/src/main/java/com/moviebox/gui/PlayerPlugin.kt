@@ -2,7 +2,6 @@ package com.moviebox.gui
 
 import android.app.Activity
 import android.content.Intent
-import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -43,104 +42,8 @@ class InstallUpdateArgs {
   var apkPath: String = ""
 }
 
-private data class DetectedPlayerOption(
-  val id: String,
-  val label: String,
-  val packageName: String?,
-  val isMx: Boolean,
-  val isBuiltin: Boolean = false,
-)
-
 @TauriPlugin
 class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
-
-  private val mxPackages = listOf(
-    "com.mxtech.videoplayer.pro",
-    "com.mxtech.videoplayer.ad",
-    "com.mxtech.videoplayer.gold",
-    "com.mxtech.videoplayer",
-  )
-
-  private fun isInstalled(pkg: String): Boolean {
-    return try {
-      activity.packageManager.getPackageInfo(pkg, 0)
-      true
-    } catch (_: PackageManager.NameNotFoundException) {
-      false
-    }
-  }
-
-  private fun findMxPackage(): String? {
-    return mxPackages.firstOrNull { isInstalled(it) }
-  }
-
-  private fun resolveTargetPackage(player: String): String? {
-    return when (player.lowercase()) {
-      "mx" -> findMxPackage()
-      "vlc" -> if (isInstalled("org.videolan.vlc")) "org.videolan.vlc" else null
-      "mpv" -> if (isInstalled("is.xyz.mpv")) "is.xyz.mpv" else null
-      else -> null
-    }
-  }
-
-  private fun queryAllVideoPlayers(): List<DetectedPlayerOption> {
-    val options = mutableListOf<DetectedPlayerOption>()
-    val seenPackages = mutableSetOf<String>()
-
-    findMxPackage()?.let { pkg ->
-      seenPackages.add(pkg)
-      val label = if (pkg.endsWith(".pro")) "MX Player Pro" else "MX Player"
-      options.add(DetectedPlayerOption("mx", label, pkg, isMx = true))
-    }
-
-    options.add(
-      DetectedPlayerOption(
-        id = "builtin",
-        label = "Built-in Player",
-        packageName = null,
-        isMx = false,
-        isBuiltin = true,
-      ),
-    )
-
-    if (isInstalled("org.videolan.vlc")) {
-      seenPackages.add("org.videolan.vlc")
-      options.add(DetectedPlayerOption("vlc", "VLC", "org.videolan.vlc", isMx = false))
-    }
-
-    if (isInstalled("is.xyz.mpv")) {
-      seenPackages.add("is.xyz.mpv")
-      options.add(DetectedPlayerOption("mpv", "MPV", "is.xyz.mpv", isMx = false))
-    }
-
-    // Discover any other video/* players installed on the phone (Samsung Video, Nova, Just Player, etc.)
-    try {
-      val probeIntent = Intent(Intent.ACTION_VIEW).apply {
-        setDataAndType(Uri.parse("content://${activity.packageName}.fileprovider/probe.mp4"), "video/mp4")
-      }
-      val resolved = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        activity.packageManager.queryIntentActivities(
-          probeIntent,
-          PackageManager.ResolveInfoFlags.of(PackageManager.MATCH_DEFAULT_ONLY.toLong()),
-        )
-      } else {
-        @Suppress("DEPRECATION")
-        activity.packageManager.queryIntentActivities(probeIntent, PackageManager.MATCH_DEFAULT_ONLY)
-      }
-      for (info in resolved) {
-        val pkg = info.activityInfo?.packageName ?: continue
-        if (pkg == activity.packageName || !seenPackages.add(pkg)) continue
-        val appLabel = info.loadLabel(activity.packageManager)?.toString()?.trim().orEmpty()
-        val display = if (appLabel.isNotEmpty()) appLabel else pkg
-        val isMx = pkg.startsWith("com.mxtech.videoplayer")
-        options.add(DetectedPlayerOption(pkg, display, pkg, isMx = isMx))
-      }
-    } catch (_: Exception) {
-      // Ignore PackageManager query errors on restricted ROMs
-    }
-
-    return options
-  }
 
   @Command
   fun detectPlayers(invoke: Invoke) {
@@ -153,10 +56,18 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
   @Command
   fun getPlayerState(invoke: Invoke) {
     // Never rejects: missing state resolves as zeros/false.
+    // Consume next/prev requests on read so duplicate polls cannot double-advance.
+    val (nextReq, prevReq) = synchronized(PlayerActivity) {
+      val n = PlayerActivity.nextRequested
+      val p = PlayerActivity.prevRequested
+      PlayerActivity.nextRequested = false
+      PlayerActivity.prevRequested = false
+      n to p
+    }
     val ret = JSObject()
     ret.put("positionSeconds", PlayerActivity.lastPositionSeconds)
-    ret.put("nextRequested", PlayerActivity.nextRequested)
-    ret.put("prevRequested", PlayerActivity.prevRequested)
+    ret.put("nextRequested", nextReq)
+    ret.put("prevRequested", prevReq)
     ret.put("ended", PlayerActivity.ended)
     invoke.resolve(ret)
   }
@@ -196,46 +107,6 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     activity.startActivity(intent)
   }
 
-  private fun buildPlaybackIntent(args: LaunchPlayerArgs, targetPkg: String?, useDirectUrl: Boolean): Intent {
-    val isLocal = args.isLocal ?: false
-    val chosenUrl = if (useDirectUrl && !args.directUrl.isNullOrBlank()) {
-      args.directUrl!!
-    } else {
-      args.url
-    }
-
-    val mediaUri: Uri = if (isLocal) {
-      val file = File(chosenUrl)
-      FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
-    } else {
-      Uri.parse(chosenUrl)
-    }
-
-    val headerList = args.headers ?: emptyList()
-    return Intent(Intent.ACTION_VIEW).apply {
-      setDataAndType(mediaUri, "video/*")
-      putExtra("title", args.title ?: "MovieBox")
-      putExtra("decode_mode", 1) // MX Player hardware decoding hint
-      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-      if (isLocal) {
-        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-      }
-      if (headerList.isNotEmpty()) {
-        putExtra("headers", headerList.toTypedArray())
-      }
-      val sub = args.subtitleUrl
-      if (!sub.isNullOrBlank()) {
-        val subUri = Uri.parse(sub)
-        putExtra("subs", arrayOf(subUri))
-        putExtra("subs.enable", arrayOf(subUri))
-        putExtra("subtitles_location", sub)
-      }
-      if (targetPkg != null) {
-        setPackage(targetPkg)
-      }
-    }
-  }
-
   @Command
   fun launchPlayer(invoke: Invoke) {
     val args = invoke.parseArgs(LaunchPlayerArgs::class.java)
@@ -244,11 +115,6 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       return
     }
 
-    // Batch 2: MX/VLC were removed from the player choice — every request
-    // is forced to the built-in player, whatever `player` was asked for
-    // (mx/vlc/chooser/mpv/etc.). buildPlaybackIntent,
-    // queryAllVideoPlayers and resolveTargetPackage below are kept only as
-    // dead fallback and are no longer called from here.
     try {
       launchBuiltinPlayer(args)
       val res = JSObject()
@@ -276,8 +142,12 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       return
     }
     val apk = File(args.apkPath)
-    if (!apk.exists() || !apkPathEndsWithApk(args.apkPath)) {
+    if (!apk.exists()) {
       invoke.reject("Downloaded APK not found")
+      return
+    }
+    if (!apkPathEndsWithApk(args.apkPath)) {
+      invoke.reject("Update file is not an APK")
       return
     }
     // Android 8+: the app must be allowed to install unknown apps.

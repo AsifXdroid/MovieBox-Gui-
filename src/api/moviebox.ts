@@ -171,6 +171,7 @@ export interface AppUpdateInfo {
   notes: string
   apk_url: string | null
   apk_size: number | null
+  sha256_url?: string | null
   asset_name?: string | null
   release_url?: string | null
   install_mode?: string
@@ -271,6 +272,7 @@ export async function saveWatchProgress(
   episode: number,
   positionSeconds: number,
   durationSeconds: number,
+  title?: string,
 ): Promise<void> {
   return invoke<void>('save_watch_progress', {
     provider,
@@ -279,6 +281,7 @@ export async function saveWatchProgress(
     episode,
     positionSeconds,
     durationSeconds,
+    title: title ?? null,
   })
 }
 
@@ -298,10 +301,14 @@ export async function playMedia(req: {
   resume_seconds?: number | null
   next_season?: number | null
   next_episode?: number | null
+  prev_season?: number | null
+  prev_episode?: number | null
   auto_next?: boolean
+  captions_enabled?: boolean
   caption_theme?: string
   brightness?: number
   volume?: number
+  speed?: number
   quality?: string
   all_releases?: Release[] | null
 }): Promise<string> {
@@ -365,10 +372,6 @@ export async function removeHistoryItem(
   })
 }
 
-export async function clearHistory(): Promise<void> {
-  return invoke<void>('clear_history')
-}
-
 export async function getFavorites(): Promise<FavoriteItem[]> {
   return invoke<FavoriteItem[]>('get_favorites')
 }
@@ -404,10 +407,12 @@ export async function checkAppUpdate(forced = false): Promise<AppUpdateInfo> {
 export async function downloadAppUpdate(
   apkUrl: string,
   expectedSize?: number | null,
+  sha256Url?: string | null,
 ): Promise<DownloadedUpdate> {
   return invoke<DownloadedUpdate>('download_app_update', {
     apkUrl,
     expectedSize: expectedSize ?? null,
+    sha256Url: sha256Url ?? null,
   })
 }
 
@@ -417,10 +422,6 @@ export async function installAppUpdate(path: string): Promise<InstallUpdateResul
 
 export async function openInstallSettings(): Promise<void> {
   return invoke<void>('open_install_settings')
-}
-
-export async function getUpdateSettings(): Promise<UpdateSettings> {
-  return invoke<UpdateSettings>('get_update_settings')
 }
 
 export async function saveUpdateSettings(autoUpdate: boolean): Promise<UpdateSettings> {

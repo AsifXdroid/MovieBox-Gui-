@@ -38,7 +38,7 @@ pub const UPDATE_REPO: &str = "MovieBox-Gui-";
 /// Minimum time between automatic (non-forced) update checks.
 pub const CHECK_THROTTLE_SECS: u64 = 6 * 60 * 60;
 
-/// Release asset produced by `.github/workflows/android-release.yml`.
+/// Release asset produced by `.github/workflows/android-release.yml` and `.github/workflows/desktop-release.yml`.
 pub fn expected_apk_name(version: &str) -> String {
     format!("MovieBox-Android-{version}.apk")
 }
@@ -86,6 +86,7 @@ pub struct AppUpdateInfo {
     pub notes: String,
     pub apk_url: Option<String>,
     pub apk_size: Option<u64>,
+    pub sha256_url: Option<String>,
     pub asset_name: Option<String>,
     pub release_url: Option<String>,
     /// "android_apk" | "appimage_replace" | "installer" | "manual_release"
@@ -127,9 +128,9 @@ pub fn get_update_settings() -> UpdateSettings {
 
 #[tauri::command]
 pub fn save_update_settings(auto_update: bool) -> Result<UpdateSettings, String> {
-    let mut cfg = config::load();
-    cfg.auto_update = auto_update;
-    config::save(&cfg);
+    let cfg = config::update(|cfg| {
+        cfg.auto_update = auto_update;
+    });
     Ok(UpdateSettings {
         auto_update: cfg.auto_update,
         last_update_check: cfg.last_update_check,
@@ -161,6 +162,14 @@ fn arch_matches(name_lower: &str, arch: &str) -> bool {
     }
 }
 
+fn has_conflicting_arch(name_lower: &str, arch: &str) -> bool {
+    match arch {
+        "x86_64" => name_lower.contains("arm64") || name_lower.contains("aarch64") || name_lower.contains("armv7"),
+        "aarch64" => name_lower.contains("amd64") || name_lower.contains("x86_64") || name_lower.contains("x64") || name_lower.contains("i686") || name_lower.contains("i386"),
+        _ => false,
+    }
+}
+
 fn find_asset_by_ext<'a>(
     assets: &'a [serde_json::Value],
     ext: &str,
@@ -178,7 +187,10 @@ fn find_asset_by_ext<'a>(
             assets.iter().find(|a| {
                 a["name"]
                     .as_str()
-                    .map(|n| n.to_ascii_lowercase().ends_with(&ext_lower))
+                    .map(|n| {
+                        let nl = n.to_ascii_lowercase();
+                        nl.ends_with(&ext_lower) && !has_conflicting_arch(&nl, arch)
+                    })
                     .unwrap_or(false)
             })
         })
@@ -296,10 +308,13 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
             notes: String::new(),
             apk_url: None,
             apk_size: None,
+            sha256_url: None,
             asset_name: None,
             release_url: None,
             install_mode: if cfg!(target_os = "android") {
                 "android_apk".to_string()
+            } else if std::env::var_os("APPIMAGE").is_some() {
+                "appimage_replace".to_string()
             } else {
                 "installer".to_string()
             },
@@ -351,6 +366,14 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
         )
     });
 
+    let sha256_url = item["assets"].as_array().and_then(|assets| {
+        assets
+            .iter()
+            .find(|a| a["name"].as_str() == Some("SHA256SUMS"))
+            .and_then(|a| a["browser_download_url"].as_str())
+            .map(|s| s.to_string())
+    });
+
     let newer = is_newer_version(&current, &latest);
     let (apk_url, apk_size, asset_name, install_mode, update_available) = match selected {
         Some(asset) => (
@@ -370,9 +393,9 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
     };
 
     // Remember when we last checked, so the 6h throttle persists.
-    let mut cfg = config::load();
-    cfg.last_update_check = now;
-    config::save(&cfg);
+    config::update(|cfg| {
+        cfg.last_update_check = now;
+    });
 
     Ok(AppUpdateInfo {
         current_version: current,
@@ -381,6 +404,7 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
         notes,
         apk_url,
         apk_size,
+        sha256_url,
         asset_name,
         release_url,
         install_mode,
@@ -397,16 +421,24 @@ fn update_cache_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+fn is_allowed_github_download_host(host: &str) -> bool {
+    matches!(
+        host,
+        "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"
+    )
+}
+
 #[tauri::command]
 pub async fn download_app_update(
     app: AppHandle,
     apk_url: String,
     expected_size: Option<u64>,
+    sha256_url: Option<String>,
 ) -> Result<DownloadedUpdate, String> {
     // Only allow downloads from GitHub release hosts.
     let parsed = url::Url::parse(&apk_url).map_err(|e| format!("bad update URL: {e}"))?;
     let host = parsed.host_str().unwrap_or("");
-    if host != "github.com" && host != "objects.githubusercontent.com" {
+    if !is_allowed_github_download_host(host) {
         return Err(format!("refusing update download from unexpected host: {host}"));
     }
     let filename = parsed
@@ -428,6 +460,12 @@ pub async fn download_app_update(
         .map_err(|e| format!("Update download failed: {e}"))?;
     if !resp.status().is_success() {
         return Err(format!("Update download failed: HTTP {}", resp.status()));
+    }
+    let final_host = resp.url().host_str().unwrap_or("");
+    if !is_allowed_github_download_host(final_host) {
+        return Err(format!(
+            "refusing update download redirected to unexpected host: {final_host}"
+        ));
     }
     let total = resp.content_length().or(expected_size).unwrap_or(0);
 
@@ -460,6 +498,40 @@ pub async fn download_app_update(
             ));
         }
     }
+
+    // Verify SHA-256 checksum when SHA256SUMS is provided by the release.
+    if let Some(sums_url) = sha256_url.as_deref().filter(|u| !u.trim().is_empty()) {
+        if let Ok(parsed_sums) = url::Url::parse(sums_url) {
+            let shost = parsed_sums.host_str().unwrap_or("");
+            if is_allowed_github_download_host(shost) {
+                if let Ok(sresp) = client.get(sums_url).send().await {
+                    let sfinal = sresp.url().host_str().unwrap_or("");
+                    if sresp.status().is_success() && is_allowed_github_download_host(sfinal) {
+                        if let Ok(sums_text) = sresp.text().await {
+                            if sums_text.contains(&filename) {
+                                let tmp_verify = tmp_path.clone();
+                                let fname_verify = filename.clone();
+                                let verify_res = tokio::task::spawn_blocking(move || {
+                                    moviebox_tui::updater::verify::verify_checksum(
+                                        &tmp_verify,
+                                        &sums_text,
+                                        &fname_verify,
+                                    )
+                                })
+                                .await
+                                .map_err(|e| format!("checksum verification failed: {e}"))?;
+                                if let Err(e) = verify_res {
+                                    let _ = tokio::fs::remove_file(&tmp_path).await;
+                                    return Err(format!("Update verification failed: {e}"));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     tokio::fs::rename(&tmp_path, &final_path)
         .await
         .map_err(|e| format!("failed to finalise update file: {e}"))?;
@@ -667,5 +739,13 @@ mod tests {
         assert_eq!(win.name, "MovieBox_0.2.2_x64-setup.exe");
         let mac = select_release_asset(&assets, "0.2.2", "macos", "aarch64", false, false).unwrap();
         assert_eq!(mac.name, "MovieBox_0.2.2_aarch64.dmg");
+    }
+
+    #[test]
+    fn rejects_mismatched_arch_fallback() {
+        let assets = vec![
+            json!({ "name": "MovieBox_0.2.2_amd64.AppImage", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_amd64.AppImage", "size": 200 }),
+        ];
+        assert!(select_release_asset(&assets, "0.2.2", "linux", "aarch64", true, false).is_none());
     }
 }

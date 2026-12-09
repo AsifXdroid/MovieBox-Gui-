@@ -63,6 +63,7 @@ import {
   ProviderKind,
   Release,
   retryDownload,
+  savePlayerPrefs,
   saveSettings,
   saveUpdateSettings,
   saveWatchProgress,
@@ -125,13 +126,13 @@ function formatPlayerName(id: string): string {
 // Defaults for player prefs passed to native playback. Persisted via the
 // backend get_player_prefs / save_player_prefs commands when available.
 const DEFAULT_PLAYER_PREFS: PlayerPrefs = {
-  quality: 'Auto',
+  quality: 'auto',
   captions_enabled: true,
   caption_theme: 'default',
   caption_size: 100,
-  brightness: 100,
-  volume: 80,
-  speed: 1,
+  brightness: -1,
+  volume: 1.0,
+  speed: 1.0,
   auto_next: true,
 }
 
@@ -150,9 +151,20 @@ export default function App() {
   const [homeResults, setHomeResults] = useState<CatalogItem[]>([])
   const [homeSearching, setHomeSearching] = useState(false)
   const [homeIndex, setHomeIndex] = useState(0)
+  const [homeFocused, setHomeFocused] = useState(false)
+  const homeInputRef = useRef<HTMLInputElement>(null)
   const homeListRef = useRef<HTMLDivElement>(null)
   const homeSearchSeqRef = useRef(0)
   const homeDebounceRef = useRef<number | null>(null)
+  const [isMobileViewport, setIsMobileViewport] = useState(
+    () => typeof window !== 'undefined' && window.innerWidth < 640,
+  )
+  const [visualViewportHeight, setVisualViewportHeight] = useState<number | null>(null)
+  const [keyboardOpen, setKeyboardOpen] = useState(false)
+  const viewportBaselineRef = useRef<{ width: number; height: number }>({
+    width: typeof window !== 'undefined' ? window.innerWidth : 0,
+    height: typeof window !== 'undefined' ? window.innerHeight : 0,
+  })
 
   // Cmd+K Palette
   const [cmdOpen, setCmdOpen] = useState(false)
@@ -168,6 +180,8 @@ export default function App() {
   const [detailsLoading, setDetailsLoading] = useState(false)
   const [selectedSeason, setSelectedSeason] = useState(1)
   const [selectedEpisode, setSelectedEpisode] = useState(1)
+  const detailSeqRef = useRef(0)
+  const streamSeqRef = useRef(0)
   const [releases, setReleases] = useState<Release[]>([])
   const [subtitles, setSubtitles] = useState<SubtitleOption[]>([])
   const [streamsLoading, setStreamsLoading] = useState(false)
@@ -192,39 +206,47 @@ export default function App() {
   const [downloadDir, setDownloadDir] = useState('~/Downloads/MovieBox-TUI')
   const [toast, setToast] = useState<string | null>(null)
 
-  // Player prefs + Android next-episode bridge.
+  // Player prefs + active playback bridge (Android built-in & Desktop MPV/VLC).
   const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs>(DEFAULT_PLAYER_PREFS)
-  const [androidPlaying, setAndroidPlaying] = useState(false)
-  // Episode the Android player is currently playing, for progress saves.
+  const [playerPolling, setPlayerPolling] = useState(false)
+  // Episode currently playing, for progress saves on Android.
   const androidTrackRef = useRef<{
     provider: string
     subjectId: string
     season: number
     episode: number
     duration: number
+    title: string
   } | null>(null)
   const androidLastSavedRef = useRef(0)
-  // Latest handlePlayNextEpisode / handlePlayPrevEpisode for the Android polling effect.
+  // Latest handlePlayNextEpisode / handlePlayPrevEpisode for the polling effect.
   const handlePlayNextEpisodeRef = useRef<(() => Promise<void>) | null>(null)
   const handlePlayPrevEpisodeRef = useRef<(() => Promise<void>) | null>(null)
 
-  // In-app updates (Android first; see src/components/AppUpdate.tsx).
+  // Cross-platform in-app updates (see src/components/AppUpdate.tsx).
   // Preview mode (no Tauri runtime) never checks — it just toasts.
   const [autoUpdate, setAutoUpdate] = useState(true)
   const [updateInfo, setUpdateInfo] = useState<AppUpdateInfo | null>(null)
   const [updateChecking, setUpdateChecking] = useState(false)
   const [updateDownloading, setUpdateDownloading] = useState(false)
   const [updateProgress, setUpdateProgress] = useState(0)
-  const [downloadedApkPath, setDownloadedApkPath] = useState<string | null>(null)
+  const [downloadedUpdatePath, setDownloadedUpdatePath] = useState<string | null>(null)
   const [updateInstalling, setUpdateInstalling] = useState(false)
   const [needsInstallPermission, setNeedsInstallPermission] = useState(false)
   const [updateStatus, setUpdateStatus] = useState<string | null>(null)
   const [updateLastChecked, setUpdateLastChecked] = useState(0)
   const updateAutoCheckedRef = useRef(false)
 
+  const toastTimerRef = useRef<number | null>(null)
   const showToast = (msg: string) => {
     setToast(msg)
-    setTimeout(() => setToast(null), 3000)
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current)
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null
+      setToast(null)
+    }, 3000)
   }
 
   // Batch 3: the last-watched title (get_history is newest-first) and the
@@ -303,6 +325,42 @@ export default function App() {
     })
   }
 
+  // Track mobile viewport & soft keyboard height via visualViewport so the
+  // Home search bar slides to the top and results remain visible above the keyboard.
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const syncViewport = () => {
+      const w = window.innerWidth
+      const mobile = w < 640
+      setIsMobileViewport(mobile)
+      const vv = window.visualViewport
+      const vvHeight = vv ? vv.height : window.innerHeight
+      const baseline = viewportBaselineRef.current
+      if (Math.abs(w - baseline.width) > 40) {
+        viewportBaselineRef.current = { width: w, height: Math.max(window.innerHeight, vvHeight) }
+      } else {
+        baseline.height = Math.max(baseline.height, window.innerHeight, vvHeight)
+      }
+      if (mobile || isAndroid) {
+        const kbOpen = vvHeight < viewportBaselineRef.current.height * 0.8
+        setKeyboardOpen(kbOpen)
+        setVisualViewportHeight(kbOpen ? Math.round(vvHeight) : null)
+      } else {
+        setKeyboardOpen(false)
+        setVisualViewportHeight(null)
+      }
+    }
+    syncViewport()
+    window.addEventListener('resize', syncViewport)
+    window.visualViewport?.addEventListener('resize', syncViewport)
+    window.visualViewport?.addEventListener('scroll', syncViewport)
+    return () => {
+      window.removeEventListener('resize', syncViewport)
+      window.visualViewport?.removeEventListener('resize', syncViewport)
+      window.visualViewport?.removeEventListener('scroll', syncViewport)
+    }
+  }, [isAndroid])
+
   // Initial load of settings, favorites, history
   useEffect(() => {
     if (!inTauri) {
@@ -322,7 +380,13 @@ export default function App() {
         setPlayer(allowed.includes(s.default_player) ? s.default_player : fallback)
         setDetectedPlayers(available)
         setDownloadDir(s.download_dir)
-        if (s.active_provider) setProvider(s.active_provider as ProviderKind)
+        if (s.active_provider) {
+          setProvider(
+            PROVIDERS.some((p) => p.id === s.active_provider)
+              ? (s.active_provider as ProviderKind)
+              : 'moviebox',
+          )
+        }
         setAutoUpdate(s.auto_update ?? true)
         setUpdateLastChecked(s.last_update_check ?? 0)
       })
@@ -338,27 +402,37 @@ export default function App() {
       .catch(() => {})
   }, [inTauri])
 
-  // Android built-in player bridge: while the external player is running,
-  // poll the backend every 2s. next_requested starts the next episode,
-  // ended stops polling, and position updates save watch progress (at most
-  // once per 10s of playback). Polling stops when the detail view closes.
+  // Active player bridge: poll the backend every 2s while Android built-in
+  // or Desktop MPV/VLC is running. On Android, saves progress every 10s;
+  // on Desktop, refreshes history on exit and handles MPV auto-next.
   useEffect(() => {
-    if (!androidPlaying || !selectedCatalog) return
+    if (!playerPolling || !selectedCatalog) return
+    let cancelled = false
+    let inFlight = false
     const timer = setInterval(() => {
+      if (inFlight || cancelled) return
+      inFlight = true
       getPlayerState()
         .then((st) => {
+          if (cancelled) return
           if (st.next_requested) {
-            setAndroidPlaying(false)
+            setPlayerPolling(false)
+            if (!isAndroid) {
+              getHistory().then(setHistoryItems).catch(() => {})
+            }
             handlePlayNextEpisodeRef.current?.()
           } else if (st.prev_requested) {
-            setAndroidPlaying(false)
+            setPlayerPolling(false)
             handlePlayPrevEpisodeRef.current?.()
           } else if (st.ended) {
-            setAndroidPlaying(false)
-          } else if (st.position_seconds > 0) {
+            setPlayerPolling(false)
+            if (!isAndroid) {
+              getHistory().then(setHistoryItems).catch(() => {})
+            }
+          } else if (isAndroid && st.position_seconds > 0) {
             const track = androidTrackRef.current
             if (!track) return
-            if (st.position_seconds - androidLastSavedRef.current >= 10) {
+            if (Math.abs(st.position_seconds - androidLastSavedRef.current) >= 10) {
               androidLastSavedRef.current = st.position_seconds
               saveWatchProgress(
                 track.provider,
@@ -367,21 +441,28 @@ export default function App() {
                 track.episode,
                 st.position_seconds,
                 track.duration,
+                track.title,
               ).catch(() => {})
             }
           }
         })
         .catch(() => {})
+        .finally(() => {
+          inFlight = false
+        })
     }, 2000)
-    return () => clearInterval(timer)
-  }, [androidPlaying, selectedCatalog])
+    return () => {
+      cancelled = true
+      clearInterval(timer)
+    }
+  }, [playerPolling, selectedCatalog, isAndroid])
 
-  // Never leave the Android bridge running after the detail view closes.
+  // Never leave player polling running after the detail view closes.
   useEffect(() => {
-    if (!selectedCatalog) setAndroidPlaying(false)
+    if (!selectedCatalog) setPlayerPolling(false)
   }, [selectedCatalog])
 
-  // Auto-check for app updates once on open (Android only, auto-update on).
+  // Auto-check for app updates once on open (when auto-update is on).
   // Throttled to once every 6h by the backend unless forced from Settings.
   useEffect(() => {
     if (!inTauri || !autoUpdate || updateAutoCheckedRef.current) return
@@ -401,7 +482,11 @@ export default function App() {
       setBrowseItems(mockToCatalog())
       return
     }
-    if (provider !== 'moviebox') return
+    if (provider !== 'moviebox') {
+      setBrowseItems([])
+      setBrowseLoading(false)
+      return
+    }
     let cancelled = false
     setBrowseLoading(true)
     getHomepageCatalog('2', 1)
@@ -420,7 +505,7 @@ export default function App() {
   // Load page-specific live data
   useEffect(() => {
     if (!inTauri) return
-    if (page === 'history' || page === 'settings') {
+    if (page === 'history' || page === 'settings' || (page === 'browse' && browseFilter === 'history')) {
       getHistory()
         .then(setHistoryItems)
         .catch(() => {})
@@ -554,6 +639,14 @@ export default function App() {
     setCmdIndex(0)
   }, [cmdQuery, cmdOpen])
 
+  const closeDetail = () => {
+    detailSeqRef.current += 1
+    streamSeqRef.current += 1
+    setDetailsLoading(false)
+    setStreamsLoading(false)
+    setSelectedCatalog(null)
+  }
+
   const loadStreams = async (
     prov: string,
     id: string,
@@ -562,6 +655,7 @@ export default function App() {
     siblings: string[],
   ) => {
     if (!inTauri) return
+    const seq = ++streamSeqRef.current
     setStreamsLoading(true)
     setReleases([])
     setSubtitles([])
@@ -569,28 +663,35 @@ export default function App() {
     setSelectedSubtitle(null)
     try {
       const res = await getEpisodeStreams(prov, id, season, episode, siblings)
+      if (seq !== streamSeqRef.current) return
       setReleases(res.releases)
       setSubtitles(res.subtitles)
       setSelectedRelease(res.releases[0] ?? null)
       setSelectedSubtitle(res.subtitles[0] ?? null)
     } catch (e) {
-      showToast(String(e))
+      if (seq === streamSeqRef.current) showToast(String(e))
     } finally {
-      setStreamsLoading(false)
+      if (seq === streamSeqRef.current) setStreamsLoading(false)
     }
   }
 
   const openDetail = async (item: CatalogItem, initialSeason?: number, initialEpisode?: number) => {
+    const detailSeq = ++detailSeqRef.current
+    streamSeqRef.current += 1
+    setHomeFocused(false)
+    homeInputRef.current?.blur()
     setSelectedCatalog(item)
     setDetails(null)
     setReleases([])
     setSubtitles([])
     setSelectedRelease(null)
     setSelectedSubtitle(null)
+    setStreamsLoading(false)
     setDrawerOpen(false)
     setCmdOpen(false)
 
     if (!inTauri) {
+      setDetailsLoading(false)
       const mock = MOCK_MEDIA.find((m) => m.id === item.id.value) ?? MOCK_MEDIA[0]
       setDetails({
         id: item.id,
@@ -616,6 +717,7 @@ export default function App() {
     setDetailsLoading(true)
     try {
       const d = await getMediaDetails(item.id.provider, item.id.value)
+      if (detailSeq !== detailSeqRef.current) return
       setDetails(d)
       const isSeries = d.media_type === 'series' || d.seasons.length > 0
       const se = isSeries ? initialSeason ?? d.seasons[0]?.number ?? 1 : 0
@@ -627,9 +729,9 @@ export default function App() {
       const siblings = d.dubs.map((x) => x.subject_id)
       loadStreams(d.id.provider, d.id.value, se, ep, siblings)
     } catch (e) {
-      showToast(String(e))
+      if (detailSeq === detailSeqRef.current) showToast(String(e))
     } finally {
-      setDetailsLoading(false)
+      if (detailSeq === detailSeqRef.current) setDetailsLoading(false)
     }
   }
 
@@ -683,14 +785,18 @@ export default function App() {
       return
     }
 
+    const detailSeq = detailSeqRef.current
     setLaunchingPlayer(true)
     try {
       let activeSub = selectedSubtitle
+      let allReleases = releases
       if (!rel) {
         const siblings = item?.dubs.map((x) => x.subject_id) ?? []
         const res = await getEpisodeStreams(prov, id, selectedSeason, selectedEpisode, siblings)
+        if (detailSeq !== detailSeqRef.current) return
         setReleases(res.releases)
         setSubtitles(res.subtitles)
+        allReleases = res.releases
         rel = res.releases[0] ?? null
         activeSub = res.subtitles[0] ?? null
         setSelectedRelease(rel)
@@ -723,11 +829,13 @@ export default function App() {
         prev_season: prev?.se ?? null,
         prev_episode: prev?.ep ?? null,
         auto_next: playerPrefs.auto_next,
+        captions_enabled: playerPrefs.captions_enabled,
         caption_theme: playerPrefs.caption_theme,
         brightness: playerPrefs.brightness,
         volume: playerPrefs.volume,
+        speed: playerPrefs.speed,
         quality: rel.quality ?? playerPrefs.quality,
-        all_releases: releases,
+        all_releases: allReleases,
       }
 
       const msg = await playMedia({
@@ -735,7 +843,7 @@ export default function App() {
         player,
       })
       showToast(msg)
-      if (isAndroid && player === 'builtin') {
+      if ((isAndroid && player === 'builtin') || !isAndroid) {
         const hit = historyItems.find(
           (h) =>
             h.provider === prov &&
@@ -749,9 +857,10 @@ export default function App() {
           season: selectedSeason,
           episode: selectedEpisode,
           duration: hit?.duration_seconds ?? 0,
+          title,
         }
         androidLastSavedRef.current = 0
-        setAndroidPlaying(true)
+        setPlayerPolling(true)
       }
     } catch (e) {
       showToast(String(e))
@@ -802,9 +911,11 @@ export default function App() {
         prev_season: preceding?.se ?? null,
         prev_episode: preceding?.ep ?? null,
         auto_next: playerPrefs.auto_next,
+        captions_enabled: playerPrefs.captions_enabled,
         caption_theme: playerPrefs.caption_theme,
         brightness: playerPrefs.brightness,
         volume: playerPrefs.volume,
+        speed: playerPrefs.speed,
         quality: nextRel.quality ?? playerPrefs.quality,
         all_releases: res.releases,
       }
@@ -813,16 +924,17 @@ export default function App() {
         player,
       })
       showToast(msg)
-      if (isAndroid && player === 'builtin') {
+      if ((isAndroid && player === 'builtin') || !isAndroid) {
         androidTrackRef.current = {
           provider: details.id.provider,
           subjectId: details.id.value,
           season: target.se,
           episode: target.ep,
           duration: 0,
+          title: details.title,
         }
         androidLastSavedRef.current = 0
-        setAndroidPlaying(true)
+        setPlayerPolling(true)
       }
     } catch (e) {
       showToast(String(e))
@@ -896,6 +1008,16 @@ export default function App() {
     }
   }
 
+  const updatePlayerPrefs = (patch: Partial<PlayerPrefs>) => {
+    setPlayerPrefs((prev) => {
+      const next = { ...prev, ...patch }
+      if (inTauri) {
+        savePlayerPrefs(next).catch((e) => showToast(String(e)))
+      }
+      return next
+    })
+  }
+
   const persistSettings = (nextPlayer: string, nextProvider: ProviderKind, nextDir: string) => {
     setPlayer(nextPlayer)
     setProvider(nextProvider)
@@ -953,8 +1075,12 @@ export default function App() {
         const { downloaded, total } = event.payload
         setUpdateProgress(total > 0 ? downloaded / total : -1)
       })
-      const dl = await downloadAppUpdate(updateInfo.apk_url, updateInfo.apk_size)
-      setDownloadedApkPath(dl.path)
+      const dl = await downloadAppUpdate(
+        updateInfo.apk_url,
+        updateInfo.apk_size,
+        updateInfo.sha256_url,
+      )
+      setDownloadedUpdatePath(dl.path)
       setUpdateStatus(`Downloaded ${dl.filename} — ready to install.`)
     } catch (e) {
       showToast(String(e))
@@ -969,10 +1095,10 @@ export default function App() {
       showToast('Preview mode: install runs in the Tauri app')
       return
     }
-    if (!downloadedApkPath) return
+    if (!downloadedUpdatePath) return
     setUpdateInstalling(true)
     try {
-      const res = await installAppUpdate(downloadedApkPath)
+      const res = await installAppUpdate(downloadedUpdatePath)
       if (res.status === 'needs_permission') {
         setNeedsInstallPermission(true)
       }
@@ -1017,7 +1143,7 @@ export default function App() {
       }
       if (e.key === 'Escape') {
         if (drawerOpen) setDrawerOpen(false)
-        else if (selectedCatalog) setSelectedCatalog(null)
+        else if (selectedCatalog) closeDetail()
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -1048,7 +1174,7 @@ export default function App() {
   )
 
   const navigateTo = (target: Page) => {
-    setSelectedCatalog(null)
+    closeDetail()
     setDrawerOpen(false)
     setPage(target)
   }
@@ -1069,13 +1195,24 @@ export default function App() {
         { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
       ]
 
-  const viewKey = selectedCatalog ? `detail-${selectedCatalog.id.value}` : page
+  const viewKey = selectedCatalog
+    ? `detail-${selectedCatalog.id.provider}-${selectedCatalog.id.value}`
+    : page
+  const mobileSearchActive =
+    !selectedCatalog &&
+    page === 'home' &&
+    (isAndroid || isMobileViewport) &&
+    (homeFocused || keyboardOpen || Boolean(homeQuery.trim()))
+  const mobileResultsMaxHeight =
+    mobileSearchActive && typeof window !== 'undefined'
+      ? Math.max(160, (visualViewportHeight ?? window.innerHeight) - 112)
+      : undefined
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
 
   // Shared props for the update card (Home banner + Settings section).
   const updateCardProps = {
-    currentVersion: updateInfo?.current_version ?? '0.2.1',
+    currentVersion: updateInfo?.current_version ?? '0.2.2',
     info: updateInfo,
     autoUpdate,
     onToggleAutoUpdate: handleToggleAutoUpdate,
@@ -1084,7 +1221,7 @@ export default function App() {
     onCheckNow: handleCheckUpdate,
     downloading: updateDownloading,
     downloadProgress: updateProgress,
-    downloadedPath: downloadedApkPath,
+    downloadedPath: downloadedUpdatePath,
     installing: updateInstalling,
     onDownload: handleDownloadUpdate,
     onInstall: handleInstallUpdate,
@@ -1094,7 +1231,10 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen w-screen flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative">
+    <div
+      style={visualViewportHeight ? { height: `${visualViewportHeight}px` } : undefined}
+      className="h-[100dvh] w-screen flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative"
+    >
       {/* Drifting Subtle Ambient Light Orbs */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden z-0">
         <div
@@ -1124,7 +1264,11 @@ export default function App() {
       {/* Floating Liquid Glass Navigation Pill (Iconly "Video App": active tab is
           a filled pill, other tabs icon-only) + red resume-play button that
           replaces the old round + button and resumes the last video watched. */}
-      <header className="fixed bottom-3 inset-x-3 sm:static sm:pt-5 sm:px-6 flex items-center justify-center shrink-0 z-30 pointer-events-none pb-[env(safe-area-inset-bottom)] sm:pb-0">
+      <header
+        className={`fixed bottom-3 inset-x-3 sm:static sm:pt-5 sm:px-6 items-center justify-center shrink-0 z-30 pointer-events-none pb-[env(safe-area-inset-bottom)] sm:pb-0 ${
+          keyboardOpen ? 'hidden sm:flex' : 'flex'
+        }`}
+      >
         <div className="pointer-events-auto flex items-center gap-2">
           <nav
             aria-label="Main navigation"
@@ -1169,7 +1313,11 @@ export default function App() {
       </header>
 
       {/* Main Content Area */}
-      <main className="flex-1 overflow-y-auto px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] sm:pt-0 pb-24 sm:pb-10 relative z-10">
+      <main
+        className={`flex-1 overflow-y-auto px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] sm:pt-0 relative z-10 ${
+          mobileSearchActive ? 'pb-3 sm:pb-10' : 'pb-24 sm:pb-10'
+        }`}
+      >
         {/* Update banner: only when a newer release is available. */}
         {!selectedCatalog && updateInfo?.update_available && (
           <div className="max-w-2xl mx-auto pt-4">
@@ -1181,7 +1329,7 @@ export default function App() {
             /* Detail View */
             <motion.div key={viewKey} {...PAGE_TRANSITION} className="max-w-4xl mx-auto pt-8">
               <button
-                onClick={() => setSelectedCatalog(null)}
+                onClick={closeDetail}
                 className="text-xs text-[#8A8F98] hover:text-white mb-6 inline-flex items-center gap-1.5 transition-colors"
               >
                 ← Back
@@ -1309,14 +1457,10 @@ export default function App() {
                           <Play className="w-3.5 h-3.5 fill-current" />
                         )}
                         {launchingPlayer
-                          ? player === 'chooser'
-                            ? 'Opening picker...'
-                            : `Launching ${formatPlayerName(player)}...`
+                          ? `Launching ${formatPlayerName(player)}...`
                           : streamsLoading
                             ? 'Loading streams...'
-                            : player === 'chooser'
-                              ? 'Play (Ask)'
-                              : `Play in ${formatPlayerName(player)}`}
+                            : `Play in ${formatPlayerName(player)}`}
                       </motion.button>
 
                       {activeSeasons.length > 0 && (
@@ -1375,17 +1519,24 @@ export default function App() {
               </LiquidGlass>
             </motion.div>
           ) : page === 'home' ? (
-            /* First Screen: Full Blank Canvas + Big MovieBox Logo + Centered Glass Search Bar */
+            /* First Screen: Full Blank Canvas + Big MovieBox Logo + Centered Glass Search Bar
+               (on mobile when keyboard opens, logo collapses and search slides to the top) */
             <motion.div
               key="home"
               {...PAGE_TRANSITION}
-              className="h-full flex flex-col items-center justify-center max-w-2xl mx-auto -mt-8"
+              className={`h-full flex flex-col items-center max-w-2xl mx-auto transition-[padding] duration-300 ${
+                mobileSearchActive ? 'justify-start pt-1' : 'justify-center -mt-8'
+              }`}
             >
               <motion.div
                 initial={{ opacity: 0, y: 12, scale: 0.96 }}
-                animate={{ opacity: 1, y: 0, scale: 1 }}
+                animate={
+                  mobileSearchActive
+                    ? { opacity: 0, height: 0, marginBottom: 0, scale: 0.92 }
+                    : { opacity: 1, height: 'auto', marginBottom: 36, scale: 1 }
+                }
                 transition={SPRING_SOFT}
-                className="text-center mb-9"
+                className="text-center overflow-hidden pointer-events-none shrink-0"
               >
                 <h1 className="text-6xl sm:text-7xl font-semibold tracking-[-0.045em] bg-gradient-to-b from-white via-white to-zinc-500 bg-clip-text text-transparent pb-1">
                   MovieBox
@@ -1393,12 +1544,15 @@ export default function App() {
               </motion.div>
 
               <motion.div
+                layout
                 initial={{ opacity: 0, y: 14, scale: 0.97 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
-                transition={{ ...SPRING_SOFT, delay: 0.05 }}
-                className="w-full relative"
+                transition={{ ...SPRING_SOFT, delay: mobileSearchActive ? 0 : 0.05 }}
+                className={`w-full relative ${
+                  mobileSearchActive ? 'flex-1 min-h-0 flex flex-col' : ''
+                }`}
               >
-                <LiquidGlass radius={22} bezelWidth={14} refractionScale={16}>
+                <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} className="shrink-0">
                   <div className="px-4 h-14 flex items-center gap-3">
                     {homeSearching ? (
                       <Loader2 className="w-4 h-4 text-[#8A8F98] animate-spin shrink-0" />
@@ -1406,8 +1560,11 @@ export default function App() {
                       <Search className="w-4 h-4 text-[#8A8F98] shrink-0" />
                     )}
                     <input
+                      ref={homeInputRef}
                       autoFocus={!isAndroid}
                       value={homeQuery}
+                      onFocus={() => setHomeFocused(true)}
+                      onBlur={() => setHomeFocused(false)}
                       onChange={(e) => setHomeQuery(e.target.value)}
                       onKeyDown={(e) => {
                         if (e.key === 'ArrowDown') {
@@ -1437,10 +1594,23 @@ export default function App() {
                     />
                     {homeQuery ? (
                       <button
+                        onMouseDown={(e) => e.preventDefault()}
                         onClick={() => setHomeQuery('')}
+                        aria-label="Clear search"
                         className="text-[#8A8F98] hover:text-white transition-colors"
                       >
                         <X className="w-4 h-4" />
+                      </button>
+                    ) : mobileSearchActive ? (
+                      <button
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          setHomeFocused(false)
+                          homeInputRef.current?.blur()
+                        }}
+                        className="text-xs text-[#8A8F98] hover:text-white transition-colors px-1.5 py-1"
+                      >
+                        Cancel
                       </button>
                     ) : !isAndroid ? (
                       <kbd className="font-mono text-[10px] px-2 py-1 rounded-[8px] bg-white/[0.06] text-[#8A8F98] border border-white/[0.08]">
@@ -1457,17 +1627,32 @@ export default function App() {
                       animate={{ opacity: 1, y: 0 }}
                       exit={{ opacity: 0, y: -4 }}
                       transition={{ duration: 0.16, ease: 'easeOut' }}
-                      className="absolute left-0 right-0 mt-2.5 z-40"
+                      className={
+                        mobileSearchActive
+                          ? 'mt-2.5 flex-1 min-h-0 flex flex-col z-40'
+                          : 'absolute left-0 right-0 mt-2.5 z-40'
+                      }
                     >
                       <LiquidGlass
                         radius={22}
                         bezelWidth={16}
-                        className="p-2 bg-[#0B0C0F]/95"
+                        className="p-2 bg-[#0B0C0F]/95 max-h-full overflow-hidden"
                       >
-                        <div ref={homeListRef} className="space-y-1 max-h-72 overflow-y-auto">
+                        <div
+                          ref={homeListRef}
+                          style={
+                            mobileResultsMaxHeight
+                              ? { maxHeight: `${mobileResultsMaxHeight}px` }
+                              : undefined
+                          }
+                          className={`space-y-1 overflow-y-auto overscroll-contain ${
+                            mobileSearchActive ? '' : 'max-h-72'
+                          }`}
+                        >
                           {homeResults.map((item, idx) => (
                             <button
                               key={`${item.id.provider}-${item.id.value}`}
+                              onMouseDown={(e) => e.preventDefault()}
                               onMouseEnter={() => setHomeIndex(idx)}
                               onClick={() => openDetail(item)}
                               className={`w-full px-3 py-2.5 rounded-[14px] flex items-center justify-between text-left transition-colors ${
@@ -1504,7 +1689,7 @@ export default function App() {
                             </p>
                           )}
                         </div>
-                        {homeResults.length > 0 && (
+                        {homeResults.length > 0 && !mobileSearchActive && (
                           <div className="px-3 pt-2 pb-1 mt-1 border-t border-white/[0.06] flex items-center justify-between text-[10px] font-mono text-[#8A8F98]">
                             <span>↑↓ Navigate</span>
                             <span>↵ Open · Esc Clear</span>
@@ -1517,7 +1702,7 @@ export default function App() {
               </motion.div>
 
               <AnimatePresence>
-                {!homeQuery.trim() && (
+                {!homeQuery.trim() && !mobileSearchActive && (
                   <motion.div
                     initial={{ opacity: 0, y: 10 }}
                     animate={{ opacity: 1, y: 0 }}
@@ -1735,6 +1920,16 @@ export default function App() {
                     </div>
                   </LiquidGlass>
                 </div>
+              ) : filteredBrowseItems.length === 0 && !browseLoading ? (
+              <LiquidGlass radius={26} bezelWidth={18} refract>
+                <p className="text-xs text-[#8A8F98] text-center py-10 px-4">
+                  {browseFilter === 'favorites'
+                    ? 'No favorites yet.'
+                    : provider !== 'moviebox'
+                      ? `Browse catalog is only available for MovieBox. Use Home Search or switch provider to MovieBox.`
+                      : 'No catalog items available.'}
+                </p>
+              </LiquidGlass>
               ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
                 {filteredBrowseItems.map((item, idx) => (
@@ -1979,13 +2174,13 @@ export default function App() {
 
                             <div className="w-36 shrink-0">
                               <div className="flex justify-between font-mono text-[10px] text-[#8A8F98] mb-1">
-                                <span>{dl.percent.toFixed(0)}%</span>
+                                <span>{Math.max(0, Math.min(100, dl.percent)).toFixed(0)}%</span>
                                 <span className="truncate ml-2">{dl.status}</span>
                               </div>
                               <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
                                 <div
                                   className="h-full bg-white rounded-full transition-all duration-300"
-                                  style={{ width: `${dl.percent}%` }}
+                                  style={{ width: `${Math.max(0, Math.min(100, dl.percent))}%` }}
                                 />
                               </div>
                             </div>
@@ -2285,6 +2480,58 @@ export default function App() {
                             {prov.label}
                           </button>
                         ))}
+                      </div>
+                    </div>
+
+                    <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-medium text-white">Playback Preferences</p>
+                        <p className="text-[11px] text-[#8A8F98]">
+                          Saved defaults for speed, captions, and auto-next
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          onClick={() =>
+                            updatePlayerPrefs({ auto_next: !playerPrefs.auto_next })
+                          }
+                          className={`px-3 py-1 rounded-full text-xs border transition-colors ${
+                            playerPrefs.auto_next
+                              ? 'bg-white text-[#08090A] border-white font-medium'
+                              : 'bg-black/30 text-[#8A8F98] border-white/[0.08] hover:text-white'
+                          }`}
+                        >
+                          Auto-Next: {playerPrefs.auto_next ? 'On' : 'Off'}
+                        </button>
+                        <button
+                          onClick={() =>
+                            updatePlayerPrefs({
+                              captions_enabled: !playerPrefs.captions_enabled,
+                            })
+                          }
+                          className={`px-3 py-1 rounded-full text-xs border transition-colors ${
+                            playerPrefs.captions_enabled
+                              ? 'bg-white text-[#08090A] border-white font-medium'
+                              : 'bg-black/30 text-[#8A8F98] border-white/[0.08] hover:text-white'
+                          }`}
+                        >
+                          Captions: {playerPrefs.captions_enabled ? 'On' : 'Off'}
+                        </button>
+                        <div className="flex items-center gap-1 bg-black/30 p-1 rounded-full border border-white/[0.08]">
+                          {[0.75, 1, 1.25, 1.5, 2].map((sp) => (
+                            <button
+                              key={sp}
+                              onClick={() => updatePlayerPrefs({ speed: sp })}
+                              className={`px-2 py-0.5 rounded-full text-[11px] font-mono transition-colors ${
+                                Math.abs(playerPrefs.speed - sp) < 0.05
+                                  ? 'bg-white/15 text-white'
+                                  : 'text-[#8A8F98] hover:text-white'
+                              }`}
+                            >
+                              {sp}×
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     </div>
                   </div>

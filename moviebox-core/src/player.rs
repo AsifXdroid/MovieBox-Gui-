@@ -103,24 +103,8 @@ pub fn supports_headers(kind: PlayerKind, headers: &[(String, String)]) -> bool 
     }
 }
 
-pub fn header_capable_players() -> &'static [PlayerKind] {
-    #[cfg(target_os = "macos")]
-    {
-        &[
-            PlayerKind::Mpv,
-            PlayerKind::Iina,
-            PlayerKind::Vlc,
-            PlayerKind::AndroidIntent,
-        ]
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        &[PlayerKind::Mpv, PlayerKind::Vlc, PlayerKind::AndroidIntent]
-    }
-}
-
 pub fn is_dash_url(url: &str) -> bool {
-    let clean = url.split('?').next().unwrap_or(url);
+    let clean = url.split(['?', '#']).next().unwrap_or(url).to_ascii_lowercase();
     clean.ends_with(".mpd") || clean.contains("/dash/")
 }
 
@@ -1962,7 +1946,11 @@ mod tests {
         assert!(args.contains(&"--sub-file=/tmp/test.srt".to_string()));
         assert!(args.contains(&"--start=120".to_string()));
         assert!(args.contains(&"--autofit=1920x1080".to_string()));
-        assert!(args.contains(&"--hwdec=auto-safe".to_string()));
+        if cfg!(target_os = "linux") {
+            assert!(args.contains(&"--hwdec=no".to_string()));
+        } else {
+            assert!(args.contains(&"--hwdec=auto-safe".to_string()));
+        }
         assert!(args.contains(&"--cache=yes".to_string()));
         assert!(args.contains(&"--cache-secs=120".to_string()));
         assert!(args.contains(&"--cache-pause=yes".to_string()));
@@ -2095,7 +2083,11 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
-        assert!(direct_args.iter().any(|a| a.ends_with("hwdec=auto-safe")));
+        if cfg!(target_os = "linux") {
+            assert!(direct_args.iter().any(|a| a.ends_with("hwdec=no")));
+        } else {
+            assert!(direct_args.iter().any(|a| a.ends_with("hwdec=auto-safe")));
+        }
         assert!(direct_args.contains(&"--mpv-sub-files=/tmp/sub.srt".to_string()));
         assert!(
             direct_args
@@ -2237,7 +2229,11 @@ mod tests {
             .collect();
         assert!(args.contains(&"--idle=no".to_string()));
         assert!(args.contains(&"--keep-open=no".to_string()));
-        assert!(args.contains(&"--hwdec=auto-safe".to_string()));
+        if cfg!(target_os = "linux") {
+            assert!(args.contains(&"--hwdec=no".to_string()));
+        } else {
+            assert!(args.contains(&"--hwdec=auto-safe".to_string()));
+        }
         assert!(args.contains(&"--demuxer-max-bytes=256M".to_string()));
         assert!(args.contains(&"--stream-buffer-size=4M".to_string()));
         assert!(!args.contains(&"--play-and-exit".to_string()));

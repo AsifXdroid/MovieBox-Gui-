@@ -9,24 +9,6 @@
          for this app — see PlayerPlugin.installUpdate. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
-    <!-- Allow detecting and launching MX Player, VLC, MPV, and other video players on Android 11+ -->
-    <queries>
-        <package android:name="com.mxtech.videoplayer.ad" />
-        <package android:name="com.mxtech.videoplayer.pro" />
-        <package android:name="com.mxtech.videoplayer.gold" />
-        <package android:name="com.mxtech.videoplayer" />
-        <package android:name="org.videolan.vlc" />
-        <package android:name="is.xyz.mpv" />
-        <package android:name="com.samsung.android.video" />
-        <package android:name="org.courville.nova" />
-        <package android:name="org.xbmc.kodi" />
-        <package android:name="com.brouken.player" />
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <data android:mimeType="video/*" />
-        </intent>
-    </queries>
-
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
@@ -40,6 +22,7 @@
             android:launchMode="singleTask"
             android:label="@string/main_activity_title"
             android:name=".MainActivity"
+            android:windowSoftInputMode="adjustResize"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

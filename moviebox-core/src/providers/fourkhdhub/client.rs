@@ -83,17 +83,6 @@ impl FourKHdHubClient {
         })
     }
 
-    pub async fn health_check(&self) -> Result<(), FourKHdHubError> {
-        let response = self.client.get(self.base_url.clone()).send().await?;
-        if !response.status().is_success() {
-            return Err(FourKHdHubError::Parse(format!(
-                "health check returned {}",
-                response.status()
-            )));
-        }
-        Ok(())
-    }
-
     pub async fn search(&self, query: &str) -> Result<Vec<CatalogItem>, FourKHdHubError> {
         let mut url = self.base_url.clone();
         url.query_pairs_mut().append_pair("s", query);
@@ -314,8 +303,10 @@ impl FourKHdHubClient {
                 || content_type.contains("application/zip")
                 || content_type.contains("text/plain")
             {
-                let body_bytes = response.bytes().await.unwrap_or_default();
-                let body_lower = String::from_utf8_lossy(&body_bytes).to_ascii_lowercase();
+                let body_lower = read_limited_text(response, 64 * 1024)
+                    .await
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
                 if body_lower.contains("failed to extract link")
                     || body_lower.contains("token expired")
                     || body_lower.contains("file not found")
@@ -363,9 +354,10 @@ impl FourKHdHubClient {
                     || wrapped_type.contains("application/zip")
                     || wrapped_type.contains("text/plain")
                 {
-                    let wrapped_bytes = wrapped_response.bytes().await.unwrap_or_default();
-                    let wrapped_lower =
-                        String::from_utf8_lossy(&wrapped_bytes).to_ascii_lowercase();
+                    let wrapped_lower = read_limited_text(wrapped_response, 64 * 1024)
+                        .await
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
                     if wrapped_lower.contains("failed to extract link")
                         || wrapped_lower.contains("token expired")
                         || wrapped_lower.contains("file not found")
@@ -396,7 +388,7 @@ impl FourKHdHubClient {
 
     async fn fetch_text(&self, url: Url) -> Result<String, FourKHdHubError> {
         let response = self.client.get(url).send().await?.error_for_status()?;
-        Ok(response.text().await?)
+        read_limited_text(response, 4 * 1024 * 1024).await
     }
 
     fn provider_url(&self, id: &str) -> Result<Url, FourKHdHubError> {
@@ -409,6 +401,25 @@ impl FourKHdHubClient {
         }
         Ok(url)
     }
+}
+
+async fn read_limited_text(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, FourKHdHubError> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        let remaining = max_bytes.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= max_bytes {
+            break;
+        }
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn build_client() -> reqwest::Client {
