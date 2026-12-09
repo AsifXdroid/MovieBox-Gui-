@@ -1,4 +1,4 @@
-package com.moviebox.ui
+package com.moviebox.gui
 
 import android.content.Intent
 import android.content.pm.ActivityInfo

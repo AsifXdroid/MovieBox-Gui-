@@ -773,7 +773,7 @@ export default function App() {
 
   // Shared props for the update card (Home banner + Settings section).
   const updateCardProps = {
-    currentVersion: updateInfo?.current_version ?? '0.2.0',
+    currentVersion: updateInfo?.current_version ?? '0.2.1',
     info: updateInfo,
     autoUpdate,
     onToggleAutoUpdate: handleToggleAutoUpdate,

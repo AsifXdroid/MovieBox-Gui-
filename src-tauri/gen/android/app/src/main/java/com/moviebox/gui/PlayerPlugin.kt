@@ -1,4 +1,4 @@
-package com.moviebox.ui
+package com.moviebox.gui
 
 import android.app.Activity
 import android.app.AlertDialog

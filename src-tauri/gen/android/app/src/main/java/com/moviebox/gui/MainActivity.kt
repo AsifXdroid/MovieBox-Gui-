@@ -1,4 +1,4 @@
-package com.moviebox.ui
+package com.moviebox.gui
 
 import android.os.Bundle
 import androidx.activity.enableEdgeToEdge

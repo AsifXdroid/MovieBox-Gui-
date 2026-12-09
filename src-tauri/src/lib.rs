@@ -1285,7 +1285,7 @@ fn save_watch_progress(
 fn init_android_player_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("android-player")
         .setup(|app, api| {
-            let handle = api.register_android_plugin("com.moviebox.ui", "PlayerPlugin")?;
+            let handle = api.register_android_plugin("com.moviebox.gui", "PlayerPlugin")?;
             app.manage(AndroidPlayerHandle(handle));
             Ok(())
         })
