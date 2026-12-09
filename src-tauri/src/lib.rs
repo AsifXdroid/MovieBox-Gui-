@@ -1031,6 +1031,23 @@ fn get_history() -> Result<Vec<UiHistoryItem>, String> {
     Ok(items)
 }
 
+/// Batch 3: remove one entry from watch history (also removes its watched
+/// state), or clear the whole history. Used by the History page, the
+/// Browse-feed history section and the embedded history lists.
+#[tauri::command]
+fn remove_history_item(provider: String, subject_id: String, season: usize, episode: usize) -> Result<(), String> {
+    let mut hist = HistoryManager::new();
+    hist.remove(&provider, &subject_id, season, episode);
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_history() -> Result<(), String> {
+    let mut hist = HistoryManager::new();
+    hist.clear();
+    Ok(())
+}
+
 #[tauri::command]
 fn get_favorites() -> Result<Vec<FavoriteItem>, String> {
     let favs = FavoritesManager::new();
@@ -1450,7 +1467,7 @@ fn get_player_state(app: tauri::AppHandle) -> PlayerState {
 fn init_android_player_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
     tauri::plugin::Builder::new("android-player")
         .setup(|app, api| {
-            let handle = api.register_android_plugin("com.moviebox.ui", "PlayerPlugin")?;
+            let handle = api.register_android_plugin("com.moviebox.gui", "PlayerPlugin")?;
             app.manage(AndroidPlayerHandle(handle));
             Ok(())
         })
@@ -1520,6 +1537,8 @@ pub fn run() {
             delete_local_file,
             open_in_folder,
             get_history,
+            remove_history_item,
+            clear_history,
             get_favorites,
             toggle_favorite,
             get_live_channels,

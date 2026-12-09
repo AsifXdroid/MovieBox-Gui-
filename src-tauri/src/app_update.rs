@@ -29,7 +29,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use moviebox_tui::config;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 /// GitHub repo that publishes the GUI releases. Do NOT point this at
 /// mesamirh/MovieBox-Tui - that repo ships the TUI binary, not this app.
@@ -154,8 +154,8 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
     // Throttle automatic checks; a forced check from Settings always runs.
     if !forced && cfg.last_update_check > 0 && now.saturating_sub(cfg.last_update_check) < CHECK_THROTTLE_SECS {
         return Ok(AppUpdateInfo {
-            current_version: current,
-            latest_version: current.clone(),
+            current_version: current.clone(),
+            latest_version: current,
             tag: String::new(),
             notes: String::new(),
             apk_url: None,
@@ -333,12 +333,12 @@ pub async fn install_app_update(app: AppHandle, path: String) -> Result<InstallU
         Ok(InstallUpdateResult {
             status: resp
                 .get("status")
-                .and_then(|v| v.as_str())
+                .and_then(|v: &serde_json::Value| v.as_str())
                 .unwrap_or("launched")
                 .to_string(),
             message: resp
                 .get("message")
-                .and_then(|v| v.as_str())
+                .and_then(|v: &serde_json::Value| v.as_str())
                 .unwrap_or("Installer opened")
                 .to_string(),
         })
@@ -359,7 +359,7 @@ pub async fn open_install_settings(app: AppHandle) -> Result<(), String> {
         let handle = app.state::<super::AndroidPlayerHandle<tauri::Wry>>();
         handle
             .0
-            .run_mobile_plugin("openInstallSettings", serde_json::json!({}))
+            .run_mobile_plugin::<()>("openInstallSettings", serde_json::json!({}))
             .map_err(|e| format!("Failed to open install settings: {e}"))?;
         Ok(())
     }

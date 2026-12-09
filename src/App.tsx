@@ -41,12 +41,14 @@ import {
   getDownloads,
   getEpisodeStreams,
   getFavorites,
+  clearHistory,
   getHistory,
   getHomepageCatalog,
   getLiveChannels,
   getMediaDetails,
   getPlayerPrefs,
   getPlayerState,
+  removeHistoryItem,
   getSettings,
   installAppUpdate,
   isTauriRuntime,
@@ -81,15 +83,15 @@ import { AppUpdateCard } from './components/AppUpdate'
 import { VideoPlayer } from './components/VideoPlayer'
 
 type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
-type BrowseFilter = 'all' | 'movie' | 'series' | 'favorites' | 'live'
+type BrowseFilter = 'all' | 'movie' | 'series' | 'favorites' | 'live' | 'history'
 
 const SPRING_SOFT = { type: 'spring' as const, stiffness: 360, damping: 32, mass: 0.85 }
 const SPRING_SNAPPY = { type: 'spring' as const, stiffness: 460, damping: 34, mass: 0.75 }
 const PAGE_TRANSITION = {
-  initial: { opacity: 0, y: 8 },
+  initial: { opacity: 0, y: 10 },
   animate: { opacity: 1, y: 0 },
   exit: { opacity: 0, y: -6 },
-  transition: { duration: 0.2, ease: [0.22, 1, 0.36, 1] as const },
+  transition: { duration: 0.28, ease: [0.22, 1, 0.36, 1] as const },
 }
 
 const PROVIDERS: { id: ProviderKind; label: string }[] = [
@@ -227,6 +229,56 @@ export default function App() {
   const showToast = (msg: string) => {
     setToast(msg)
     setTimeout(() => setToast(null), 3000)
+  }
+
+  // Batch 3: the last-watched title (get_history is newest-first) and the
+  // history remove/clear actions. All history surfaces below read the same
+  // historyItems state, so removing here stays in sync everywhere.
+  const lastWatched = historyItems[0] ?? null
+
+  const handleResumeLast = () => {
+    if (!lastWatched) return
+    showToast(`Resuming ${lastWatched.title}`)
+    openDetail(
+      {
+        id: {
+          provider: (lastWatched.provider as ProviderKind) || 'moviebox',
+          value: lastWatched.subject_id,
+        },
+        title: lastWatched.title,
+        media_type: lastWatched.stype === 2 ? 'series' : 'movie',
+        year: lastWatched.release_year || null,
+        poster_url: lastWatched.cover_url,
+        season_count: null,
+      },
+      lastWatched.season,
+      lastWatched.episode,
+    )
+  }
+
+  const handleRemoveHistory = (item: UiHistoryItem) => {
+    const key = (h: UiHistoryItem) =>
+      h.provider === item.provider &&
+      h.subject_id === item.subject_id &&
+      h.season === item.season &&
+      h.episode === item.episode
+    setHistoryItems((prev) => prev.filter((h) => !key(h)))
+    if (!inTauri) return
+    removeHistoryItem(item.provider, item.subject_id, item.season, item.episode).catch(() => {
+      getHistory().then(setHistoryItems).catch(() => {})
+      showToast('Could not remove that history entry')
+    })
+  }
+
+  const handleClearHistory = () => {
+    if (historyItems.length === 0) return
+    if (!window.confirm('Clear all watch history?')) return
+    setHistoryItems([])
+    if (!inTauri) return
+    clearHistory().catch(() => {
+      getHistory().then(setHistoryItems).catch(() => {})
+      showToast('Could not clear history')
+    })
   }
 
   // Initial load of settings, favorites, history
@@ -1013,12 +1065,12 @@ export default function App() {
         { id: 'settings', label: 'Settings', icon: <Settings className="w-5 h-5" /> },
       ]
     : [
-        { id: 'home', label: 'Home', icon: <Home className="w-3.5 h-3.5" /> },
-        { id: 'browse', label: 'Browse', icon: <Compass className="w-3.5 h-3.5" /> },
-        { id: 'history', label: 'History', icon: <Clock className="w-3.5 h-3.5" /> },
-        { id: 'live', label: 'Live TV', icon: <Radio className="w-3.5 h-3.5" /> },
-        { id: 'downloads', label: 'Downloads', icon: <Download className="w-3.5 h-3.5" /> },
-        { id: 'settings', label: 'Settings', icon: <Settings className="w-3.5 h-3.5" /> },
+        { id: 'home', label: 'Home', icon: <Home className="w-4 h-4" /> },
+        { id: 'browse', label: 'Browse', icon: <Compass className="w-4 h-4" /> },
+        { id: 'history', label: 'History', icon: <Clock className="w-4 h-4" /> },
+        { id: 'live', label: 'Live TV', icon: <Radio className="w-4 h-4" /> },
+        { id: 'downloads', label: 'Downloads', icon: <Download className="w-4 h-4" /> },
+        { id: 'settings', label: 'Settings', icon: <Settings className="w-4 h-4" /> },
       ]
 
   const viewKey = selectedCatalog ? `detail-${selectedCatalog.id.value}` : page
@@ -1027,7 +1079,7 @@ export default function App() {
 
   // Shared props for the update card (Home banner + Settings section).
   const updateCardProps = {
-    currentVersion: updateInfo?.current_version ?? '0.1.0',
+    currentVersion: updateInfo?.current_version ?? '0.2.1',
     info: updateInfo,
     autoUpdate,
     onToggleAutoUpdate: handleToggleAutoUpdate,
@@ -1073,32 +1125,51 @@ export default function App() {
         />
       </div>
 
-      {/* Floating Apple Liquid Glass Navigation Pill (Top on Desktop, Bottom Dock on Mobile) */}
+      {/* Floating Liquid Glass Navigation Pill (Iconly "Video App": active tab is
+          a filled pill, other tabs icon-only) + red resume-play button that
+          replaces the old round + button and resumes the last video watched. */}
       <header className="fixed bottom-3 inset-x-3 sm:static sm:pt-5 sm:px-6 flex items-center justify-center shrink-0 z-30 pointer-events-none pb-[env(safe-area-inset-bottom)] sm:pb-0">
-        <nav className="pointer-events-auto liquid-glass-pill backdrop-blur-2xl bg-white/[0.08] border border-white/[0.16] shadow-[0_14px_40px_rgba(0,0,0,0.55)] rounded-full p-1.5 sm:p-1.5 flex items-center gap-1 sm:gap-0.5 max-w-full overflow-x-auto">
-          {navLinks.map((item) => {
-            const active = page === item.id && !selectedCatalog
-            return (
-              <button
-                key={item.id}
-                onClick={() => navigateTo(item.id)}
-                className={`relative px-4 sm:px-3.5 py-2.5 sm:py-1.5 rounded-full text-xs font-medium inline-flex items-center gap-2 sm:gap-1.5 transition-colors z-10 shrink-0 ${
-                  active ? 'text-white' : 'text-[#A0A5B0] hover:text-zinc-200'
-                }`}
-              >
-                {active && (
-                  <motion.span
-                    layoutId="liquid-nav-pill"
-                    transition={SPRING_SNAPPY}
-                    className="absolute inset-0 rounded-full liquid-active-indicator -z-10"
-                  />
-                )}
-                {item.icon}
-                <span className={active ? 'inline' : 'hidden sm:inline'}>{item.label}</span>
-              </button>
-            )
-          })}
-        </nav>
+        <div className="pointer-events-auto flex items-center gap-2">
+          <nav
+            aria-label="Main navigation"
+            className="liquid-glass-pill backdrop-blur-2xl bg-white/[0.08] border border-white/[0.16] shadow-[0_14px_40px_rgba(0,0,0,0.55)] rounded-full p-1.5 flex items-center gap-1 max-w-full overflow-x-auto"
+          >
+            {navLinks.map((item) => {
+              const active = page === item.id && !selectedCatalog
+              return (
+                <button
+                  key={item.id}
+                  onClick={() => navigateTo(item.id)}
+                  title={item.label}
+                  aria-label={item.label}
+                  aria-current={active ? 'page' : undefined}
+                  className={`relative px-3.5 sm:px-3 py-2.5 sm:py-2 rounded-full text-xs font-medium inline-flex items-center gap-2 transition-all duration-200 z-10 shrink-0 active:scale-95 ${
+                    active ? 'text-[#08090A] font-semibold' : 'text-[#A0A5B0] hover:text-zinc-100'
+                  }`}
+                >
+                  {active && (
+                    <motion.span
+                      layoutId="liquid-nav-pill"
+                      transition={SPRING_SNAPPY}
+                      className="absolute inset-0 rounded-full bg-white shadow-[0_4px_16px_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,1)] -z-10"
+                    />
+                  )}
+                  {item.icon}
+                  {active && <span>{item.label}</span>}
+                </button>
+              )
+            })}
+          </nav>
+          <button
+            onClick={handleResumeLast}
+            disabled={!lastWatched}
+            title={lastWatched ? `Resume ${lastWatched.title}` : 'Nothing watched yet'}
+            aria-label="Resume last watched"
+            className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-[#FF3B30] hover:bg-[#ff5147] disabled:opacity-40 disabled:pointer-events-none text-white flex items-center justify-center shadow-[0_10px_28px_rgba(255,59,48,0.45)] transition-all active:scale-95 shrink-0"
+          >
+            <Play className="w-5 h-5 fill-current ml-0.5" />
+          </button>
+        </div>
       </header>
 
       {/* Main Content Area */}
@@ -1354,7 +1425,20 @@ export default function App() {
                             {item.formatted_progress}
                           </p>
                         </div>
-                        <span className="text-xs text-[#8A8F98] font-mono shrink-0">Open →</span>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleRemoveHistory(item)
+                            }}
+                            title="Remove from history"
+                            aria-label={`Remove ${item.title} from history`}
+                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
                     {historyItems.length === 0 && (
@@ -1426,11 +1510,11 @@ export default function App() {
                       >
                         <X className="w-4 h-4" />
                       </button>
-                    ) : (
+                    ) : !isAndroid ? (
                       <kbd className="font-mono text-[10px] px-2 py-1 rounded-[8px] bg-white/[0.06] text-[#8A8F98] border border-white/[0.08]">
                         ⌘K
                       </kbd>
-                    )}
+                    ) : null}
                   </div>
                 </LiquidGlass>
 
@@ -1462,6 +1546,13 @@ export default function App() {
                               }`}
                             >
                               <div className="flex items-center gap-3 min-w-0">
+                                {item.poster_url ? (
+                                  <img
+                                    src={item.poster_url}
+                                    alt=""
+                                    className="w-7 h-10 rounded-md object-cover shrink-0"
+                                  />
+                                ) : null}
                                 <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] shrink-0">
                                   {item.media_type}
                                 </span>
@@ -1554,6 +1645,7 @@ export default function App() {
                       { id: 'series', label: 'Series' },
                       { id: 'favorites', label: 'Favorites' },
                       { id: 'live', label: 'Live TV' },
+                      { id: 'history', label: 'History' },
                     ] as const
                   ).map((tab) => {
                     const active = browseFilter === tab.id
@@ -1579,7 +1671,71 @@ export default function App() {
                 </div>
               </div>
 
-              {browseFilter === 'live' ? (
+              {browseFilter === 'history' ? (
+                <LiquidGlass radius={26} bezelWidth={18} refract>
+                  <div className="divide-y divide-white/[0.06] max-h-[60vh] overflow-y-auto">
+                    {historyItems.map((item) => (
+                      <div
+                        key={`browse-hist-${item.subject_id}-${item.season}-${item.episode}`}
+                        onClick={() =>
+                          openDetail(
+                            {
+                              id: {
+                                provider: (item.provider as ProviderKind) || 'moviebox',
+                                value: item.subject_id,
+                              },
+                              title: item.title,
+                              media_type: item.stype === 2 ? 'series' : 'movie',
+                              year: item.release_year || null,
+                              poster_url: item.cover_url,
+                              season_count: null,
+                            },
+                            item.season,
+                            item.episode,
+                          )
+                        }
+                        className="p-4 flex items-center justify-between hover:bg-white/[0.04] cursor-pointer transition-colors"
+                      >
+                        <div className="min-w-0 pr-3">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-medium text-white truncate">
+                              {item.title}
+                            </span>
+                            {item.stype === 2 && item.season > 0 && (
+                              <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-white/[0.07] text-[#8A8F98] shrink-0">
+                                S{String(item.season).padStart(2, '0')}E
+                                {String(item.episode).padStart(2, '0')}
+                              </span>
+                            )}
+                          </div>
+                          <p className="font-mono text-[11px] text-[#8A8F98] mt-1">
+                            {item.formatted_progress}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-3 shrink-0">
+                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleRemoveHistory(item)
+                            }}
+                            title="Remove from history"
+                            aria-label={`Remove ${item.title} from history`}
+                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                    {historyItems.length === 0 && (
+                      <p className="text-xs text-[#8A8F98] text-center py-8">
+                        No watch history yet — anything you play shows up here.
+                      </p>
+                    )}
+                  </div>
+                </LiquidGlass>
+              ) : browseFilter === 'live' ? (
                 <div className="space-y-4">
                   <form onSubmit={handleAddM3u} className="flex gap-2">
                     <div className="flex-1">
@@ -1711,9 +1867,19 @@ export default function App() {
             >
               <div className="flex items-center justify-between">
                 <h2 className="text-lg font-medium tracking-tight text-white">Watch History</h2>
-                <span className="font-mono text-[11px] text-[#8A8F98]">
-                  {historyItems.length} entries
-                </span>
+                <div className="flex items-center gap-3">
+                  <span className="font-mono text-[11px] text-[#8A8F98]">
+                    {historyItems.length} entries
+                  </span>
+                  {historyItems.length > 0 && (
+                    <button
+                      onClick={handleClearHistory}
+                      className="text-[11px] font-medium text-rose-400 hover:text-rose-300 transition-colors"
+                    >
+                      Clear all
+                    </button>
+                  )}
+                </div>
               </div>
 
               <LiquidGlass radius={26} bezelWidth={18} refract>
@@ -1768,6 +1934,17 @@ export default function App() {
                           />
                         </div>
                         <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            handleRemoveHistory(item)
+                          }}
+                          title="Remove from history"
+                          aria-label={`Remove ${item.title} from history`}
+                          className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </motion.div>
                   ))}
@@ -1827,7 +2004,20 @@ export default function App() {
                             {item.formatted_progress}
                           </p>
                         </div>
-                        <span className="text-xs text-[#8A8F98] font-mono shrink-0">Open →</span>
+<div className="flex items-center gap-3 shrink-0">
+                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleRemoveHistory(item)
+                            }}
+                            title="Remove from history"
+                            aria-label={`Remove ${item.title} from history`}
+                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
                     {historyItems.length === 0 && (
@@ -1982,7 +2172,20 @@ export default function App() {
                             {item.formatted_progress}
                           </p>
                         </div>
-                        <span className="text-xs text-[#8A8F98] font-mono shrink-0">Open →</span>
+<div className="flex items-center gap-3 shrink-0">
+                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleRemoveHistory(item)
+                            }}
+                            title="Remove from history"
+                            aria-label={`Remove ${item.title} from history`}
+                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
                     {historyItems.length === 0 && (
@@ -2395,7 +2598,20 @@ export default function App() {
                             {item.formatted_progress}
                           </p>
                         </div>
-                        <span className="text-xs text-[#8A8F98] font-mono shrink-0">Open →</span>
+<div className="flex items-center gap-3 shrink-0">
+                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleRemoveHistory(item)
+                            }}
+                            title="Remove from history"
+                            aria-label={`Remove ${item.title} from history`}
+                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
                     {historyItems.length === 0 && (
@@ -2569,7 +2785,20 @@ export default function App() {
                             {item.formatted_progress}
                           </p>
                         </div>
-                        <span className="text-xs text-[#8A8F98] font-mono shrink-0">Open →</span>
+<div className="flex items-center gap-3 shrink-0">
+                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleRemoveHistory(item)
+                            }}
+                            title="Remove from history"
+                            aria-label={`Remove ${item.title} from history`}
+                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
                     {historyItems.length === 0 && (
@@ -2634,6 +2863,13 @@ export default function App() {
                       }`}
                     >
                       <div className="flex items-center gap-3 min-w-0">
+                        {item.poster_url ? (
+                          <img
+                            src={item.poster_url}
+                            alt=""
+                            className="w-7 h-10 rounded-md object-cover shrink-0"
+                          />
+                        ) : null}
                         <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-white/[0.06] text-[#8A8F98] shrink-0">
                           {item.media_type}
                         </span>
@@ -2644,7 +2880,18 @@ export default function App() {
                       </span>
                     </button>
                   ))}
+                  {!cmdSearching && cmdQuery.trim() && cmdResults.length === 0 && (
+                    <p className="text-xs text-[#8A8F98] text-center py-5">
+                      No results for &ldquo;{cmdQuery}&rdquo;
+                    </p>
+                  )}
                 </div>
+                {cmdResults.length > 0 && (
+                  <div className="px-3 pt-2 pb-1 mt-1 border-t border-white/[0.06] flex items-center justify-between text-[10px] font-mono text-[#8A8F98]">
+                    <span>{cmdResults.length} result{cmdResults.length === 1 ? '' : 's'}</span>
+                    <span>↑↓ Navigate · ↵ Open · Esc Close</span>
+                  </div>
+                )}
               </LiquidGlass>
 
               {/* Watch History embedded inside Settings for clean mobile access */}
@@ -2695,7 +2942,20 @@ export default function App() {
                             {item.formatted_progress}
                           </p>
                         </div>
-                        <span className="text-xs text-[#8A8F98] font-mono shrink-0">Open →</span>
+<div className="flex items-center gap-3 shrink-0">
+                          <span className="text-xs text-[#8A8F98] font-mono">Open →</span>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              handleRemoveHistory(item)
+                            }}
+                            title="Remove from history"
+                            aria-label={`Remove ${item.title} from history`}
+                            className="w-7 h-7 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
                     ))}
                     {historyItems.length === 0 && (

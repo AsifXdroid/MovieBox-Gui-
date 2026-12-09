@@ -7,6 +7,29 @@
     border-color: rgba(255, 255, 255, 0.08);
   }
 
+  /* Batch 3: smoother scrolling everywhere, with a calm fallback for
+     users who prefer reduced motion. */
+  html,
+  body,
+  main {
+    scroll-behavior: smooth;
+    overscroll-behavior-y: contain;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    html,
+    body,
+    main {
+      scroll-behavior: auto;
+    }
+    *,
+    *::before,
+    *::after {
+      animation-duration: 0.01ms !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
+
   ::-webkit-scrollbar {
     width: 6px;
     height: 6px;
@@ -116,6 +139,20 @@
     inset 0 1px 0 0 rgba(255, 255, 255, 0.28),
     inset 0 -1px 1px 0 rgba(0, 0, 0, 0.35);
   transform: translateZ(0);
+}
+
+.liquid-glass-pill {
+  transition:
+    background 0.25s ease,
+    box-shadow 0.25s ease;
+}
+
+.liquid-glass-pill:hover,
+.liquid-glass-pill:focus-within {
+  box-shadow:
+    0 14px 36px -8px rgba(0, 0, 0, 0.68),
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.42),
+    inset 0 -1px 1px 0 rgba(0, 0, 0, 0.35);
 }
 
 .liquid-glass-pill::before {

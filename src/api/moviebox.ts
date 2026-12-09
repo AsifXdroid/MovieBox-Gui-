@@ -374,6 +374,24 @@ export async function getHistory(): Promise<UiHistoryItem[]> {
   return invoke<UiHistoryItem[]>('get_history')
 }
 
+export async function removeHistoryItem(
+  provider: string,
+  subjectId: string,
+  season: number,
+  episode: number,
+): Promise<void> {
+  return invoke<void>('remove_history_item', {
+    provider,
+    subject_id: subjectId,
+    season,
+    episode,
+  })
+}
+
+export async function clearHistory(): Promise<void> {
+  return invoke<void>('clear_history')
+}
+
 export async function getFavorites(): Promise<FavoriteItem[]> {
   return invoke<FavoriteItem[]>('get_favorites')
 }
