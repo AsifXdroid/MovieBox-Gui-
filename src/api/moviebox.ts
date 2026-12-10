@@ -458,6 +458,11 @@ export async function openMagnet(magnetUri: string): Promise<string> {
   return invoke<string>('open_magnet', { magnetUri })
 }
 
+// Bug 4: open an https link outside the app (e.g. a Play Store page).
+export async function openExternalUrl(url: string): Promise<void> {
+  return invoke<void>('open_external_url', { url })
+}
+
 export async function startDownload(req: {
   provider: string
   title: string

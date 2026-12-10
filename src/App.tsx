@@ -26,6 +26,7 @@ import {
   X,
   Check,
   ArrowUpRight,
+  ChevronDown,
   ChevronRight,
 } from 'lucide-react'
 import {
@@ -55,6 +56,7 @@ import {
   getProviderBrowseCatalog,
   getProviderPin,
   installAddonPreset,
+  openExternalUrl,
   openMagnet,
   removeAddon,
   removeHistoryItem,
@@ -231,6 +233,14 @@ export default function App() {
 
   const [page, setPage] = useState<Page>('home')
   const [browseFilter, setBrowseFilter] = useState<BrowseFilter>('all')
+  // Browse search (design change): a magnifier icon that expands into a
+  // bar on tap or swipe-down; it filters the loaded catalog locally, so
+  // opening it never fires a network request.
+  const [browseSearchOpen, setBrowseSearchOpen] = useState(false)
+  const [browseQuery, setBrowseQuery] = useState('')
+  // Browse filters are folded into one tap-to-expand control.
+  const [browseFilterOpen, setBrowseFilterOpen] = useState(false)
+  const browseTouchStartY = useRef<number | null>(null)
   const [provider, setProvider] = useState<ProviderKind>('moviebox')
 
   // Catalog & Search
@@ -244,10 +254,6 @@ export default function App() {
   // Honest empty-state message for providers with no browsable catalog
   // (e.g. Dramachi) — shown in place of the blank list, never a silent [].
   const [browseNotice, setBrowseNotice] = useState<string | null>(null)
-  // Home discovery row: the active provider's browse catalog, first page.
-  // '' in homeFeaturedFor means "not loaded for this provider yet".
-  const [homeFeatured, setHomeFeatured] = useState<CatalogItem[]>([])
-  const [homeFeaturedFor, setHomeFeaturedFor] = useState('')
   const [homeQuery, setHomeQuery] = useState('')
   const [homeResults, setHomeResults] = useState<CatalogItem[]>([])
   const [homeSearching, setHomeSearching] = useState(false)
@@ -356,6 +362,11 @@ export default function App() {
   // The key is held only in this input while the user types it; it is sent
   // once to set_addon_debrid and never stored, logged or toasted.
   const [debridKey, setDebridKey] = useState('')
+  // Bug 3: the debrid form stays collapsed until the user asks for it —
+  // the key is optional and paid, so it never pops open on its own.
+  const [debridOpen, setDebridOpen] = useState(false)
+  // Bug 4: shown when a magnet has nowhere to go (no torrent app).
+  const [magnetNoApp, setMagnetNoApp] = useState(false)
   // Episode currently playing, for progress saves on Android.
   const androidTrackRef = useRef<{
     provider: string
@@ -392,6 +403,13 @@ export default function App() {
       return null
     }
   })
+
+  // Bug 5b: Android system Back trap — one dummy history entry while a
+  // layer (search / detail / drawer) is open — plus the previous keyboard
+  // state for the collapse-on-keyboard-close effect.
+  const backTrapRef = useRef(false)
+  const programmaticBackRef = useRef(false)
+  const prevKeyboardOpenRef = useRef(false)
 
   const toastTimerRef = useRef<number | null>(null)
   const showToast = (msg: string) => {
@@ -531,6 +549,19 @@ export default function App() {
       window.visualViewport?.removeEventListener('scroll', syncViewport)
     }
   }, [isAndroid])
+
+  // Bug 5a: on Android, pressing Back only hides the keyboard — the input
+  // never blurs, so the Home search stayed stretched over an empty screen.
+  // When the keyboard closes with an empty query, collapse the search.
+  useEffect(() => {
+    if (prevKeyboardOpenRef.current && !keyboardOpen) {
+      if (!homeQuery.trim() && homeFocused) {
+        homeInputRef.current?.blur()
+        setHomeFocused(false)
+      }
+    }
+    prevKeyboardOpenRef.current = keyboardOpen
+  }, [keyboardOpen, homeQuery, homeFocused])
 
   // Initial load of settings, favorites, history
   useEffect(() => {
@@ -780,35 +811,8 @@ export default function App() {
       .finally(() => setBrowseLoadingMore(false))
   }
 
-  // Home discovery row: the active provider's browse catalog, first page
-  // only, loaded once per provider. Dramachi has no browsable catalog, so
-  // the row simply stays hidden there — no error, no empty row.
-  useEffect(() => {
-    if (page !== 'home' || homeFeaturedFor === provider) return
-    if (!inTauri) {
-      setHomeFeatured(mockToCatalog().slice(0, 12))
-      setHomeFeaturedFor(provider)
-      return
-    }
-    let cancelled = false
-    const load =
-      provider === 'moviebox'
-        ? getHomepageCatalog('2', 1)
-        : getProviderBrowseCatalog(provider)
-    load
-      .then((items) => {
-        if (!cancelled) setHomeFeatured(items.slice(0, 12))
-      })
-      .catch(() => {
-        if (!cancelled) setHomeFeatured([])
-      })
-      .finally(() => {
-        if (!cancelled) setHomeFeaturedFor(provider)
-      })
-    return () => {
-      cancelled = true
-    }
-  }, [page, provider, inTauri, homeFeaturedFor])
+  // Design change: no Featured rows on Home — the row and its fetch are
+  // gone, so Home is just the logo, the search bar and Continue Watching.
 
   // Load page-specific live data
   useEffect(() => {
@@ -1278,6 +1282,17 @@ export default function App() {
     return undefined
   }
 
+  // Bug 4: open a magnet in a torrent app; when none is installed, show
+  // the install dialog (one-tap free LibreTorrent) instead of a bare toast.
+  const handleOpenMagnet = async (magnet: string) => {
+    try {
+      showToast(await openMagnet(magnet))
+    } catch (e) {
+      if (String(e).includes('No torrent app installed')) setMagnetNoApp(true)
+      else showToast(String(e))
+    }
+  }
+
   const handlePlay = async (releaseOverride?: Release | null, allowPreview = false) => {
     if (launchingPlayerRef.current || detailsLoading) return
     let rel = releaseOverride ?? selectedRelease
@@ -1333,12 +1348,7 @@ export default function App() {
       // backend reports it and the toast tells the user the two options
       // (install a torrent app, or add a debrid key in Settings).
       if (isTorrentRelease(rel)) {
-        try {
-          const magnet = rel.mirrors[0]?.resolver_url ?? ''
-          showToast(await openMagnet(magnet))
-        } catch (e) {
-          showToast(String(e))
-        }
+        await handleOpenMagnet(rel.mirrors[0]?.resolver_url ?? '')
         return
       }
       // Preview-only title: never silently auto-play the 15-min preview.
@@ -1465,7 +1475,9 @@ export default function App() {
         try {
           showToast(await openMagnet(nextRel.mirrors[0]?.resolver_url ?? ''))
         } catch (e) {
-          if (detailSeq === detailSeqRef.current) showToast(String(e))
+          if (detailSeq !== detailSeqRef.current) return
+          if (String(e).includes('No torrent app installed')) setMagnetNoApp(true)
+          else showToast(String(e))
         }
         return
       }
@@ -1831,29 +1843,48 @@ export default function App() {
       if (e.key === 'Escape') {
         if (drawerOpen) setDrawerOpen(false)
         else if (selectedCatalog) closeDetail()
+        else if (
+          page === 'home' &&
+          (isAndroid || isMobileViewport) &&
+          (homeFocused || keyboardOpen || Boolean(homeQuery.trim()))
+        ) {
+          // Same condition as mobileSearchActive (declared below).
+          homeInputRef.current?.blur()
+          setHomeFocused(false)
+          setHomeQuery('')
+        }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog])
+  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, page, isMobileViewport, homeFocused, keyboardOpen, homeQuery])
 
   const filteredBrowseItems = useMemo(() => {
+    // Browse search filters the already-loaded catalog locally — typing
+    // never fires a network request.
+    const q = browseQuery.trim().toLowerCase()
+    const byQuery = (items: CatalogItem[]) =>
+      q ? items.filter((i) => i.title.toLowerCase().includes(q)) : items
     if (browseFilter === 'favorites') {
-      return favorites.map((f) => ({
-        id: { provider: (f.provider as ProviderKind) || 'moviebox', value: f.subject_id },
-        title: f.title,
-        media_type: f.stype === 2 ? ('series' as const) : ('movie' as const),
-        year: f.release_year || null,
-        poster_url: f.cover_url,
-        season_count: null,
-      }))
+      return byQuery(
+        favorites.map((f) => ({
+          id: { provider: (f.provider as ProviderKind) || 'moviebox', value: f.subject_id },
+          title: f.title,
+          media_type: f.stype === 2 ? ('series' as const) : ('movie' as const),
+          year: f.release_year || null,
+          poster_url: f.cover_url,
+          season_count: null,
+        })),
+      )
     }
-    return browseItems.filter((item) => {
-      if (browseFilter === 'movie') return item.media_type === 'movie'
-      if (browseFilter === 'series') return item.media_type === 'series'
-      return true
-    })
-  }, [browseItems, browseFilter, favorites])
+    return byQuery(
+      browseItems.filter((item) => {
+        if (browseFilter === 'movie') return item.media_type === 'movie'
+        if (browseFilter === 'series') return item.media_type === 'series'
+        return true
+      }),
+    )
+  }, [browseItems, browseFilter, favorites, browseQuery])
 
   const isFavorited = Boolean(
     selectedCatalog &&
@@ -1894,6 +1925,47 @@ export default function App() {
     mobileSearchActive && typeof window !== 'undefined'
       ? Math.max(160, (visualViewportHeight ?? window.innerHeight) - 112)
       : undefined
+
+  // Bug 5b: Android system Back should collapse the topmost open layer
+  // (Home search / detail / drawer) instead of dropping out of the app.
+  // While a layer is open we park one dummy history entry; a back press
+  // pops it (popstate) and we collapse the layer instead of exiting.
+  // (Lives here because it reads mobileSearchActive, declared above.)
+  useEffect(() => {
+    const trapped = drawerOpen || !!selectedCatalog || mobileSearchActive
+    if (trapped && !backTrapRef.current) {
+      window.history.pushState({ movieboxTrap: true }, '')
+      backTrapRef.current = true
+    } else if (!trapped && backTrapRef.current) {
+      backTrapRef.current = false
+      programmaticBackRef.current = true
+      window.history.back()
+    }
+  }, [drawerOpen, selectedCatalog, mobileSearchActive])
+
+  useEffect(() => {
+    const onPopState = () => {
+      if (programmaticBackRef.current) {
+        programmaticBackRef.current = false
+        backTrapRef.current = false
+        return
+      }
+      if (!backTrapRef.current) return
+      backTrapRef.current = false
+      // Collapse the topmost layer; the effect above re-arms the trap if
+      // another layer is still open after this one closes.
+      if (drawerOpen) setDrawerOpen(false)
+      else if (selectedCatalog) closeDetail()
+      else if (mobileSearchActive) {
+        homeInputRef.current?.blur()
+        setHomeFocused(false)
+        setHomeQuery('')
+      }
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [drawerOpen, selectedCatalog, mobileSearchActive])
+
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
 
@@ -2631,30 +2703,6 @@ export default function App() {
                 )}
               </AnimatePresence>
 
-              <AnimatePresence>
-                {!homeQuery.trim() && !mobileSearchActive && homeFeatured.length > 0 && (
-                  <motion.div
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 6 }}
-                    transition={SPRING_SNAPPY}
-                    className="w-full mt-8"
-                  >
-                    <DiscoveryRow
-                      title={
-                        provider === 'moviebox'
-                          ? 'Featured on MovieBox'
-                          : provider === 'fourkhdhub'
-                            ? 'Latest on 4KHDHub'
-                            : `Top on ${providerLabel(provider)}`
-                      }
-                      items={homeFeatured}
-                      onOpen={openDetail}
-                      onSeeAll={() => navigateTo('browse')}
-                    />
-                  </motion.div>
-                )}
-              </AnimatePresence>
             </motion.div>
           ) : page === 'browse' ? (
             /* Browse Page */
@@ -2662,46 +2710,139 @@ export default function App() {
               key="browse"
               {...PAGE_TRANSITION}
               className="max-w-6xl mx-auto pt-8 space-y-6"
+              onTouchStart={(e) => {
+                browseTouchStartY.current = e.touches[0]?.clientY ?? null
+              }}
+              onTouchEnd={(e) => {
+                // Swipe down at the top of the page opens the search bar —
+                // the swipe only opens the bar, it never fires a search.
+                const startY = browseTouchStartY.current
+                browseTouchStartY.current = null
+                if (startY === null || browseSearchOpen) return
+                const dy = (e.changedTouches[0]?.clientY ?? startY) - startY
+                const mainEl = document.querySelector('main')
+                if (dy > 60 && (!mainEl || mainEl.scrollTop <= 0)) {
+                  setBrowseSearchOpen(true)
+                }
+              }}
             >
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <h2 className="text-lg font-medium tracking-tight text-white">Browse</h2>
-                  {browseLoading && <Loader2 className="w-4 h-4 text-[#8A8F98] animate-spin" />}
-                </div>
+              {/* Design change: no top bar — a search icon and a folded
+                  filter control. The search is a magnifier icon, not a bar;
+                  tap it (or swipe down) to expand the bar. Favorites left
+                  Browse and will live in the Settings redesign instead. */}
+              <div className="flex items-center justify-between gap-3">
+                <button
+                  onClick={() => setBrowseSearchOpen((v) => !v)}
+                  aria-label="Search browse"
+                  className={`w-9 h-9 rounded-full flex items-center justify-center transition-colors shrink-0 ${
+                    browseSearchOpen
+                      ? 'bg-white text-[#08090A]'
+                      : 'liquid-glass-pill text-[#8A8F98] hover:text-white'
+                  }`}
+                >
+                  <Search className="w-4 h-4" />
+                </button>
 
-                <div className="liquid-glass-pill rounded-full p-1 flex items-center gap-1 max-w-full overflow-x-auto">
-                  {(
-                    [
-                      { id: 'all', label: 'All' },
-                      { id: 'movie', label: 'Movies' },
-                      { id: 'series', label: 'Series' },
-                      { id: 'favorites', label: 'Favorites' },
-                      { id: 'live', label: 'Live TV' },
-                      { id: 'history', label: 'History' },
-                    ] as const
-                  ).map((tab) => {
-                    const active = browseFilter === tab.id
-                    return (
-                      <button
-                        key={tab.id}
-                        onClick={() => setBrowseFilter(tab.id)}
-                        className={`relative px-3 sm:px-3.5 py-1 rounded-full text-xs transition-colors z-10 shrink-0 ${
-                          active ? 'text-white' : 'text-[#8A8F98] hover:text-white'
-                        }`}
-                      >
-                        {active && (
-                          <motion.span
-                            layoutId="browse-filter-pill"
-                            transition={SPRING_SNAPPY}
-                            className="absolute inset-0 rounded-full liquid-active-indicator -z-10"
-                          />
-                        )}
-                        {tab.label}
-                      </button>
-                    )
-                  })}
-                </div>
+                <button
+                  onClick={() => setBrowseFilterOpen((v) => !v)}
+                  className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-white inline-flex items-center gap-1.5"
+                >
+                  <span>
+                    {browseFilter === 'movie'
+                      ? 'Movies'
+                      : browseFilter === 'series'
+                        ? 'Series'
+                        : browseFilter === 'live'
+                          ? 'Live TV'
+                          : browseFilter === 'history'
+                            ? 'History'
+                            : 'All'}
+                  </span>
+                  <ChevronDown
+                    className={`w-3.5 h-3.5 transition-transform ${browseFilterOpen ? 'rotate-180' : ''}`}
+                  />
+                </button>
               </div>
+
+              <AnimatePresence>
+                {browseSearchOpen && (
+                  <motion.div
+                    initial={{ opacity: 0, y: -6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -6 }}
+                    transition={{ duration: 0.16, ease: 'easeOut' }}
+                  >
+                    <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} className="shrink-0">
+                      <div className="px-4 h-12 flex items-center gap-3">
+                        <Search className="w-4 h-4 text-[#8A8F98] shrink-0" />
+                        <input
+                          value={browseQuery}
+                          onChange={(e) => {
+                            const v = e.target.value
+                            setBrowseQuery(v)
+                            // Searching always searches the catalog, not
+                            // History / Live TV.
+                            if (v && (browseFilter === 'history' || browseFilter === 'live')) {
+                              setBrowseFilter('all')
+                            }
+                          }}
+                          placeholder="Search this catalog..."
+                          className="flex-1 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
+                        />
+                        <button
+                          onClick={() => {
+                            setBrowseQuery('')
+                            setBrowseSearchOpen(false)
+                          }}
+                          aria-label="Close search"
+                          className="text-[#8A8F98] hover:text-white transition-colors"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </LiquidGlass>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              <AnimatePresence>
+                {browseFilterOpen && (
+                  <motion.div
+                    initial={{ opacity: 0, y: -6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: -6 }}
+                    transition={{ duration: 0.16, ease: 'easeOut' }}
+                    className="flex flex-wrap gap-2"
+                  >
+                    {(
+                      [
+                        { id: 'all', label: 'All' },
+                        { id: 'movie', label: 'Movies' },
+                        { id: 'series', label: 'Series' },
+                        { id: 'live', label: 'Live TV' },
+                      ] as const
+                    ).map((tab) => {
+                      const active = browseFilter === tab.id
+                      return (
+                        <button
+                          key={tab.id}
+                          onClick={() => {
+                            setBrowseFilter(tab.id)
+                            setBrowseFilterOpen(false)
+                          }}
+                          className={`relative px-4 py-1.5 rounded-full text-xs transition-colors z-10 ${
+                            active
+                              ? 'bg-white text-[#08090A] font-medium'
+                              : 'liquid-glass-pill text-[#8A8F98] hover:text-white'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      )
+                    })}
+                  </motion.div>
+                )}
+              </AnimatePresence>
 
               {browseFilter === 'history' ? (
                 <div className="space-y-3">
@@ -2835,15 +2976,31 @@ export default function App() {
                     </div>
                   </LiquidGlass>
                 </div>
-              ) : filteredBrowseItems.length === 0 && !browseLoading ? (
+              ) : browseLoading ? (
+              /* Bug 6: a real loading state — skeleton cards + text, so the
+                 page never sits blank while the catalog loads. */
+              <div className="space-y-4">
+                <p className="text-xs text-[#8A8F98]">Loading…</p>
+                <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
+                  {Array.from({ length: 10 }).map((_, i) => (
+                    <div
+                      key={i}
+                      className="aspect-[2/3] rounded-[22px] bg-white/[0.06] animate-pulse"
+                    />
+                  ))}
+                </div>
+              </div>
+              ) : filteredBrowseItems.length === 0 ? (
               <LiquidGlass radius={26} bezelWidth={18} refract>
                 <p className="text-xs text-[#8A8F98] text-center py-10 px-4">
-                  {browseFilter === 'favorites'
-                    ? 'No favorites yet.'
-                    : browseNotice ??
-                      (provider !== 'moviebox'
-                        ? `Browse catalog is only available for MovieBox. Use Home Search or switch provider to MovieBox.`
-                        : 'No catalog items available.')}
+                  {browseQuery.trim()
+                    ? `No results for “${browseQuery.trim()}”.`
+                    : browseFilter === 'favorites'
+                      ? 'No favorites yet.'
+                      : browseNotice ??
+                        (provider !== 'moviebox'
+                          ? `Browse catalog is only available for MovieBox. Use Home Search or switch provider to MovieBox.`
+                          : 'No catalog items available.')}
                 </p>
               </LiquidGlass>
               ) : (
@@ -2904,6 +3061,22 @@ export default function App() {
                 )}
               </>
               )}
+
+              {/* Floating History button, bottom-right inside Browse. */}
+              <button
+                onClick={() =>
+                  setBrowseFilter(browseFilter === 'history' ? 'all' : 'history')
+                }
+                aria-label="Watch history"
+                title="Watch history"
+                className={`fixed bottom-24 right-4 z-40 w-11 h-11 rounded-full flex items-center justify-center shadow-2xl transition-colors ${
+                  browseFilter === 'history'
+                    ? 'bg-white text-[#08090A]'
+                    : 'liquid-glass-pill text-white'
+                }`}
+              >
+                <Clock className="w-5 h-5" />
+              </button>
             </motion.div>
           ) : page === 'history' ? (
             /* History Page */
@@ -3207,7 +3380,6 @@ export default function App() {
                     <h2 className="text-lg font-medium tracking-tight text-white">
                       Downloaded Library
                     </h2>
-                    <p className="font-mono text-[11px] text-[#8A8F98] mt-0.5">{downloadDir}</p>
                   </div>
 
                   <div className="liquid-glass-pill rounded-full p-1 flex items-center gap-1">
@@ -3329,7 +3501,7 @@ export default function App() {
                 ) : (
                   <LiquidGlass radius={26} bezelWidth={18} className="p-10 text-center" refract>
                     <p className="text-xs text-[#8A8F98]">
-                      No downloaded movies or series found in {downloadDir} yet.
+                      No downloaded movies or series yet.
                     </p>
                   </LiquidGlass>
                 )}
@@ -3496,6 +3668,20 @@ export default function App() {
                         </div>
                       </div>
                     </div>
+
+                    {/* Bug 7: the download path lives here only — never on
+                        the Downloads page, where nobody needs to see it. */}
+                    <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-medium text-white">Download location</p>
+                        <p className="text-[11px] text-[#8A8F98]">
+                          Where downloaded movies and series are saved on this device
+                        </p>
+                      </div>
+                      <p className="font-mono text-[11px] text-[#8A8F98] break-all">
+                        {downloadDir}
+                      </p>
+                    </div>
                   </div>
                 </LiquidGlass>
               </div>
@@ -3550,61 +3736,94 @@ export default function App() {
                           )}
                         </div>
                       ))}
-                      {/* Debrid key — Torrentio only. With a valid key Torrentio
-                          returns HTTP links and its streams play in-app. */}
+                      {/* Debrid key — Torrentio only, collapsed by default.
+                          The key is optional and paid, so the form never pops
+                          open on its own (bug 3 — and installing Torrentio no
+                          longer makes the page jump, bug 2). A saved key still
+                          shows as a compact status line. */}
                       {addons
                         .filter((a) => a.manifest_url.toLowerCase().includes('torrentio'))
-                        .map((addon) => (
-                          <div key={`debrid-${addon.manifest_url}`} className="space-y-2 pt-1">
-                            <p className="text-xs font-medium text-white">
-                              Debrid key for {addon.name} (optional)
-                            </p>
-                            <div className="flex flex-wrap items-center gap-2">
-                              <select
-                                value={debridProvider}
-                                onChange={(e) => setDebridProvider(e.target.value)}
-                                className="h-8 px-2 rounded-full bg-black/30 border border-white/[0.08] text-xs text-white"
-                              >
-                                {DEBRID_PROVIDERS.map((p) => (
-                                  <option key={p.id} value={p.id}>
-                                    {p.label}
-                                  </option>
-                                ))}
-                              </select>
-                              <input
-                                type="password"
-                                value={debridKey}
-                                onChange={(e) => setDebridKey(e.target.value)}
-                                placeholder={
-                                  addon.debrid_provider
-                                    ? 'Key saved — enter a new key to replace it'
-                                    : 'Paste your debrid API key'
-                                }
-                                autoComplete="off"
-                                className="h-8 flex-1 min-w-[160px] px-3 rounded-full bg-black/30 border border-white/[0.08] text-xs text-white placeholder:text-[#8A8F98] outline-none"
-                              />
+                        .map((addon) =>
+                          addon.debrid_provider ? (
+                            <div
+                              key={`debrid-${addon.manifest_url}`}
+                              className="flex items-center justify-between gap-3 pt-1"
+                            >
+                              <p className="text-xs text-white">
+                                {addon.debrid_provider} key saved
+                              </p>
                               <button
-                                onClick={() => void handleSaveDebrid(addon)}
-                                disabled={debridKey.trim().length === 0}
-                                className="h-8 px-4 rounded-full bg-white text-[#08090A] text-xs font-medium disabled:opacity-40 transition-colors"
+                                onClick={() => void handleClearDebrid(addon)}
+                                className="h-8 px-3 rounded-full border border-white/[0.08] text-xs text-[#8A8F98] hover:text-white transition-colors shrink-0"
                               >
-                                Save key
+                                Remove key
                               </button>
-                              {addon.debrid_provider && (
-                                <button
-                                  onClick={() => void handleClearDebrid(addon)}
-                                  className="h-8 px-3 rounded-full border border-white/[0.08] text-xs text-[#8A8F98] hover:text-white transition-colors"
-                                >
-                                  Remove key
-                                </button>
-                              )}
                             </div>
-                            <p className="text-[11px] text-[#8A8F98]">
-                              The key is stored on this device only, inside the addon&apos;s
-                              manifest URL. Free, keyless Torrentio keeps working without it.
-                            </p>
-                          </div>
-                        ))}
+                          ) : debridOpen ? (
+                            <div key={`debrid-${addon.manifest_url}`} className="space-y-2 pt-1">
+                              <div className="flex items-center justify-between gap-3">
+                                <p className="text-xs font-medium text-white">
+                                  Debrid key for {addon.name} (optional)
+                                </p>
+                                <button
+                                  onClick={() => setDebridOpen(false)}
+                                  className="text-[11px] text-[#8A8F98] hover:text-white transition-colors"
+                                >
+                                  Hide
+                                </button>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <select
+                                  value={debridProvider}
+                                  onChange={(e) => setDebridProvider(e.target.value)}
+                                  className="h-8 px-2 rounded-full bg-black/30 border border-white/[0.08] text-xs text-white"
+                                >
+                                  {DEBRID_PROVIDERS.map((p) => (
+                                    <option key={p.id} value={p.id}>
+                                      {p.label}
+                                    </option>
+                                  ))}
+                                </select>
+                                <input
+                                  type="password"
+                                  value={debridKey}
+                                  onChange={(e) => setDebridKey(e.target.value)}
+                                  placeholder="Paste your debrid API key"
+                                  autoComplete="off"
+                                  className="h-8 flex-1 min-w-[160px] px-3 rounded-full bg-black/30 border border-white/[0.08] text-xs text-white placeholder:text-[#8A8F98] outline-none"
+                                />
+                                <button
+                                  onClick={() => void handleSaveDebrid(addon)}
+                                  disabled={debridKey.trim().length === 0}
+                                  className="h-8 px-4 rounded-full bg-white text-[#08090A] text-xs font-medium disabled:opacity-40 transition-colors"
+                                >
+                                  Save key
+                                </button>
+                              </div>
+                              <p className="text-[11px] text-[#8A8F98]">
+                                RealDebrid is a paid service — you don&apos;t need it.
+                                The key is stored on this device only, inside the
+                                addon&apos;s manifest URL. Free, keyless Torrentio keeps
+                                working without it.
+                              </p>
+                            </div>
+                          ) : (
+                            <div
+                              key={`debrid-${addon.manifest_url}`}
+                              className="flex items-center justify-between gap-3 pt-1"
+                            >
+                              <p className="text-[11px] text-[#8A8F98]">
+                                Debrid key (optional) — paid, you don&apos;t need it.
+                              </p>
+                              <button
+                                onClick={() => setDebridOpen(true)}
+                                className="h-8 px-3 rounded-full border border-white/[0.08] text-xs text-[#8A8F98] hover:text-white transition-colors shrink-0"
+                              >
+                                Add key
+                              </button>
+                            </div>
+                          ),
+                        )}
                     </div>
                     <div className="p-4 space-y-2.5">
                       <p className="text-xs font-medium text-white">Add a stream addon</p>
@@ -4065,6 +4284,68 @@ export default function App() {
             <div className="liquid-glass-pill rounded-full px-4 py-2.5 text-xs text-white">
               {toast}
             </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Bug 4: no torrent app — one-tap install instead of a dead end. */}
+      <AnimatePresence>
+        {magnetNoApp && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 px-4 pb-8"
+            onClick={() => setMagnetNoApp(false)}
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 16, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 12, scale: 0.97 }}
+              transition={SPRING_SNAPPY}
+              className="w-full max-w-sm rounded-[22px] bg-[#141518] border border-white/[0.1] p-5 space-y-3 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <p className="text-sm font-medium text-white">No torrent app installed</p>
+              <p className="text-xs text-[#8A8F98] leading-relaxed">
+                Torrent streams need a torrent app on this phone. LibreTorrent is
+                free with no ads — one tap installs it from Google Play. Or add a
+                debrid key and play inside MovieBox instead.
+              </p>
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  onClick={async () => {
+                    setMagnetNoApp(false)
+                    try {
+                      await openExternalUrl(
+                        'https://play.google.com/store/apps/details?id=org.proniny.libretorrent',
+                      )
+                    } catch (e) {
+                      showToast(String(e))
+                    }
+                  }}
+                  className="h-10 rounded-full bg-white text-[#08090A] text-xs font-medium"
+                >
+                  Get LibreTorrent (free)
+                </button>
+                <button
+                  onClick={() => {
+                    setMagnetNoApp(false)
+                    setPage('settings')
+                  }}
+                  className="h-10 rounded-full border border-white/[0.12] text-xs text-white"
+                >
+                  Add a debrid key instead
+                </button>
+                <button
+                  onClick={() => setMagnetNoApp(false)}
+                  className="h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
+                >
+                  Not now
+                </button>
+              </div>
+            </motion.div>
           </motion.div>
         )}
       </AnimatePresence>

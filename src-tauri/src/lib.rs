@@ -822,6 +822,32 @@ async fn open_magnet(
     }
 }
 
+// Bug 4: open an https link outside the app (e.g. the Play Store page for
+// a torrent app). Android goes through the PlayerPlugin intent — the `open`
+// crate would try xdg-open, which does not exist on Android.
+#[tauri::command]
+async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    let url = url.trim().to_string();
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("Only http(s) links can be opened".to_string());
+    }
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+        let payload = serde_json::json!({ "url": url });
+        handle
+            .0
+            .run_mobile_plugin("openUrl", payload)
+            .map_err(|e| format!("Could not open link: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        moviebox_tui::net::open_external_url(&url).map_err(|e| format!("Could not open link: {e}"))
+    }
+}
+
 #[tauri::command]
 async fn play_media(
     app: tauri::AppHandle,
@@ -2406,6 +2432,7 @@ pub fn run() {
             set_addon_debrid,
             remove_addon,
             open_magnet,
+            open_external_url,
             save_watch_progress,
             start_download,
             pause_download,

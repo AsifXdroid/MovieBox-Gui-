@@ -47,6 +47,11 @@ class OpenMagnetArgs {
   var magnetUri: String = ""
 }
 
+@InvokeArg
+class OpenUrlArgs {
+  var url: String = ""
+}
+
 @TauriPlugin
 class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
 
@@ -260,6 +265,32 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.resolve(res)
     } catch (e: Exception) {
       invoke.reject("Failed to open magnet link: ${e.message}")
+    }
+  }
+
+  // Bug 4: open an https link outside the app (e.g. the Play Store page
+  // for a free torrent app). Android resolves it to the Play Store app
+  // when installed, otherwise to the browser.
+  @Command
+  fun openUrl(invoke: Invoke) {
+    val args = invoke.parseArgs(OpenUrlArgs::class.java)
+    val url = args.url.trim()
+    if (url.isEmpty() || !(url.startsWith("https://") || url.startsWith("http://"))) {
+      invoke.reject("Only http(s) links can be opened")
+      return
+    }
+    try {
+      val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      if (viewIntent.resolveActivity(activity.packageManager) == null) {
+        invoke.reject("No app can open this link")
+        return
+      }
+      activity.startActivity(viewIntent)
+      invoke.resolve()
+    } catch (e: Exception) {
+      invoke.reject("Failed to open link: ${e.message}")
     }
   }
 }
