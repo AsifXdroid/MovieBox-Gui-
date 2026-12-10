@@ -64,6 +64,11 @@ pub async fn aggregate_streams(
                             releases.push(rel);
                         }
                     }
+                    // "Blocked" now means only this: the addon returned
+                    // streams but NONE survived — i.e. no HTTP url and no
+                    // infoHash. Magnet streams are kept as Releases (Chunk
+                    // 3), so a torrent-only addon is no longer reported
+                    // blocked just for being torrent-only.
                     if !items.is_empty() && releases.is_empty() {
                         (releases, Some(addon_name))
                     } else {
@@ -156,8 +161,11 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    // Chunk 3: a torrent-only addon is no longer "blocked" — its infoHash
+    // streams are kept as magnet Releases. Only an addon whose streams
+    // have NEITHER an HTTP url NOR an infoHash is reported blocked.
     #[tokio::test]
-    async fn test_aggregate_streams_merges_deduplicates_sorts_and_reports_blocked_torrents() {
+    async fn test_aggregate_streams_merges_deduplicates_and_keeps_magnet_releases() {
         let listener1 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr1 = listener1.local_addr().unwrap();
         tokio::spawn(async move {
@@ -225,10 +233,17 @@ mod tests {
         let client = AddonClient::new();
         let (releases, blocked) =
             aggregate_streams(&client, &addons, "tt1234567", 0, 0, false).await;
-        assert_eq!(blocked, vec!["P2P Addon".to_string()]);
-        assert_eq!(releases.len(), 2);
+        assert!(blocked.is_empty(), "magnet streams are kept, not blocked");
+        assert_eq!(releases.len(), 3);
         assert_eq!(releases[0].quality.as_deref(), Some("2160p"));
         assert_eq!(releases[1].quality.as_deref(), Some("720p"));
+        let magnet = releases
+            .iter()
+            .find(|r| r.is_torrent())
+            .expect("torrent-only addon kept as a magnet release");
+        assert!(magnet
+            .direct_url()
+            .is_some_and(|u| u.starts_with("magnet:?xt=urn:btih:")));
     }
 
     #[test]

@@ -9,6 +9,16 @@
          for this app — see PlayerPlugin.installUpdate. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- Torrent magnets (Chunk 3): lets resolveActivity() see apps that
+         handle magnet: links on Android 11+, so openMagnet can tell "no
+         torrent app installed" from "app found". -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="magnet" />
+        </intent>
+    </queries>
+
     <!-- AndroidTV support -->
     <uses-feature android:name="android.software.leanback" android:required="false" />
 

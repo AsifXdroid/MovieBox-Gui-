@@ -15,6 +15,11 @@ use moviebox_tui::download::{self, safe_file_stem};
 use moviebox_tui::favorites::{FavoriteItem, FavoritesManager};
 use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
 use moviebox_tui::player::{self, PlayerKind};
+use moviebox_tui::providers::addons::client::AddonClient;
+use moviebox_tui::providers::addons::models::{
+    addon_preset, build_debrid_manifest_url, debrid_provider_of, strip_debrid_segment,
+    InstalledAddon,
+};
 use moviebox_tui::providers::models::{
     CatalogItem, MediaDetails, ProviderKind, Release, ResolutionIntent, SubtitleOption,
 };
@@ -325,6 +330,176 @@ async fn get_episode_streams(
     })
 }
 
+// --- Chunk 3: Stremio addon presets, debrid keys, magnet intents ---------
+// There is no in-app addon installer beyond this: addons used to be
+// hand-edited into addons_config.json. These commands are the installer.
+// The debrid key lives ONLY inside the manifest URL in addons_config.json:
+// it is never logged, never toasted, and never sent to the frontend —
+// UiAddon carries only the provider segment (e.g. "realdebid"), never the
+// key itself.
+
+#[derive(Clone, Serialize)]
+pub struct UiAddon {
+    pub manifest_url: String,
+    pub name: String,
+    pub version: Option<String>,
+    pub description: Option<String>,
+    pub enabled: bool,
+    pub provides_stream: bool,
+    pub provides_catalog: bool,
+    pub provides_meta: bool,
+    /// Debrid provider embedded in the manifest URL, if any. Key never included.
+    pub debrid_provider: Option<String>,
+    pub is_core: bool,
+}
+
+fn ui_addon(addon: &InstalledAddon) -> UiAddon {
+    UiAddon {
+        manifest_url: addon.manifest_url.clone(),
+        name: addon.name.clone(),
+        version: addon.version.clone(),
+        description: addon.description.clone(),
+        enabled: addon.enabled,
+        provides_stream: addon.provides_stream,
+        provides_catalog: addon.provides_catalog,
+        provides_meta: addon.provides_meta,
+        debrid_provider: debrid_provider_of(&addon.manifest_url).map(str::to_string),
+        is_core: addon.is_core(),
+    }
+}
+
+fn ui_addons() -> Vec<UiAddon> {
+    config::load_addons().iter().map(ui_addon).collect()
+}
+
+#[tauri::command]
+fn get_addons() -> Vec<UiAddon> {
+    ui_addons()
+}
+
+#[tauri::command]
+async fn install_addon_preset(
+    state: State<'_, AppState>,
+    preset: String,
+) -> Result<Vec<UiAddon>, String> {
+    let preset = addon_preset(&preset)
+        .ok_or_else(|| format!("Unknown addon preset: {preset}"))?;
+    let manifest_url = AddonClient::normalize_manifest_url(preset.manifest_url);
+    let mut addons = config::load_addons();
+    // Idempotent: already installed (with or without a debrid segment) is
+    // not an error and never duplicates the entry.
+    if addons.iter().any(|a| {
+        AddonClient::normalize_manifest_url(&a.manifest_url) == manifest_url
+            || strip_debrid_segment(&AddonClient::normalize_manifest_url(&a.manifest_url))
+                == manifest_url
+    }) {
+        return Ok(ui_addons());
+    }
+    let manifest = state
+        .service
+        .addon_client
+        .fetch_manifest(&manifest_url)
+        .await
+        .map_err(|e| format!("Could not reach the {} manifest: {e}", preset.name))?;
+    let installed = InstalledAddon::from_manifest(manifest_url, &manifest);
+    addons.push(installed);
+    config::save_addons(&addons);
+    Ok(ui_addons())
+}
+
+#[tauri::command]
+fn set_addon_debrid(
+    manifest_url: String,
+    provider: String,
+    key: String,
+) -> Result<Vec<UiAddon>, String> {
+    // NOTE: `key` is secret. Nothing in this function logs it, and the
+    // rebuilt manifest URL (which embeds it) is never logged either.
+    let normalized = AddonClient::normalize_manifest_url(&manifest_url);
+    let mut addons = config::load_addons();
+    let Some(addon) = addons
+        .iter_mut()
+        .find(|a| AddonClient::normalize_manifest_url(&a.manifest_url) == normalized)
+    else {
+        return Err("Addon is not installed".to_string());
+    };
+    let new_url = if key.trim().is_empty() {
+        strip_debrid_segment(&addon.manifest_url)
+    } else {
+        build_debrid_manifest_url(&addon.manifest_url, &provider, &key)?
+    };
+    addon.manifest_url = AddonClient::normalize_manifest_url(&new_url);
+    config::save_addons(&addons);
+    Ok(ui_addons())
+}
+
+#[tauri::command]
+fn remove_addon(manifest_url: String) -> Result<Vec<UiAddon>, String> {
+    let normalized = AddonClient::normalize_manifest_url(&manifest_url);
+    let mut addons = config::load_addons();
+    if addons
+        .iter()
+        .any(|a| AddonClient::normalize_manifest_url(&a.manifest_url) == normalized && a.is_core())
+    {
+        return Err("The built-in Cinemeta addon cannot be removed".to_string());
+    }
+    let before = addons.len();
+    addons.retain(|a| AddonClient::normalize_manifest_url(&a.manifest_url) != normalized);
+    if addons.len() == before {
+        return Err("Addon is not installed".to_string());
+    }
+    config::save_addons(&addons);
+    Ok(ui_addons())
+}
+
+#[tauri::command]
+async fn open_magnet(
+    app: tauri::AppHandle,
+    magnet_uri: String,
+) -> Result<String, String> {
+    let magnet = magnet_uri.trim().to_string();
+    if !magnet.starts_with("magnet:?xt=urn:btih:") {
+        return Err("Not a magnet link".to_string());
+    }
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+        let payload = serde_json::json!({ "magnetUri": magnet });
+        let res: serde_json::Value = handle
+            .0
+            .run_mobile_plugin("openMagnet", payload)
+            .map_err(|e| format!("Failed to open magnet link: {e}"))?;
+        match res.get("status").and_then(|v| v.as_str()) {
+            Some("launched") => Ok(res
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Opened in torrent app")
+                .to_string()),
+            Some("no_app") => Err(
+                "No torrent app installed — install one, or add a debrid key to play inside the app"
+                    .to_string(),
+            ),
+            _ => Err(res
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Could not open magnet link")
+                .to_string()),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        // Desktop: hand the magnet to the OS handler (the user's torrent
+        // client, if one is installed). open::that fails when nothing
+        // handles the scheme — that is the graceful "no app" case.
+        moviebox_tui::net::open_external_url(&magnet).map_err(|_| {
+            "No torrent app installed — install one, or add a debrid key to play inside the app"
+                .to_string()
+        })?;
+        Ok("Opened magnet link in torrent app".to_string())
+    }
+}
+
 #[tauri::command]
 async fn play_media(
     app: tauri::AppHandle,
@@ -362,6 +537,15 @@ async fn play_media(
     } else {
         return Err("No stream URL or release provided".to_string());
     };
+
+    // A magnet is not a playable URL: never feed one to ExoPlayer (Android)
+    // or MPV/VLC (desktop). Torrent releases go through `open_magnet`.
+    if stream_url.starts_with("magnet:") {
+        return Err(
+            "This is a torrent stream — open it in a torrent app instead of the built-in player"
+                .to_string(),
+        );
+    }
 
     #[cfg(target_os = "android")]
     {
@@ -401,6 +585,11 @@ async fn play_media(
         if let Some(all_rels) = req.all_releases.as_ref() {
             for rel in all_rels {
                 if rel.provider == ProviderKind::FourKHdHub {
+                    continue;
+                }
+                // Magnets must never reach ExoPlayer — not as the played
+                // stream and not as a quality option either.
+                if rel.is_torrent() {
                     continue;
                 }
                 let Some(mirror) = rel.mirrors.first() else {
@@ -1880,6 +2069,11 @@ pub fn run() {
             get_media_details,
             get_episode_streams,
             play_media,
+            get_addons,
+            install_addon_preset,
+            set_addon_debrid,
+            remove_addon,
+            open_magnet,
             save_watch_progress,
             start_download,
             pause_download,

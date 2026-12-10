@@ -42,6 +42,11 @@ class InstallUpdateArgs {
   var apkPath: String = ""
 }
 
+@InvokeArg
+class OpenMagnetArgs {
+  var magnetUri: String = ""
+}
+
 @TauriPlugin
 class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
 
@@ -203,6 +208,58 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       invoke.resolve(JSObject())
     } catch (e: Exception) {
       invoke.reject("Failed to open install settings: ${e.message}")
+    }
+  }
+
+  // --- Torrent magnets (Chunk 3) -------------------------------------------
+  // The built-in player cannot play magnets, and neither can MX/VLC — only
+  // a dedicated torrent-streaming app can. So a magnet Release is handed to
+  // Android's chooser instead of ExoPlayer. When no app handles the magnet:
+  // scheme the chooser cannot open, and the frontend shows the graceful
+  // "no torrent app" message (install one, or add a debrid key to play
+  // in-app). The <queries> magnet intent in AndroidManifest.xml is what
+  // lets resolveActivity() see torrent apps on Android 11+; the
+  // ActivityNotFoundException catch is the backstop when it cannot.
+  @Command
+  fun openMagnet(invoke: Invoke) {
+    val args = invoke.parseArgs(OpenMagnetArgs::class.java)
+    val magnetUri = args.magnetUri.trim()
+    if (!magnetUri.startsWith("magnet:?xt=urn:btih:")) {
+      invoke.reject("Not a magnet link")
+      return
+    }
+    try {
+      val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(magnetUri)).apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      if (viewIntent.resolveActivity(activity.packageManager) == null) {
+        val res = JSObject()
+        res.put("status", "no_app")
+        res.put(
+          "message",
+          "No torrent app installed — install one, or add a debrid key to play inside the app",
+        )
+        invoke.resolve(res)
+        return
+      }
+      val chooser = Intent.createChooser(viewIntent, "Open magnet link with").apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+      }
+      activity.startActivity(chooser)
+      val res = JSObject()
+      res.put("status", "launched")
+      res.put("message", "Opened in torrent app")
+      invoke.resolve(res)
+    } catch (e: android.content.ActivityNotFoundException) {
+      val res = JSObject()
+      res.put("status", "no_app")
+      res.put(
+        "message",
+        "No torrent app installed — install one, or add a debrid key to play inside the app",
+      )
+      invoke.resolve(res)
+    } catch (e: Exception) {
+      invoke.reject("Failed to open magnet link: ${e.message}")
     }
   }
 }

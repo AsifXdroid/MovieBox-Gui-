@@ -419,6 +419,21 @@ pub struct StreamItem {
     pub title: Option<String>,
     pub description: Option<String>,
     pub url: Option<String>,
+    /// Torrent info hash (`infoHash` in Stremio streams). Torrentio and
+    /// other torrent addons return streams with NO `url` — only this hash
+    /// (plus `fileIdx`). Without this field serde discards it and the
+    /// stream is dropped before it can become a magnet link.
+    #[serde(rename = "infoHash", default)]
+    pub info_hash: Option<String>,
+    /// File index inside a multi-file torrent (`fileIdx`). Magnet URIs
+    /// cannot carry it, so it is kept for display/diagnostics only;
+    /// multi-file torrents open the external app's own file picker.
+    #[serde(
+        rename = "fileIdx",
+        default,
+        deserialize_with = "de_opt_usize_or_string"
+    )]
+    pub file_idx: Option<usize>,
     #[serde(rename = "behaviorHints")]
     pub behavior_hints: Option<StreamBehaviorHints>,
 }
@@ -444,6 +459,17 @@ pub struct InstalledAddon {
 
 impl InstalledAddon {
     pub const CINEMETA_MANIFEST: &'static str = "https://v3-cinemeta.strem.io/manifest.json";
+
+    /// One-tap stream-addon presets (Chunk 3). Torrentio is the default:
+    /// free, no key, live-verified (manifest v0.0.15). MediaFusion and
+    /// Comet are offered as presets too but need setup — MediaFusion
+    /// returned zero streams unconfigured and Comet 403s without a debrid
+    /// key — so the UI must label them "needs setup / debrid", never as
+    /// working out of the box.
+    pub const TORRENTIO_MANIFEST: &'static str = "https://torrentio.strem.fun/manifest.json";
+    pub const MEDIAFUSION_MANIFEST: &'static str =
+        "https://mediafusion.elfhosted.com/manifest.json";
+    pub const COMET_MANIFEST: &'static str = "https://comet.elfhosted.com/manifest.json";
 
     pub fn cinemeta_default() -> Self {
         Self {
@@ -586,4 +612,207 @@ pub fn curated_catalog_presets(addons: &[InstalledAddon]) -> Vec<AddonCatalogTar
 
     targets.truncate(6);
     targets
+}
+
+// --- Chunk 3: one-tap addon presets + optional debrid keys -----------------
+// Torrentio accepts a debrid key as a path segment in the manifest URL,
+// e.g. `https://torrentio.strem.fun/realdebrid=<KEY>/manifest.json`. With a
+// valid key it returns cached HTTP links that flow through the existing
+// adapter HTTP path and ExoPlayer with zero player changes. The key lives
+// ONLY inside the manifest URL stored in addons_config.json: it is never
+// logged, never toasted, and never sent back to the frontend — the UI only
+// ever learns whether a key is set and for which provider (see
+// `debrid_provider_of`).
+
+/// A one-tap installable stream addon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AddonPreset {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub manifest_url: &'static str,
+    /// True when the preset does NOT work out of the box (needs its own
+    /// setup / a debrid key): the UI must say so, never present it as
+    /// ready to play.
+    pub needs_setup: bool,
+    pub blurb: &'static str,
+}
+
+pub const ADDON_PRESETS: &[AddonPreset] = &[
+    AddonPreset {
+        id: "torrentio",
+        name: "Torrentio",
+        manifest_url: InstalledAddon::TORRENTIO_MANIFEST,
+        needs_setup: false,
+        blurb: "Free torrent streams, no key needed. Magnets open in a torrent app, or play in-app with an optional debrid key.",
+    },
+    AddonPreset {
+        id: "mediafusion",
+        name: "MediaFusion",
+        manifest_url: InstalledAddon::MEDIAFUSION_MANIFEST,
+        needs_setup: true,
+        blurb: "Needs setup — returned no streams unconfigured. Configure it (torrenting / debrid) before expecting results.",
+    },
+    AddonPreset {
+        id: "comet",
+        name: "Comet",
+        manifest_url: InstalledAddon::COMET_MANIFEST,
+        needs_setup: true,
+        blurb: "Needs setup / debrid — refused streams without a debrid key. Install it, then add a key.",
+    },
+];
+
+pub fn addon_preset(id: &str) -> Option<&'static AddonPreset> {
+    ADDON_PRESETS
+        .iter()
+        .find(|p| p.id.eq_ignore_ascii_case(id.trim()))
+}
+
+/// Debrid providers Torrentio accepts as a manifest-URL segment, as
+/// (display label, URL segment key).
+pub const DEBRID_PROVIDERS: &[(&str, &str)] = &[
+    ("RealDebrid", "realdebrid"),
+    ("Premiumize", "premiumize"),
+    ("AllDebrid", "alldebrid"),
+    ("DebridLink", "debridlink"),
+    ("EasyDebrid", "easydebrid"),
+    ("Offcloud", "offcloud"),
+    ("TorBox", "torbox"),
+    ("Put.io", "putio"),
+    ("HighWay", "highway"),
+];
+
+fn debrid_segment_key(segment: &str) -> Option<&'static str> {
+    let (key, _) = segment.split_once('=')?;
+    DEBRID_PROVIDERS
+        .iter()
+        .find(|(_, seg)| *seg == key)
+        .map(|(_, seg)| *seg)
+}
+
+/// The debrid provider segment embedded in a manifest URL, if any
+/// (e.g. `Some("realdebrid")`). Returns the segment key only — never the
+/// key itself.
+pub fn debrid_provider_of(manifest_url: &str) -> Option<&'static str> {
+    manifest_url
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .find_map(debrid_segment_key)
+}
+
+/// Manifest URL with any `<provider>=<key>` segment removed.
+pub fn strip_debrid_segment(manifest_url: &str) -> String {
+    let mut parts: Vec<&str> = manifest_url.split('/').collect();
+    parts.retain(|seg| debrid_segment_key(seg).is_none());
+    let mut out = parts.join("/");
+    // Retaining split('/') on a URL that had "://" keeps the empty segment,
+    // so the scheme survives the join; guard the no-scheme case anyway.
+    if !out.contains("://") && manifest_url.contains("://") {
+        out = manifest_url.to_string();
+    }
+    out
+}
+
+/// Rebuild a manifest URL with a `<provider>=<key>` segment inserted
+/// before `/manifest.json`. Only Torrentio supports this; anything else is
+/// rejected so a key can never be pasted into an addon that would ignore
+/// (or leak) it. The key is validated, never logged by this function, and
+/// the caller must not log the returned URL either.
+pub fn build_debrid_manifest_url(
+    manifest_url: &str,
+    provider_segment: &str,
+    key: &str,
+) -> Result<String, String> {
+    let segment = provider_segment.trim().to_ascii_lowercase();
+    if !DEBRID_PROVIDERS.iter().any(|(_, seg)| *seg == segment) {
+        return Err(format!("Unknown debrid provider: {provider_segment}"));
+    }
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("Debrid key is empty".to_string());
+    }
+    if key
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '=' | '&'))
+    {
+        return Err("Debrid key contains characters that cannot go in a URL".to_string());
+    }
+    let base = strip_debrid_segment(manifest_url.trim());
+    if !base.to_ascii_lowercase().contains("torrentio.strem.fun") {
+        return Err("Debrid keys are only supported for Torrentio".to_string());
+    }
+    let base = base.trim_end_matches('/');
+    let with_manifest = if base.ends_with("/manifest.json") {
+        base.to_string()
+    } else {
+        format!("{base}/manifest.json")
+    };
+    let Some(pos) = with_manifest.rfind("/manifest.json") else {
+        return Err("Manifest URL does not end in /manifest.json".to_string());
+    };
+    Ok(format!(
+        "{}/{segment}={key}{}",
+        &with_manifest[..pos],
+        &with_manifest[pos..]
+    ))
+}
+
+#[cfg(test)]
+mod debrid_tests {
+    use super::*;
+
+    #[test]
+    fn debrid_url_round_trip() {
+        let url = build_debrid_manifest_url(
+            InstalledAddon::TORRENTIO_MANIFEST,
+            "realdebrid",
+            "abc123",
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://torrentio.strem.fun/realdebrid=abc123/manifest.json"
+        );
+        assert_eq!(debrid_provider_of(&url), Some("realdebrid"));
+        assert_eq!(
+            strip_debrid_segment(&url),
+            InstalledAddon::TORRENTIO_MANIFEST
+        );
+        // Re-saving with a different provider replaces, never stacks.
+        let url2 =
+            build_debrid_manifest_url(&url, "torbox", "zzz").unwrap();
+        assert_eq!(url2, "https://torrentio.strem.fun/torbox=zzz/manifest.json");
+        assert_eq!(debrid_provider_of(&url2), Some("torbox"));
+    }
+
+    #[test]
+    fn debrid_rejected_for_non_torrentio_and_bad_keys() {
+        assert!(build_debrid_manifest_url(
+            InstalledAddon::MEDIAFUSION_MANIFEST,
+            "realdebrid",
+            "abc123"
+        )
+        .is_err());
+        assert!(build_debrid_manifest_url(
+            InstalledAddon::TORRENTIO_MANIFEST,
+            "nosuch",
+            "abc123"
+        )
+        .is_err());
+        assert!(build_debrid_manifest_url(
+            InstalledAddon::TORRENTIO_MANIFEST,
+            "realdebrid",
+            "has space"
+        )
+        .is_err());
+        assert!(build_debrid_manifest_url(
+            InstalledAddon::TORRENTIO_MANIFEST,
+            "realdebrid",
+            "   "
+        )
+        .is_err());
+        assert_eq!(
+            debrid_provider_of(InstalledAddon::TORRENTIO_MANIFEST),
+            None
+        );
+    }
 }

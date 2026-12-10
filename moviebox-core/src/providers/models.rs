@@ -312,6 +312,23 @@ impl Release {
     pub fn is_full_length(&self) -> bool {
         !self.is_preview()
     }
+
+    /// True when this release is a torrent (magnet) stream: its mirror URL
+    /// is a `magnet:` URI and/or its mirror label carries `[Torrent]`.
+    /// Such releases must NEVER be handed to ExoPlayer/MPV/VLC — they play
+    /// only via an external torrent app (`open_magnet`) or, with a debrid
+    /// key configured, as the HTTP links Torrentio returns instead.
+    /// This is the single definition of "torrent" — the `play_media`
+    /// quality-options loop, the frontend Play button and the TUI all use
+    /// it, so a magnet can never again silently reach a player.
+    pub fn is_torrent(&self) -> bool {
+        self.direct_url()
+            .is_some_and(|u| u.starts_with("magnet:"))
+            || self
+                .mirrors
+                .iter()
+                .any(|m| m.label.contains("[Torrent]"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

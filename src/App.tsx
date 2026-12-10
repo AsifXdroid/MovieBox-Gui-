@@ -39,6 +39,7 @@ import {
   downloadAppUpdate,
   FavoriteItem,
   formatBytes,
+  getAddons,
   getDownloadedLibrary,
   getDownloads,
   getEpisodeStreams,
@@ -49,7 +50,11 @@ import {
   getMediaDetails,
   getPlayerPrefs,
   getPlayerState,
+  installAddonPreset,
+  openMagnet,
+  removeAddon,
   removeHistoryItem,
+  setAddonDebrid,
   getSettings,
   installAppUpdate,
   isTauriRuntime,
@@ -72,6 +77,7 @@ import {
   startDownload,
   SubtitleOption,
   toggleFavorite,
+  UiAddon,
   UiDownloadItem,
   UiHistoryItem,
 } from './api/moviebox'
@@ -121,6 +127,61 @@ const isPreviewRelease = (r: Release): boolean =>
   r.mirrors.some((m) => m.resolver_url.toLowerCase().includes('/preview/')) ||
   r.filename.includes('[Preview]') ||
   r.mirrors.some((m) => m.label.includes('[Preview]'))
+
+// True when a release's stream is a torrent (magnet) — never send it to the
+// built-in player. Mirrors Release::is_torrent() in
+// moviebox-core/src/providers/models.rs — keep the two in sync.
+const isTorrentRelease = (r: Release): boolean =>
+  r.mirrors.some((m) => m.resolver_url.startsWith('magnet:')) ||
+  r.mirrors.some((m) => m.label.includes('[Torrent]'))
+
+// Auto-pick order for a fresh stream list: a full-length HTTP stream first,
+// then any non-torrent stream, then whatever is left (a magnet is better
+// than nothing — handlePlay routes it to a torrent app instead of the
+// player). Never auto-pick a preview or a magnet while a playable stream
+// exists.
+const pickRelease = (rels: Release[]): Release | null =>
+  rels.find((r) => !isPreviewRelease(r) && !isTorrentRelease(r)) ??
+  rels.find((r) => !isTorrentRelease(r)) ??
+  rels[0] ??
+  null
+
+// Chunk 3: one-tap Stremio addon presets. Torrentio is free with no key;
+// MediaFusion and Comet need setup / a debrid key — the UI labels them so.
+// Manifest URLs match the backend presets in
+// moviebox-core/src/providers/addons/models.rs.
+const ADDON_PRESETS: { id: string; name: string; needsSetup: boolean; blurb: string }[] = [
+  {
+    id: 'torrentio',
+    name: 'Torrentio',
+    needsSetup: false,
+    blurb: 'Free, no key. Full-length torrent streams.',
+  },
+  {
+    id: 'mediafusion',
+    name: 'MediaFusion',
+    needsSetup: true,
+    blurb: 'Needs setup — no streams until configured.',
+  },
+  {
+    id: 'comet',
+    name: 'Comet',
+    needsSetup: true,
+    blurb: 'Needs setup / debrid — needs a key to serve streams.',
+  },
+]
+
+const DEBRID_PROVIDERS: { id: string; label: string }[] = [
+  { id: 'realdebrid', label: 'RealDebrid' },
+  { id: 'premiumize', label: 'Premiumize' },
+  { id: 'alldebrid', label: 'AllDebrid' },
+  { id: 'debridlink', label: 'DebridLink' },
+  { id: 'easydebrid', label: 'EasyDebrid' },
+  { id: 'offcloud', label: 'Offcloud' },
+  { id: 'torbox', label: 'TorBox' },
+  { id: 'putio', label: 'Put.io' },
+  { id: 'highway', label: 'HighWay' },
+]
 
 // localStorage key for the update version the user dismissed with "Not now".
 // A dismissal only hides that one version: a later check that finds a newer
@@ -237,6 +298,14 @@ export default function App() {
   // Player prefs + active playback bridge (Android built-in & Desktop MPV/VLC).
   const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs>(DEFAULT_PLAYER_PREFS)
   const [playerPolling, setPlayerPolling] = useState(false)
+
+  // Chunk 3: installed Stremio addons (Settings → Stream Addons).
+  const [addons, setAddons] = useState<UiAddon[]>([])
+  const [addonsLoading, setAddonsLoading] = useState(false)
+  const [debridProvider, setDebridProvider] = useState('realdebrid')
+  // The key is held only in this input while the user types it; it is sent
+  // once to set_addon_debrid and never stored, logged or toasted.
+  const [debridKey, setDebridKey] = useState('')
   // Episode currently playing, for progress saves on Android.
   const androidTrackRef = useRef<{
     provider: string
@@ -722,7 +791,7 @@ export default function App() {
       // Full-length first: never auto-pick a preview when a full stream
       // exists in the same list (the backend sort usually guarantees this,
       // but make it explicit — a one-line guard, not a sort assumption).
-      setSelectedRelease(res.releases.find((r) => !isPreviewRelease(r)) ?? res.releases[0] ?? null)
+      setSelectedRelease(pickRelease(res.releases))
       setSelectedSubtitle(res.subtitles[0] ?? null)
     } catch (e) {
       if (seq === streamSeqRef.current) showToast(String(e))
@@ -870,13 +939,26 @@ export default function App() {
         setReleases(res.releases)
         setSubtitles(res.subtitles)
         allReleases = res.releases
-        rel = res.releases.find((r) => !isPreviewRelease(r)) ?? res.releases[0] ?? null
+        rel = pickRelease(res.releases)
         activeSub = res.subtitles[0] ?? null
         setSelectedRelease(rel)
         setSelectedSubtitle(activeSub)
       }
       if (!rel) {
         showToast('No playable stream sources available')
+        return
+      }
+      // Torrent release: never send a magnet to the built-in player.
+      // Hand it to a torrent app instead; when none is installed the
+      // backend reports it and the toast tells the user the two options
+      // (install a torrent app, or add a debrid key in Settings).
+      if (isTorrentRelease(rel)) {
+        try {
+          const magnet = rel.mirrors[0]?.resolver_url ?? ''
+          showToast(await openMagnet(magnet))
+        } catch (e) {
+          showToast(String(e))
+        }
         return
       }
       // Preview-only title: never silently auto-play the 15-min preview.
@@ -978,12 +1060,23 @@ export default function App() {
       if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
       setReleases(res.releases)
       setSubtitles(res.subtitles)
-      const nextRel = res.releases.find((r) => !isPreviewRelease(r)) ?? res.releases[0] ?? null
+      const nextRel = pickRelease(res.releases)
       const nextSub = res.subtitles[0] ?? null
       setSelectedRelease(nextRel)
       setSelectedSubtitle(nextSub)
       if (!nextRel) {
         showToast(`No streams found for S${target.se}E${target.ep}`)
+        return
+      }
+      // A torrent-only next episode opens in a torrent app, never in the
+      // player (same rule as handlePlay — pickRelease only falls back to
+      // a magnet when nothing else exists).
+      if (isTorrentRelease(nextRel)) {
+        try {
+          showToast(await openMagnet(nextRel.mirrors[0]?.resolver_url ?? ''))
+        } catch (e) {
+          if (detailSeq === detailSeqRef.current) showToast(String(e))
+        }
         return
       }
       // Never silently auto-play a preview-only next episode — this path
@@ -1132,6 +1225,72 @@ export default function App() {
     setDownloadDir(nextDir)
     if (inTauri) {
       saveSettings(nextPlayer, nextProvider, nextDir).catch((e) => showToast(String(e)))
+    }
+  }
+
+  // --- Stream addons (Chunk 3) ---------------------------------------------
+  const refreshAddons = async () => {
+    if (!inTauri) return
+    setAddonsLoading(true)
+    try {
+      setAddons(await getAddons())
+    } catch (e) {
+      showToast(String(e))
+    } finally {
+      setAddonsLoading(false)
+    }
+  }
+
+  // Load the installed addons whenever Settings opens.
+  useEffect(() => {
+    if (page === 'settings') void refreshAddons()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [page])
+
+  const handleInstallPreset = async (presetId: string, presetName: string) => {
+    if (!inTauri) {
+      showToast('Preview mode: install addons in the Tauri app')
+      return
+    }
+    try {
+      setAddons(await installAddonPreset(presetId))
+      showToast(`${presetName} installed`)
+    } catch (e) {
+      showToast(String(e))
+    }
+  }
+
+  const handleSaveDebrid = async (addon: UiAddon) => {
+    if (!inTauri) return
+    try {
+      // The key travels once to the backend, which stores it inside the
+      // manifest URL only. It is never shown, logged or toasted here.
+      setAddons(await setAddonDebrid(addon.manifest_url, debridProvider, debridKey))
+      setDebridKey('')
+      showToast(`Debrid key saved for ${addon.name} — streams will now play in-app`)
+    } catch (e) {
+      showToast(String(e))
+    }
+  }
+
+  const handleClearDebrid = async (addon: UiAddon) => {
+    if (!inTauri) return
+    try {
+      setAddons(await setAddonDebrid(addon.manifest_url, debridProvider, ''))
+      setDebridKey('')
+      showToast(`Debrid key removed for ${addon.name}`)
+    } catch (e) {
+      showToast(String(e))
+    }
+  }
+
+  const handleRemoveAddon = async (addon: UiAddon) => {
+    if (!inTauri) return
+    try {
+      setAddons(await removeAddon(addon.manifest_url))
+      showToast(`${addon.name} removed`)
+    } catch (e) {
+      showToast(String(e))
     }
   }
 
@@ -1596,7 +1755,9 @@ export default function App() {
                               ? 'Details unavailable'
                               : streamsLoading
                                 ? 'Loading streams...'
-                                : `Play in ${formatPlayerName(player)}`}
+                                : selectedRelease && isTorrentRelease(selectedRelease)
+                                  ? 'Play in torrent app'
+                                  : `Play in ${formatPlayerName(player)}`}
                       </motion.button>
 
                       {activeSeasons.length > 0 && (
@@ -1622,6 +1783,7 @@ export default function App() {
                         <span>
                           {selectedRelease?.quality ?? 'Sources'}
                           {selectedRelease && isPreviewRelease(selectedRelease) ? ' (Preview)' : ''}
+                          {selectedRelease && isTorrentRelease(selectedRelease) ? ' (Torrent)' : ''}
                           {selectedSubtitle ? ` · ${selectedSubtitle.name}` : ''}
                         </span>
                       </motion.button>
@@ -1651,6 +1813,16 @@ export default function App() {
                         <Heart className={`w-3.5 h-3.5 ${isFavorited ? 'fill-current' : ''}`} />
                       </motion.button>
                     </div>
+
+                    {selectedRelease && isTorrentRelease(selectedRelease) && !streamsLoading && (
+                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
+                        <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
+                          Torrent stream — it opens in a torrent app on this device. To play it
+                          inside MovieBox instead, add a debrid key for Torrentio in Settings →
+                          Stream Addons.
+                        </p>
+                      </div>
+                    )}
 
                     {previewOnly && !previewAcked && !streamsLoading && (
                       <div className="mt-4 rounded-[14px] border border-amber-400/30 bg-amber-400/[0.08] px-4 py-3 flex flex-wrap items-center gap-3">
@@ -2707,6 +2879,151 @@ export default function App() {
                           ))}
                         </div>
                       </div>
+                    </div>
+                  </div>
+                </LiquidGlass>
+              </div>
+
+              {/* 1b. Stream Addons (Chunk 3) — one-tap Stremio presets. */}
+              <div className="space-y-2.5">
+                <h3 className="text-xs font-medium uppercase tracking-wider text-[#8A8F98] px-1">
+                  Stream Addons
+                </h3>
+                <LiquidGlass radius={26} bezelWidth={18} refract>
+                  <div className="divide-y divide-white/[0.06]">
+                    <div className="p-4 space-y-3">
+                      <div>
+                        <p className="text-xs font-medium text-white">Installed addons</p>
+                        <p className="text-[11px] text-[#8A8F98]">
+                          Torrentio streams are torrents: they open in a torrent app, or play
+                          inside MovieBox once a debrid key is added below.
+                        </p>
+                      </div>
+                      {addonsLoading && (
+                        <p className="text-xs text-[#8A8F98]">Loading addons…</p>
+                      )}
+                      {!addonsLoading && addons.length === 0 && (
+                        <p className="text-xs text-[#8A8F98]">
+                          No addons installed yet — install Torrentio below.
+                        </p>
+                      )}
+                      {addons.map((addon) => (
+                        <div
+                          key={addon.manifest_url}
+                          className="flex items-center justify-between gap-3 rounded-[14px] bg-white/[0.03] border border-white/[0.06] px-3 py-2.5"
+                        >
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-white truncate">
+                              {addon.name}
+                              {addon.provides_stream ? '' : ' · no streams'}
+                              {addon.debrid_provider
+                                ? ` · ${addon.debrid_provider} key saved`
+                                : ''}
+                            </p>
+                            <p className="font-mono text-[10px] text-[#8A8F98] truncate">
+                              {addon.manifest_url}
+                            </p>
+                          </div>
+                          {!addon.is_core && (
+                            <button
+                              onClick={() => void handleRemoveAddon(addon)}
+                              className="text-[11px] text-[#8A8F98] hover:text-rose-300 transition-colors shrink-0"
+                            >
+                              Remove
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                      {/* Debrid key — Torrentio only. With a valid key Torrentio
+                          returns HTTP links and its streams play in-app. */}
+                      {addons
+                        .filter((a) => a.manifest_url.toLowerCase().includes('torrentio'))
+                        .map((addon) => (
+                          <div key={`debrid-${addon.manifest_url}`} className="space-y-2 pt-1">
+                            <p className="text-xs font-medium text-white">
+                              Debrid key for {addon.name} (optional)
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <select
+                                value={debridProvider}
+                                onChange={(e) => setDebridProvider(e.target.value)}
+                                className="h-8 px-2 rounded-full bg-black/30 border border-white/[0.08] text-xs text-white"
+                              >
+                                {DEBRID_PROVIDERS.map((p) => (
+                                  <option key={p.id} value={p.id}>
+                                    {p.label}
+                                  </option>
+                                ))}
+                              </select>
+                              <input
+                                type="password"
+                                value={debridKey}
+                                onChange={(e) => setDebridKey(e.target.value)}
+                                placeholder={
+                                  addon.debrid_provider
+                                    ? 'Key saved — enter a new key to replace it'
+                                    : 'Paste your debrid API key'
+                                }
+                                autoComplete="off"
+                                className="h-8 flex-1 min-w-[160px] px-3 rounded-full bg-black/30 border border-white/[0.08] text-xs text-white placeholder:text-[#8A8F98] outline-none"
+                              />
+                              <button
+                                onClick={() => void handleSaveDebrid(addon)}
+                                disabled={debridKey.trim().length === 0}
+                                className="h-8 px-4 rounded-full bg-white text-[#08090A] text-xs font-medium disabled:opacity-40 transition-colors"
+                              >
+                                Save key
+                              </button>
+                              {addon.debrid_provider && (
+                                <button
+                                  onClick={() => void handleClearDebrid(addon)}
+                                  className="h-8 px-3 rounded-full border border-white/[0.08] text-xs text-[#8A8F98] hover:text-white transition-colors"
+                                >
+                                  Remove key
+                                </button>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#8A8F98]">
+                              The key is stored on this device only, inside the addon&apos;s
+                              manifest URL. Free, keyless Torrentio keeps working without it.
+                            </p>
+                          </div>
+                        ))}
+                    </div>
+                    <div className="p-4 space-y-2.5">
+                      <p className="text-xs font-medium text-white">Add a stream addon</p>
+                      {ADDON_PRESETS.map((preset) => {
+                        const installed = addons.some(
+                          (a) =>
+                            a.manifest_url.toLowerCase().includes(preset.id) ||
+                            a.name.toLowerCase().includes(preset.id),
+                        )
+                        return (
+                          <div
+                            key={preset.id}
+                            className="flex items-center justify-between gap-3"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-xs font-medium text-white">
+                                {preset.name}
+                                {preset.needsSetup && (
+                                  <span className="ml-2 rounded-full bg-amber-400/15 text-amber-200 px-2 py-0.5 text-[10px] font-medium">
+                                    Needs setup / debrid
+                                  </span>
+                                )}
+                              </p>
+                              <p className="text-[11px] text-[#8A8F98]">{preset.blurb}</p>
+                            </div>
+                            <button
+                              onClick={() => void handleInstallPreset(preset.id, preset.name)}
+                              disabled={installed}
+                              className="h-8 px-4 rounded-full bg-white text-[#08090A] text-xs font-medium disabled:opacity-40 shrink-0 transition-colors"
+                            >
+                              {installed ? 'Installed' : 'Install'}
+                            </button>
+                          </div>
+                        )
+                      })}
                     </div>
                   </div>
                 </LiquidGlass>
