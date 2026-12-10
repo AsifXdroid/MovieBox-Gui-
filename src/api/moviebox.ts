@@ -245,6 +245,12 @@ export async function getHomepageCatalog(tabId = '2', page = 1): Promise<Catalog
   return invoke<CatalogItem[]>('get_homepage_catalog', { tabId, page })
 }
 
+/** Browse catalog for a non-MovieBox provider (4KHDHub latest, Stremio top, …).
+ *  Rejects with an honest message for providers with no browsable catalog. */
+export async function getProviderBrowseCatalog(provider: string): Promise<CatalogItem[]> {
+  return invoke<CatalogItem[]>('get_provider_browse_catalog', { provider })
+}
+
 export async function getMediaDetails(provider: string, id: string): Promise<MediaDetails> {
   return invoke<MediaDetails>('get_media_details', { provider, id })
 }

@@ -52,6 +52,7 @@ import {
   getMediaDetails,
   getPlayerPrefs,
   getPlayerState,
+  getProviderBrowseCatalog,
   getProviderPin,
   installAddonPreset,
   openMagnet,
@@ -93,6 +94,7 @@ import { LiquidGlass } from './components/LiquidGlass'
 import { AppUpdateCard } from './components/AppUpdate'
 import { HistoryItemRow } from './components/HistoryItemRow'
 import { ContinueWatchingRow } from './components/ContinueWatchingRow'
+import { DiscoveryRow } from './components/DiscoveryRow'
 
 type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
 type BrowseFilter = 'all' | 'movie' | 'series' | 'favorites' | 'live' | 'history'
@@ -234,6 +236,18 @@ export default function App() {
   // Catalog & Search
   const [browseItems, setBrowseItems] = useState<CatalogItem[]>([])
   const [browseLoading, setBrowseLoading] = useState(false)
+  // Browse pagination (MovieBox tab '2' only — the only paged catalog; the
+  // 4KHDHub latest list and the Stremio top catalog are single-page).
+  const [browsePage, setBrowsePage] = useState(1)
+  const [browseHasMore, setBrowseHasMore] = useState(true)
+  const [browseLoadingMore, setBrowseLoadingMore] = useState(false)
+  // Honest empty-state message for providers with no browsable catalog
+  // (e.g. Dramachi) — shown in place of the blank list, never a silent [].
+  const [browseNotice, setBrowseNotice] = useState<string | null>(null)
+  // Home discovery row: the active provider's browse catalog, first page.
+  // '' in homeFeaturedFor means "not loaded for this provider yet".
+  const [homeFeatured, setHomeFeatured] = useState<CatalogItem[]>([])
+  const [homeFeaturedFor, setHomeFeaturedFor] = useState('')
   const [homeQuery, setHomeQuery] = useState('')
   const [homeResults, setHomeResults] = useState<CatalogItem[]>([])
   const [homeSearching, setHomeSearching] = useState(false)
@@ -689,32 +703,112 @@ export default function App() {
       .catch(() => {})
   }, [inTauri, autoUpdate])
 
-  // Load Browse catalog when opening Browse or switching provider
+  // Load Browse catalog when opening Browse or switching provider.
+  // MovieBox: homepage tab '2' (the only tabId verified in code — the live
+  // tab-operating API is region-blocked from this machine, so no other
+  // trending/popular tab is wired). Other providers: whatever catalog the
+  // backend can genuinely supply (4KHDHub latest, Stremio top); providers
+  // with none (Dramachi) get an honest message, never a silent empty list.
   useEffect(() => {
     if (page !== 'browse') return
     if (!inTauri) {
       setBrowseItems(mockToCatalog())
-      return
-    }
-    if (provider !== 'moviebox') {
-      setBrowseItems([])
-      setBrowseLoading(false)
+      setBrowsePage(1)
+      setBrowseHasMore(false)
+      setBrowseNotice(null)
       return
     }
     let cancelled = false
     setBrowseLoading(true)
-    getHomepageCatalog('2', 1)
-      .then((items) => {
-        if (!cancelled) setBrowseItems(items)
-      })
-      .catch((e) => showToast(String(e)))
-      .finally(() => {
-        if (!cancelled) setBrowseLoading(false)
-      })
+    setBrowsePage(1)
+    setBrowseHasMore(true)
+    setBrowseNotice(null)
+    if (provider === 'moviebox') {
+      getHomepageCatalog('2', 1)
+        .then((items) => {
+          if (cancelled) return
+          setBrowseItems(items)
+          setBrowseHasMore(items.length > 0)
+        })
+        .catch((e) => {
+          if (!cancelled) showToast(String(e))
+        })
+        .finally(() => {
+          if (!cancelled) setBrowseLoading(false)
+        })
+    } else {
+      getProviderBrowseCatalog(provider)
+        .then((items) => {
+          if (cancelled) return
+          setBrowseItems(items)
+          // Single-page catalogs: 4KHDHub latest list, Stremio top catalog.
+          setBrowseHasMore(false)
+        })
+        .catch((e) => {
+          if (cancelled) return
+          setBrowseItems([])
+          setBrowseHasMore(false)
+          setBrowseNotice(String(e))
+        })
+        .finally(() => {
+          if (!cancelled) setBrowseLoading(false)
+        })
+    }
     return () => {
       cancelled = true
     }
   }, [page, provider, inTauri])
+
+  // Load more Browse pages (MovieBox tab '2' only). Appends page 2+ and
+  // stops when a page comes back empty or repeats what we already have.
+  const loadMoreBrowse = () => {
+    if (provider !== 'moviebox' || browseLoadingMore || !browseHasMore) return
+    const nextPage = browsePage + 1
+    setBrowseLoadingMore(true)
+    getHomepageCatalog('2', nextPage)
+      .then((items) => {
+        setBrowseItems((prev) => {
+          const seen = new Set(prev.map((i) => `${i.id.provider}:${i.id.value}`))
+          const fresh = items.filter((i) => !seen.has(`${i.id.provider}:${i.id.value}`))
+          if (fresh.length === 0) setBrowseHasMore(false)
+          return [...prev, ...fresh]
+        })
+        if (items.length === 0) setBrowseHasMore(false)
+        else setBrowsePage(nextPage)
+      })
+      .catch((e) => showToast(String(e)))
+      .finally(() => setBrowseLoadingMore(false))
+  }
+
+  // Home discovery row: the active provider's browse catalog, first page
+  // only, loaded once per provider. Dramachi has no browsable catalog, so
+  // the row simply stays hidden there — no error, no empty row.
+  useEffect(() => {
+    if (page !== 'home' || homeFeaturedFor === provider) return
+    if (!inTauri) {
+      setHomeFeatured(mockToCatalog().slice(0, 12))
+      setHomeFeaturedFor(provider)
+      return
+    }
+    let cancelled = false
+    const load =
+      provider === 'moviebox'
+        ? getHomepageCatalog('2', 1)
+        : getProviderBrowseCatalog(provider)
+    load
+      .then((items) => {
+        if (!cancelled) setHomeFeatured(items.slice(0, 12))
+      })
+      .catch(() => {
+        if (!cancelled) setHomeFeatured([])
+      })
+      .finally(() => {
+        if (!cancelled) setHomeFeaturedFor(provider)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [page, provider, inTauri, homeFeaturedFor])
 
   // Load page-specific live data
   useEffect(() => {
@@ -2536,6 +2630,31 @@ export default function App() {
                   </motion.div>
                 )}
               </AnimatePresence>
+
+              <AnimatePresence>
+                {!homeQuery.trim() && !mobileSearchActive && homeFeatured.length > 0 && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: 6 }}
+                    transition={SPRING_SNAPPY}
+                    className="w-full mt-8"
+                  >
+                    <DiscoveryRow
+                      title={
+                        provider === 'moviebox'
+                          ? 'Featured on MovieBox'
+                          : provider === 'fourkhdhub'
+                            ? 'Latest on 4KHDHub'
+                            : `Top on ${providerLabel(provider)}`
+                      }
+                      items={homeFeatured}
+                      onOpen={openDetail}
+                      onSeeAll={() => navigateTo('browse')}
+                    />
+                  </motion.div>
+                )}
+              </AnimatePresence>
             </motion.div>
           ) : page === 'browse' ? (
             /* Browse Page */
@@ -2721,12 +2840,14 @@ export default function App() {
                 <p className="text-xs text-[#8A8F98] text-center py-10 px-4">
                   {browseFilter === 'favorites'
                     ? 'No favorites yet.'
-                    : provider !== 'moviebox'
-                      ? `Browse catalog is only available for MovieBox. Use Home Search or switch provider to MovieBox.`
-                      : 'No catalog items available.'}
+                    : browseNotice ??
+                      (provider !== 'moviebox'
+                        ? `Browse catalog is only available for MovieBox. Use Home Search or switch provider to MovieBox.`
+                        : 'No catalog items available.')}
                 </p>
               </LiquidGlass>
               ) : (
+              <>
               <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
                 {filteredBrowseItems.map((item, idx) => (
                   <motion.button
@@ -2763,6 +2884,25 @@ export default function App() {
                   </motion.button>
                 ))}
               </div>
+              {provider === 'moviebox' &&
+                (browseFilter === 'all' ||
+                  browseFilter === 'movie' ||
+                  browseFilter === 'series') &&
+                browseHasMore && (
+                  <div className="flex justify-center pt-2">
+                    <button
+                      onClick={loadMoreBrowse}
+                      disabled={browseLoadingMore}
+                      className="px-5 py-2 rounded-full liquid-glass-pill text-xs text-white hover:text-white/90 transition-colors inline-flex items-center gap-2 disabled:opacity-50"
+                    >
+                      {browseLoadingMore && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      )}
+                      {browseLoadingMore ? 'Loading…' : 'Load more'}
+                    </button>
+                  </div>
+                )}
+              </>
               )}
             </motion.div>
           ) : page === 'history' ? (
