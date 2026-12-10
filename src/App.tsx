@@ -34,10 +34,12 @@ import {
   AppUpdateProgress,
   CatalogItem,
   checkAppUpdate,
+  clearProviderPin,
   deleteDownload,
   deleteLocalFile,
   downloadAppUpdate,
   FavoriteItem,
+  findAlternatives,
   formatBytes,
   getAddons,
   getDownloadedLibrary,
@@ -50,6 +52,7 @@ import {
   getMediaDetails,
   getPlayerPrefs,
   getPlayerState,
+  getProviderPin,
   installAddonPreset,
   openMagnet,
   removeAddon,
@@ -61,6 +64,7 @@ import {
   LiveChannelItem,
   LocalMediaFile,
   MediaDetails,
+  NoProviderInfo,
   openInFolder,
   openInstallSettings,
   pauseDownload,
@@ -74,8 +78,10 @@ import {
   saveUpdateSettings,
   saveWatchProgress,
   searchMedia,
+  setProviderPin,
   startDownload,
   SubtitleOption,
+  SwitchCandidate,
   toggleFavorite,
   UiAddon,
   UiDownloadItem,
@@ -106,6 +112,9 @@ const PROVIDERS: { id: ProviderKind; label: string }[] = [
   { id: 'dramachi', label: 'Dramachi' },
   { id: 'addons', label: 'Stremio' },
 ]
+
+const providerLabel = (id: string): string =>
+  PROVIDERS.find((p) => p.id === id)?.label ?? id
 
 function mockToCatalog(): CatalogItem[] {
   return MOCK_MEDIA.filter((m) => m.type !== 'live').map((m) => ({
@@ -268,6 +277,33 @@ export default function App() {
   const [subtitles, setSubtitles] = useState<SubtitleOption[]>([])
   const [streamsLoading, setStreamsLoading] = useState(false)
   const [selectedRelease, setSelectedRelease] = useState<Release | null>(null)
+  // Provider actually serving the current streams — after an automatic
+  // switch this differs from details.id.provider, and handlePlay must use
+  // servedBy/servedId (provider IDs are not interchangeable).
+  const [servedBy, setServedBy] = useState<ProviderKind>('moviebox')
+  const [servedId, setServedId] = useState<string | null>(null)
+  // Provider the switch moved away from (null when not switched) — drives
+  // the persistent provenance chip ("Full movie · 4KHDHub").
+  const [switchedFrom, setSwitchedFrom] = useState<ProviderKind | null>(null)
+  // Inline status line in the stream area ("Checking Dramachi…"). Set by
+  // the backend's switch-progress events; cleared once streams land.
+  const [switchNote, setSwitchNote] = useState<string | null>(null)
+  // Other providers where a match was found during the switch (drawer).
+  const [alternatives, setAlternatives] = useState<SwitchCandidate[]>([])
+  // Best match scored 0.70–0.89: never auto-played; ask once inline.
+  const [pendingCandidate, setPendingCandidate] = useState<SwitchCandidate | null>(null)
+  // §6 state when no provider has a playable full-length copy.
+  const [noProvider, setNoProvider] = useState<NoProviderInfo | null>(null)
+  // "Switch provider automatically" (Settings, default ON).
+  const [autoSwitch, setAutoSwitch] = useState(true)
+  // Drawer-lazy alternatives + per-title pin.
+  const [drawerAlternatives, setDrawerAlternatives] = useState<SwitchCandidate[]>([])
+  const [drawerAltLoading, setDrawerAltLoading] = useState(false)
+  const [pinnedProvider, setPinnedProvider] = useState<string | null>(null)
+  // Candidates the user rejected in the inline confirm ("No, keep
+  // looking") — blacklisted for this title for the session, so a re-run
+  // never offers the same match again.
+  const rejectedCandidatesRef = useRef<Set<string>>(new Set())
   // The user explicitly accepted playing a preview-only title this once
   // (via "Play preview anyway"); reset on every stream load so each
   // episode asks again.
@@ -510,6 +546,7 @@ export default function App() {
         }
         setAutoUpdate(s.auto_update ?? true)
         setUpdateLastChecked(s.last_update_check ?? 0)
+        setAutoSwitch(s.auto_switch ?? true)
       })
       .catch(() => {})
     getPlayerPrefs()
@@ -522,6 +559,62 @@ export default function App() {
       .then(setHistoryItems)
       .catch(() => {})
   }, [inTauri])
+
+  // Sources drawer: lazily fetch "Also available on" alternatives + the
+  // per-title pin when it opens (not on every stream load — the drawer is
+  // where the "better 1080p elsewhere" upgrade lives, as a choice).
+  useEffect(() => {
+    if (!drawerOpen || !details || !inTauri) return
+    let cancelled = false
+    setDrawerAltLoading(true)
+    findAlternatives(
+      details.title,
+      details.year,
+      details.media_type,
+      selectedSeason,
+      selectedEpisode,
+    )
+      .then((found) => {
+        if (cancelled) return
+        setDrawerAlternatives(found.filter((c) => c.provider !== servedBy))
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setDrawerAltLoading(false)
+      })
+    getProviderPin(details.title, details.year, details.media_type)
+      .then((pin) => {
+        if (!cancelled) setPinnedProvider(pin)
+      })
+      .catch(() => {})
+    return () => {
+      cancelled = true
+    }
+    // Intentionally only on open: the alternatives belong to the title /
+    // episode that was showing when the drawer opened.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [drawerOpen])
+
+  // Per-title pin ("Always use X for this title", design §5).
+  const handleTogglePin = async (candidate: SwitchCandidate) => {
+    if (!details) return
+    try {
+      if (pinnedProvider === candidate.provider) {
+        await clearProviderPin(details.title, details.year, details.media_type)
+        setPinnedProvider(null)
+      } else {
+        await setProviderPin(
+          details.title,
+          details.year,
+          details.media_type,
+          candidate.provider,
+        )
+        setPinnedProvider(candidate.provider)
+      }
+    } catch (e) {
+      showToast(String(e))
+    }
+  }
 
   // Active player bridge: poll the backend every 2s while Android built-in
   // or Desktop MPV/VLC is running. On Android, saves progress every 10s;
@@ -768,12 +861,81 @@ export default function App() {
     setSelectedCatalog(null)
   }
 
+  // Apply one getEpisodeStreams response to stream state: releases,
+  // serving provider (+ id), provenance, pending confirm and §6 state.
+  // The explicit full-length pick is the guard from §7 step 1.
+  const applyStreamsResponse = (
+    res: Awaited<ReturnType<typeof getEpisodeStreams>>,
+    prov: string,
+    id: string,
+  ) => {
+    const served = (res.served_by ?? prov) as ProviderKind
+    setServedBy(served)
+    setServedId(res.served_id ?? id)
+    setReleases(res.releases)
+    setSubtitles(res.subtitles)
+    setSelectedRelease(pickRelease(res.releases))
+    setSelectedSubtitle(res.subtitles[0] ?? null)
+    setAlternatives(res.alternatives ?? [])
+    setPendingCandidate(res.pending_candidate ?? null)
+    setNoProvider(res.no_provider ?? null)
+    setSwitchedFrom((res.switched_from as ProviderKind | null) ?? null)
+    // A landed switch clears the transient status line — the provenance
+    // chip on the Sources pill carries it from here.
+    if (res.switched_from) setSwitchNote(null)
+  }
+
+  // After the user rejects an ambiguous match ("No, keep looking"), move
+  // on: a confident full-length alternative plays, else the next ambiguous
+  // one asks, else the §6 not-found state.
+  const advanceAfterRejection = (alts: SwitchCandidate[]) => {
+    const rejected = rejectedCandidatesRef.current
+    const remaining = alts.filter(
+      (c) => !rejected.has(`${c.provider}:${c.details.id.value}`),
+    )
+    const confident = remaining.find(
+      (c) => c.confidence >= 0.9 && c.releases.some((r) => !isPreviewRelease(r)),
+    )
+    if (confident && details) {
+      const siblings = details.dubs.map((x) => x.subject_id)
+      void loadStreams(confident.provider, confident.details.id.value, selectedSeason, selectedEpisode, siblings, {
+        title: details.title,
+        year: details.year,
+        mediaType: details.media_type,
+        autoSwitch: false,
+      })
+      return
+    }
+    const nextAsk = remaining.find((c) => c.confidence >= 0.7)
+    if (nextAsk) {
+      setPendingCandidate(nextAsk)
+      setAlternatives(remaining)
+      return
+    }
+    setPendingCandidate(null)
+    setNoProvider({
+      checked: [
+        ...(details ? [details.id.provider] : []),
+        ...alts.map((c) => c.provider),
+      ].filter((v, i, a) => a.indexOf(v) === i),
+      preview_only: false,
+      unreachable: [],
+      unchecked: [],
+    })
+  }
+
   const loadStreams = async (
     prov: string,
     id: string,
     season: number,
     episode: number,
     siblings: string[],
+    opts: {
+      title?: string | null
+      year?: string | null
+      mediaType?: string | null
+      autoSwitch?: boolean | null
+    } = {},
   ) => {
     if (!inTauri) return
     const seq = ++streamSeqRef.current
@@ -783,20 +945,63 @@ export default function App() {
     setSelectedRelease(null)
     setPreviewAcked(false)
     setSelectedSubtitle(null)
+    setServedBy(prov as ProviderKind)
+    setServedId(id)
+    setSwitchedFrom(null)
+    setSwitchNote(null)
+    setAlternatives([])
+    setPendingCandidate(null)
+    setNoProvider(null)
+    // Live §4 status line: the backend emits the §1 trigger first ("Only
+    // a 15-min preview on MovieBox — checking other providers…"), then one
+    // event per provider tried ("Checking Dramachi…").
+    let unlistenTrigger: (() => void) | null = null
+    let unlistenProgress: (() => void) | null = null
     try {
-      const res = await getEpisodeStreams(prov, id, season, episode, siblings)
+      unlistenTrigger = await listen<{ reason: string; from: string }>(
+        'provider-switch-trigger',
+        (event) => {
+          const fromLabel = providerLabel(event.payload.from)
+          setSwitchNote(
+            event.payload.reason === 'preview_only'
+              ? `Only a 15-min preview on ${fromLabel} — checking other providers…`
+              : event.payload.reason === 'preferred_unreachable'
+                ? `Couldn't reach ${fromLabel} — checking other providers…`
+                : `No streams on ${fromLabel} — checking other providers…`,
+          )
+        },
+      )
+      unlistenProgress = await listen<string>('provider-switch-progress', (event) => {
+        setSwitchNote(`Checking ${providerLabel(event.payload)}…`)
+      })
+      const res = await getEpisodeStreams(prov, id, season, episode, siblings, {
+        title: opts.title ?? details?.title ?? selectedCatalog?.title ?? null,
+        year: opts.year ?? details?.year ?? selectedCatalog?.year ?? null,
+        mediaType: opts.mediaType ?? details?.media_type ?? selectedCatalog?.media_type ?? null,
+        autoSwitch: opts.autoSwitch ?? autoSwitch,
+      })
       if (seq !== streamSeqRef.current) return
-      setReleases(res.releases)
-      setSubtitles(res.subtitles)
-      // Full-length first: never auto-pick a preview when a full stream
-      // exists in the same list (the backend sort usually guarantees this,
-      // but make it explicit — a one-line guard, not a sort assumption).
-      setSelectedRelease(pickRelease(res.releases))
-      setSelectedSubtitle(res.subtitles[0] ?? null)
+      applyStreamsResponse(res, prov, id)
+      // A rejected candidate must never be offered again: if the backend
+      // returned the same one (e.g. after Retry), advance past it.
+      if (res.pending_candidate) {
+        const key = `${res.pending_candidate.provider}:${res.pending_candidate.details.id.value}`
+        if (rejectedCandidatesRef.current.has(key)) {
+          advanceAfterRejection(res.alternatives ?? [])
+        }
+      }
     } catch (e) {
       if (seq === streamSeqRef.current) showToast(String(e))
     } finally {
-      if (seq === streamSeqRef.current) setStreamsLoading(false)
+      unlistenTrigger?.()
+      unlistenProgress?.()
+      if (seq === streamSeqRef.current) {
+        setStreamsLoading(false)
+        // The transient status line ends with the load — a landed switch
+        // is carried by the provenance chip, a pending match by the
+        // confirm box, a failure by the §6 state.
+        setSwitchNote(null)
+      }
     }
   }
 
@@ -814,6 +1019,15 @@ export default function App() {
     setStreamsLoading(false)
     setDrawerOpen(false)
     setCmdOpen(false)
+    setServedBy(item.id.provider)
+    setServedId(item.id.value)
+    setSwitchedFrom(null)
+    setSwitchNote(null)
+    setAlternatives([])
+    setPendingCandidate(null)
+    setNoProvider(null)
+    setDrawerAlternatives([])
+    setPinnedProvider(null)
 
     if (!inTauri) {
       setDetailsLoading(false)
@@ -863,7 +1077,11 @@ export default function App() {
       setSelectedSeason(se)
       setSelectedEpisode(ep)
       const siblings = d.dubs.map((x) => x.subject_id)
-      loadStreams(d.id.provider, d.id.value, se, ep, siblings)
+      loadStreams(d.id.provider, d.id.value, se, ep, siblings, {
+        title: d.title,
+        year: d.year,
+        mediaType: d.media_type,
+      })
     } catch (e) {
       if (detailSeq === detailSeqRef.current) showToast(String(e))
     } finally {
@@ -876,7 +1094,64 @@ export default function App() {
     setSelectedSeason(se)
     setSelectedEpisode(ep)
     const siblings = details.dubs.map((x) => x.subject_id)
-    loadStreams(details.id.provider, details.id.value, se, ep, siblings)
+    // Episode changes re-run the switch per episode (§1 series nuance):
+    // S01E01 can be full-length on MovieBox while S01E03 is preview-only.
+    loadStreams(details.id.provider, details.id.value, se, ep, siblings, {
+      title: details.title,
+      year: details.year,
+      mediaType: details.media_type,
+    })
+  }
+
+  // Manual fallback (auto-switch OFF): the countermeasures Option 2
+  // button. Finds the best full-length match elsewhere and plays it from
+  // there; an ambiguous match asks inline instead of auto-playing.
+  const handleTryAnotherProvider = async () => {
+    if (!details || !inTauri) return
+    setStreamsLoading(true)
+    setSwitchNote('Checking other providers…')
+    try {
+      const found = await findAlternatives(
+        details.title,
+        details.year,
+        details.media_type,
+        selectedSeason,
+        selectedEpisode,
+      )
+      const full =
+        found.find(
+          (c) => c.confidence >= 0.9 && c.releases.some((r) => !isPreviewRelease(r)),
+        ) ?? found.find((c) => c.releases.some((r) => !isPreviewRelease(r)))
+      if (full) {
+        const siblings = details.dubs.map((x) => x.subject_id)
+        await loadStreams(full.provider, full.details.id.value, selectedSeason, selectedEpisode, siblings, {
+          title: details.title,
+          year: details.year,
+          mediaType: details.media_type,
+          autoSwitch: false,
+        })
+        return
+      }
+      const ask = found.find((c) => c.confidence >= 0.7)
+      if (ask) {
+        setPendingCandidate(ask)
+        setAlternatives(found)
+        return
+      }
+      // findAlternatives walks MovieBox + Dramachi + 4KHDHub in the
+      // default config (Addons only when a stream addon is installed).
+      setNoProvider({
+        checked: ['moviebox', 'fourkhdhub', 'dramachi'],
+        preview_only: false,
+        unreachable: [],
+        unchecked: [],
+      })
+    } catch (e) {
+      showToast(String(e))
+    } finally {
+      setStreamsLoading(false)
+      setSwitchNote(null)
+    }
   }
 
   // Next episode in the flat season/episode list (reused by handlePlayNextEpisode).
@@ -918,8 +1193,11 @@ export default function App() {
     }
     const item = details
     const title = item.title
-    const prov = item.id.provider
-    const id = item.id.value
+    // Play from the provider actually serving the streams — after an
+    // automatic switch this is Dramachi/4KHDHub, not the detail page's
+    // provider, and the subject id is that provider's own id.
+    const prov = servedBy
+    const id = servedId ?? item.id.value
     if (!inTauri) {
       showToast(`Preview mode: launch via Tauri to play ${title} in ${player}`)
       return
@@ -934,15 +1212,23 @@ export default function App() {
       if (!rel) {
         const siblings = item.dubs.map((x) => x.subject_id)
         const streamSeq = ++streamSeqRef.current
-        const res = await getEpisodeStreams(prov, id, selectedSeason, selectedEpisode, siblings)
+        const res = await getEpisodeStreams(prov, id, selectedSeason, selectedEpisode, siblings, {
+          title: item.title,
+          year: item.year,
+          mediaType: item.media_type,
+          autoSwitch,
+        })
         if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
-        setReleases(res.releases)
-        setSubtitles(res.subtitles)
+        applyStreamsResponse(res, prov, id)
         allReleases = res.releases
         rel = pickRelease(res.releases)
         activeSub = res.subtitles[0] ?? null
-        setSelectedRelease(rel)
-        setSelectedSubtitle(activeSub)
+        if (!rel && res.pending_candidate) {
+          showToast(
+            `Found a possible match on ${providerLabel(res.pending_candidate.provider)} — confirm it above first`,
+          )
+          return
+        }
       }
       if (!rel) {
         showToast('No playable stream sources available')
@@ -1056,16 +1342,26 @@ export default function App() {
     setLaunchingPlayer(true)
     try {
       const siblings = item.dubs.map((x) => x.subject_id)
-      const res = await getEpisodeStreams(item.id.provider, item.id.value, target.se, target.ep, siblings)
+      // Next-episode auto-play re-runs the switch for the new episode
+      // instead of assuming the same provider still serves it.
+      const res = await getEpisodeStreams(item.id.provider, item.id.value, target.se, target.ep, siblings, {
+        title: item.title,
+        year: item.year,
+        mediaType: item.media_type,
+        autoSwitch,
+      })
       if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
-      setReleases(res.releases)
-      setSubtitles(res.subtitles)
+      applyStreamsResponse(res, item.id.provider, item.id.value)
       const nextRel = pickRelease(res.releases)
       const nextSub = res.subtitles[0] ?? null
-      setSelectedRelease(nextRel)
-      setSelectedSubtitle(nextSub)
       if (!nextRel) {
-        showToast(`No streams found for S${target.se}E${target.ep}`)
+        if (res.pending_candidate) {
+          showToast(
+            `Found a possible match for S${target.se}E${target.ep} on ${providerLabel(res.pending_candidate.provider)} — confirm it on the detail page`,
+          )
+        } else {
+          showToast(`No streams found for S${target.se}E${target.ep}`)
+        }
         return
       }
       // A torrent-only next episode opens in a torrent app, never in the
@@ -1090,8 +1386,8 @@ export default function App() {
       const preceding = getPrevEpisode(target.se, target.ep)
       const req = {
         player,
-        provider: item.id.provider,
-        subject_id: item.id.value,
+        provider: (res.served_by ?? item.id.provider) as ProviderKind,
+        subject_id: res.served_id ?? item.id.value,
         title: item.title,
         cover_url: item.poster_url,
         media_type: item.media_type,
@@ -1123,8 +1419,8 @@ export default function App() {
       showToast(msg)
       if ((isAndroid && player === 'builtin') || !isAndroid) {
         androidTrackRef.current = {
-          provider: item.id.provider,
-          subjectId: item.id.value,
+          provider: (res.served_by ?? item.id.provider) as ProviderKind,
+          subjectId: res.served_id ?? item.id.value,
           season: target.se,
           episode: target.ep,
           duration: 0,
@@ -1149,24 +1445,25 @@ export default function App() {
     handlePlayPrevEpisodeRef.current = handlePlayPrevEpisode
   })
 
-  const handleDownload = async () => {
+  const handleDownload = async (releaseOverride?: Release) => {
     if (!inTauri) {
       showToast('Launch via Tauri to download media')
       return
     }
-    if (!selectedRelease || !details) {
+    const rel = releaseOverride ?? selectedRelease
+    if (!rel || !details) {
       showToast('Select a stream source first')
       return
     }
     try {
       const isSeries = details.media_type === 'series' || details.seasons.length > 0
       const item = await startDownload({
-        provider: details.id.provider,
+        provider: servedBy,
         title: details.title,
         is_series: isSeries,
         season: selectedSeason,
         episode: selectedEpisode,
-        release: selectedRelease,
+        release: rel,
       })
       showToast(`Download started: ${item.title}`)
     } catch (e) {
@@ -1219,12 +1516,20 @@ export default function App() {
     }, 150)
   }
 
-  const persistSettings = (nextPlayer: string, nextProvider: ProviderKind, nextDir: string) => {
+  const persistSettings = (
+    nextPlayer: string,
+    nextProvider: ProviderKind,
+    nextDir: string,
+    nextAutoSwitch: boolean = autoSwitch,
+  ) => {
     setPlayer(nextPlayer)
     setProvider(nextProvider)
     setDownloadDir(nextDir)
+    setAutoSwitch(nextAutoSwitch)
     if (inTauri) {
-      saveSettings(nextPlayer, nextProvider, nextDir).catch((e) => showToast(String(e)))
+      saveSettings(nextPlayer, nextProvider, nextDir, nextAutoSwitch).catch((e) =>
+        showToast(String(e)),
+      )
     }
   }
 
@@ -1788,11 +2093,30 @@ export default function App() {
                         </span>
                       </motion.button>
 
+                      {/* Provenance chip: persistent, not a toast — shows
+                          where the streams actually came from after a
+                          switch. Tap opens the drawer (alternatives). */}
+                      {switchedFrom && (
+                        <motion.button
+                          whileHover={{ scale: 1.02 }}
+                          whileTap={{ scale: 0.97 }}
+                          transition={SPRING_SNAPPY}
+                          onClick={() => setDrawerOpen(true)}
+                          title={`Switched from ${providerLabel(switchedFrom)} — tap for other sources`}
+                          className="h-9 px-3 rounded-full bg-white/[0.08] border border-white/[0.12] text-xs text-zinc-100 inline-flex items-center gap-1.5"
+                        >
+                          <span>
+                            Full {details?.media_type === 'series' ? 'episode' : 'movie'} ·{' '}
+                            {providerLabel(servedBy)}
+                          </span>
+                        </motion.button>
+                      )}
+
                       <motion.button
                         whileHover={{ scale: 1.02 }}
                         whileTap={{ scale: 0.97 }}
                         transition={SPRING_SNAPPY}
-                        onClick={handleDownload}
+                        onClick={() => void handleDownload()}
                         className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-200 inline-flex items-center gap-1.5"
                       >
                         <Download className="w-3.5 h-3.5" />
@@ -1828,8 +2152,8 @@ export default function App() {
                       <div className="mt-4 rounded-[14px] border border-amber-400/30 bg-amber-400/[0.08] px-4 py-3 flex flex-wrap items-center gap-3">
                         <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
                         <p className="flex-1 min-w-[200px] text-xs text-amber-100/90">
-                          Only a 15-min preview is available for this title on MovieBox — it will
-                          stop at 15 minutes.
+                          Only a 15-min preview is available for this title on{' '}
+                          {providerLabel(servedBy)} — it will stop at 15 minutes.
                         </p>
                         <button
                           onClick={() => {
@@ -1840,6 +2164,132 @@ export default function App() {
                         >
                           Play preview anyway
                         </button>
+                      </div>
+                    )}
+
+                    {/* Switch status line (§4): "Checking Dramachi…" while the walk runs. */}
+                    {switchNote && streamsLoading && (
+                      <div className="mt-4 flex items-center gap-2 text-xs text-[#8A8F98]">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>{switchNote}</span>
+                      </div>
+                    )}
+
+                    {/* Ambiguous match (0.70–0.89): ask once, inline — never auto-play. */}
+                    {pendingCandidate && !streamsLoading && (
+                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.05] px-4 py-3 flex flex-wrap items-center gap-3">
+                        <p className="flex-1 min-w-[200px] text-xs text-zinc-200">
+                          Found {pendingCandidate.details.title}
+                          {pendingCandidate.details.year
+                            ? ` (${pendingCandidate.details.year})`
+                            : ''}{' '}
+                          on {providerLabel(pendingCandidate.provider)} — is this the same{' '}
+                          {details?.media_type === 'series' ? 'show' : 'movie'}?
+                        </p>
+                        <button
+                          onClick={() => {
+                            const c = pendingCandidate
+                            if (!details) return
+                            const siblings = details.dubs.map((x) => x.subject_id)
+                            void loadStreams(c.provider, c.details.id.value, selectedSeason, selectedEpisode, siblings, {
+                              title: details.title,
+                              year: details.year,
+                              mediaType: details.media_type,
+                              autoSwitch: false,
+                            })
+                          }}
+                          className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                        >
+                          Yes, play
+                        </button>
+                        <button
+                          onClick={() => {
+                            rejectedCandidatesRef.current.add(
+                              `${pendingCandidate.provider}:${pendingCandidate.details.id.value}`,
+                            )
+                            advanceAfterRejection(alternatives)
+                          }}
+                          className="h-8 px-4 rounded-full liquid-glass-pill text-xs text-zinc-200 transition-colors"
+                        >
+                          No, keep looking
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Manual fallback when auto-switch is OFF (§8 step 2 button). */}
+                    {!autoSwitch &&
+                      !streamsLoading &&
+                      details &&
+                      !pendingCandidate &&
+                      !noProvider &&
+                      (previewOnly || releases.length === 0) && (
+                        <div className="mt-4">
+                          <button
+                            onClick={() => void handleTryAnotherProvider()}
+                            className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                          >
+                            Try another provider
+                          </button>
+                          <p className="text-[11px] text-[#8A8F98] mt-2">
+                            Look for a full-length copy on Dramachi or 4KHDHub.
+                          </p>
+                        </div>
+                      )}
+
+                    {/* §6 empty states, in place of the stream list. */}
+                    {noProvider && !streamsLoading && details && (
+                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 space-y-2">
+                        {noProvider.unreachable.length > 0 ? (
+                          <p className="text-xs text-zinc-200">
+                            Couldn&apos;t reach{' '}
+                            {noProvider.unreachable.map(providerLabel).join(', ')} — its
+                            results aren&apos;t in this check.
+                          </p>
+                        ) : noProvider.preview_only ? (
+                          <p className="text-xs text-zinc-200">
+                            Only a 15-min preview exists for this title.
+                          </p>
+                        ) : (
+                          <p className="text-xs text-zinc-200">
+                            Not available on any provider right now.
+                          </p>
+                        )}
+                        <p className="text-[11px] text-[#8A8F98]">
+                          Checked: {noProvider.checked.map(providerLabel).join(', ') || '—'}
+                          {(noProvider.unchecked ?? []).length > 0
+                            ? ` · Not checked (ran out of time): ${(noProvider.unchecked ?? []).map(providerLabel).join(', ')}`
+                            : ''}
+                        </p>
+                        {!noProvider.preview_only && noProvider.unreachable.length === 0 && (
+                          <p className="text-[11px] text-[#8A8F98]">
+                            Check the spelling or year, or try again later — catalogs change.
+                            Installing a Stremio stream addon would widen the search.
+                          </p>
+                        )}
+                        {selectedRelease && !isPreviewRelease(selectedRelease) && (
+                          <button
+                            onClick={() => void handleDownload()}
+                            className="h-8 px-4 rounded-full liquid-glass-pill text-xs text-zinc-200 transition-colors"
+                          >
+                            Download full {selectedRelease.quality ?? 'copy'}
+                          </button>
+                        )}
+                        <div>
+                          <button
+                            onClick={() => {
+                              if (!details) return
+                              const siblings = details.dubs.map((x) => x.subject_id)
+                              void loadStreams(details.id.provider, details.id.value, selectedSeason, selectedEpisode, siblings, {
+                                title: details.title,
+                                year: details.year,
+                                mediaType: details.media_type,
+                              })
+                            }}
+                            className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                          >
+                            Retry
+                          </button>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -2803,7 +3253,9 @@ export default function App() {
                     <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                       <div>
                         <p className="text-xs font-medium text-white">Active Provider</p>
-                        <p className="text-[11px] text-[#8A8F98]">Default search & stream source</p>
+                        <p className="text-[11px] text-[#8A8F98]">
+                          Default search & stream source · Also used for automatic switching
+                        </p>
                       </div>
                       <div className="flex flex-wrap gap-1 bg-black/30 p-1 rounded-full border border-white/[0.08] self-start sm:self-auto">
                         {PROVIDERS.map((prov) => (
@@ -2827,6 +3279,30 @@ export default function App() {
                           </button>
                         ))}
                       </div>
+                    </div>
+
+                    <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-medium text-white">
+                          Switch provider automatically
+                        </p>
+                        <p className="text-[11px] text-[#8A8F98]">
+                          When the current provider only has a 15-min preview — or nothing at
+                          all — try Dramachi / 4KHDHub for the same title instead
+                        </p>
+                      </div>
+                      <button
+                        onClick={() =>
+                          persistSettings(player, provider, downloadDir, !autoSwitch)
+                        }
+                        className={`px-3 py-1 rounded-full text-xs border transition-colors ${
+                          autoSwitch
+                            ? 'bg-white text-[#08090A] border-white font-medium'
+                            : 'bg-black/30 text-[#8A8F98] border-white/[0.08] hover:text-white'
+                        }`}
+                      >
+                        Auto-switch: {autoSwitch ? 'On' : 'Off'}
+                      </button>
                     </div>
 
                     <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
@@ -3190,6 +3666,11 @@ export default function App() {
                                   <span className="font-mono text-xs font-semibold">
                                     {rel.quality ?? 'Auto'}
                                   </span>
+                                  {isPreviewRelease(rel) && (
+                                    <span className="text-[10px] text-amber-300 shrink-0">
+                                      Preview
+                                    </span>
+                                  )}
                                   <span className="text-[11px] text-[#8A8F98] truncate">
                                     {label}
                                   </span>
@@ -3207,6 +3688,97 @@ export default function App() {
                         )}
                       </div>
                     </div>
+
+                    {/* Also available on (§5): every provider where a match
+                        was found. Tapping one switches playback to it. Only
+                        rendered when something was found — never empty. */}
+                    {(drawerAltLoading || drawerAlternatives.length > 0) && (
+                      <div>
+                        <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2">
+                          Also available on
+                        </p>
+                        {drawerAltLoading && drawerAlternatives.length === 0 ? (
+                          <p className="text-xs text-[#8A8F98]">Checking other providers…</p>
+                        ) : (
+                          <div className="space-y-1.5">
+                            {drawerAlternatives.map((cand) => {
+                              const best =
+                                cand.releases.find((r) => !isPreviewRelease(r)) ??
+                                cand.releases[0]
+                              const isPinned = pinnedProvider === cand.provider
+                              return (
+                                <div
+                                  key={`${cand.provider}-${cand.details.id.value}`}
+                                  className="w-full p-2.5 rounded-[14px] border bg-white/[0.02] border-white/[0.06] text-zinc-300"
+                                >
+                                  <button
+                                    onClick={() => {
+                                      if (!details) return
+                                      setDrawerOpen(false)
+                                      const siblings = details.dubs.map((x) => x.subject_id)
+                                      void loadStreams(
+                                        cand.provider,
+                                        cand.details.id.value,
+                                        selectedSeason,
+                                        selectedEpisode,
+                                        siblings,
+                                        {
+                                          title: details.title,
+                                          year: details.year,
+                                          mediaType: details.media_type,
+                                          autoSwitch: false,
+                                        },
+                                      )
+                                    }}
+                                    className="w-full text-left flex items-center justify-between gap-2"
+                                  >
+                                    <span className="min-w-0">
+                                      <span className="flex items-center gap-2">
+                                        <span className="font-mono text-xs font-semibold text-white">
+                                          {providerLabel(cand.provider)}
+                                        </span>
+                                        <span className="text-[11px] text-[#8A8F98]">
+                                          {best?.quality ?? 'Auto'}
+                                        </span>
+                                        {best && (
+                                          <span
+                                            className={`text-[10px] shrink-0 ${
+                                              isPreviewRelease(best)
+                                                ? 'text-amber-300'
+                                                : 'text-emerald-300'
+                                            }`}
+                                          >
+                                            {isPreviewRelease(best) ? 'Preview' : 'Full'}
+                                          </span>
+                                        )}
+                                        {best?.language && (
+                                          <span className="text-[11px] text-[#8A8F98] truncate">
+                                            {best.language}
+                                          </span>
+                                        )}
+                                      </span>
+                                      <span className="block font-mono text-[10px] text-[#8A8F98] mt-0.5 truncate">
+                                        {cand.details.title}
+                                        {cand.details.year ? ` (${cand.details.year})` : ''}
+                                      </span>
+                                    </span>
+                                    <ChevronRight className="w-3.5 h-3.5 text-[#8A8F98] shrink-0" />
+                                  </button>
+                                  <button
+                                    onClick={() => void handleTogglePin(cand)}
+                                    className="mt-1.5 text-[11px] text-[#8A8F98] hover:text-white transition-colors"
+                                  >
+                                    {isPinned
+                                      ? `Pinned to ${providerLabel(cand.provider)} — tap to remove`
+                                      : `Always use ${providerLabel(cand.provider)} for this title`}
+                                  </button>
+                                </div>
+                              )
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    )}
 
                     <div>
                       <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2 flex items-center gap-1.5">
@@ -3241,6 +3813,12 @@ export default function App() {
                           </button>
                         ))}
                       </div>
+                      {/* Switched titles get no subtitles in v1 — disclosed, not hidden. */}
+                      {servedBy !== 'moviebox' && (
+                        <p className="text-[11px] text-[#8A8F98] mt-2">
+                          Subtitles unavailable on {providerLabel(servedBy)}.
+                        </p>
+                      )}
                     </div>
                   </div>
                 </div>

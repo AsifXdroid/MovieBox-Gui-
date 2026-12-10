@@ -1,5 +1,6 @@
 use crate::providers::addons::models::InstalledAddon;
 use crate::providers::models::ProviderKind;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,15 @@ pub struct Config {
     pub player_volume: f32,
     pub playback_speed: f32,
     pub auto_next: bool,
+    /// Automatic provider switching (design Part 3 §5): when true, a
+    /// preview-only / no-streams title is retried on the next provider in
+    /// the §2 order instead of dead-ending. Default ON.
+    pub auto_switch: bool,
+    /// Per-title provider pins ("Always use X for this title"), keyed by
+    /// normalised title + year + type — see `providers::matcher::pin_key`.
+    /// A pin is a preference, not a lock: if the pinned provider has no
+    /// playable copy, the normal §2 order runs.
+    pub provider_pins: HashMap<String, ProviderKind>,
     pub download_dir: Option<String>,
     pub vlc_path: Option<String>,
     pub mpv_path: Option<String>,
@@ -61,6 +71,8 @@ impl Default for Config {
             player_volume: 1.0,
             playback_speed: 1.0,
             auto_next: true,
+            auto_switch: true,
+            provider_pins: HashMap::new(),
             download_dir: None,
             vlc_path: None,
             mpv_path: None,

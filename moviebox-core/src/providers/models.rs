@@ -331,6 +331,84 @@ impl Release {
     }
 }
 
+/// Why the switcher left the preferred provider (design Part 3 §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchReason {
+    /// Every release on the preferred provider is a capped preview.
+    PreviewOnly,
+    /// The preferred provider returned no streams for this episode.
+    NoStreams,
+    /// The preferred provider errored (network / rate-limit / timeout) — it
+    /// is unreachable, not missing, so the switch is a fallback, not a
+    /// verdict that the title is absent there.
+    PreferredUnreachable,
+}
+
+/// One provider's match for a title, with the releases that prove it is
+/// playable. Serialised to the frontend for the "Also available on" drawer
+/// and the inline ambiguous-match confirm.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchCandidate {
+    pub provider: ProviderKind,
+    pub details: MediaDetails,
+    pub releases: Vec<Release>,
+    pub confidence: f32,
+}
+
+/// Structured "no provider has it" outcome (design Part 3 §6). `checked` is
+/// every provider actually searched; `unreachable` is providers that errored
+/// (network / rate-limit / timeout — never treated as "missing"); `unchecked`
+/// is providers the ~12 s budget ran out before trying.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoProviderInfo {
+    pub checked: Vec<ProviderKind>,
+    pub preview_only: bool,
+    pub unreachable: Vec<ProviderKind>,
+    #[serde(default)]
+    pub unchecked: Vec<ProviderKind>,
+}
+
+/// Outcome of `MovieBoxService::resolve_playable_source`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SwitchOutcome {
+    /// The preferred provider has a full-length release — stay, no switch.
+    Stayed { releases: Vec<Release> },
+    /// Confident match (≥ 0.90) on another provider — auto-switched.
+    Switched {
+        candidate: SwitchCandidate,
+        reason: SwitchReason,
+        alternatives: Vec<SwitchCandidate>,
+    },
+    /// Best match is 0.70–0.89 — never auto-play; the frontend asks once
+    /// inline and plays only on confirmation.
+    NeedsConfirmation {
+        candidate: SwitchCandidate,
+        alternatives: Vec<SwitchCandidate>,
+    },
+    /// No provider has a playable full-length copy.
+    NotFound {
+        info: NoProviderInfo,
+        /// The preferred provider's releases when they exist but are all
+        /// previews — the frontend offers "Play the 15-min preview anyway"
+        /// (and a full-480p download where one exists) from these.
+        preview_releases: Vec<Release>,
+    },
+}
+
+impl SwitchOutcome {
+    /// Releases to show / play for this outcome, if any.
+    pub fn releases(&self) -> &[Release] {
+        match self {
+            Self::Stayed { releases } => releases,
+            Self::Switched { candidate, .. } => &candidate.releases,
+            Self::NeedsConfirmation { .. } => &[],
+            Self::NotFound { preview_releases, .. } => preview_releases,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlaybackSource {
     pub provider: ProviderKind,

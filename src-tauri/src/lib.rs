@@ -15,19 +15,20 @@ use moviebox_tui::download::{self, safe_file_stem};
 use moviebox_tui::favorites::{FavoriteItem, FavoritesManager};
 use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
 use moviebox_tui::player::{self, PlayerKind};
+use moviebox_tui::providers::matcher::{parse_year, pin_key};
 use moviebox_tui::providers::addons::client::AddonClient;
 use moviebox_tui::providers::addons::models::{
     addon_preset, build_debrid_manifest_url, debrid_provider_of, strip_debrid_segment,
     InstalledAddon,
 };
 use moviebox_tui::providers::models::{
-    CatalogItem, MediaDetails, ProviderKind, Release, ResolutionIntent, SubtitleOption,
+    CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderKind, Release,
+    ResolutionIntent, SubtitleOption, SwitchCandidate, SwitchOutcome, SwitchReason,
 };
 use moviebox_tui::providers::tv::{Channel, M3UParser};
-use moviebox_tui::providers::ReleaseProvider;
-use moviebox_tui::service::MovieBoxService;
+use moviebox_tui::service::{MovieBoxService, SwitchProgress, SwitchProgressCallback};
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Emitter, State};
 use tokio::sync::Mutex;
 
 #[cfg(target_os = "android")]
@@ -103,6 +104,30 @@ pub struct AppState {
 pub struct StreamsResponse {
     pub releases: Vec<Release>,
     pub subtitles: Vec<SubtitleOption>,
+    /// Cache key of the provider actually serving these releases
+    /// ("moviebox" | "fourkhdhub" | "dramachi" | "addons"). May differ from
+    /// the requested provider after an automatic switch.
+    pub served_by: String,
+    /// Provider-scoped subject id on `served_by` — the id `play_media`
+    /// must use (provider IDs are not interchangeable).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_id: Option<String>,
+    /// Provider the switch moved away from, when a switch happened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switched_from: Option<String>,
+    /// "preview_only" | "no_streams" | "preferred_unreachable", when switched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_reason: Option<String>,
+    /// Other providers where a match was found during the switch.
+    #[serde(default)]
+    pub alternatives: Vec<SwitchCandidate>,
+    /// Best match scored 0.70–0.89: never auto-played; the frontend asks
+    /// once inline and plays only on confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_candidate: Option<SwitchCandidate>,
+    /// Set when no provider has a playable full-length copy (§6 states).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_provider: Option<NoProviderInfo>,
 }
 
 #[derive(Serialize)]
@@ -144,6 +169,8 @@ pub struct UiSettings {
     pub auto_update: bool,
     /// Epoch seconds of the last update check (0 = never).
     pub last_update_check: u64,
+    /// Automatic provider switching (design Part 3 §5). Default ON.
+    pub auto_switch: bool,
 }
 
 #[derive(Deserialize)]
@@ -246,68 +273,215 @@ async fn get_media_details(
         .map_err(|e| e.user_message(kind))
 }
 
+/// Providers the user has enabled in config — reused as the auto-switch
+/// inclusion list (design §5). A disabled provider is never tried
+/// automatically. BDIX is never included: Bangladesh-only, unreachable
+/// from India.
+fn enabled_providers(cfg: &config::Config) -> Vec<ProviderKind> {
+    let mut out = Vec::new();
+    if cfg.moviebox_enabled {
+        out.push(ProviderKind::MovieBox);
+    }
+    if cfg.fourkhdhub_enabled {
+        out.push(ProviderKind::FourKHdHub);
+    }
+    if cfg.dramachi_enabled {
+        out.push(ProviderKind::Dramachi);
+    }
+    if cfg.addons_enabled {
+        out.push(ProviderKind::Addons);
+    }
+    out
+}
+
+fn parse_media_type(value: Option<&str>) -> Option<MediaType> {
+    match value?.trim().to_ascii_lowercase().as_str() {
+        "series" | "tv" | "show" => Some(MediaType::Series),
+        "movie" | "film" => Some(MediaType::Movie),
+        _ => None,
+    }
+}
+
+fn switch_reason_str(reason: SwitchReason) -> &'static str {
+    match reason {
+        SwitchReason::PreviewOnly => "preview_only",
+        SwitchReason::NoStreams => "no_streams",
+        SwitchReason::PreferredUnreachable => "preferred_unreachable",
+    }
+}
+
+fn empty_streams_response(served_by: ProviderKind, served_id: String) -> StreamsResponse {
+    StreamsResponse {
+        releases: Vec::new(),
+        subtitles: Vec::new(),
+        served_by: served_by.cache_key().to_string(),
+        served_id: Some(served_id),
+        switched_from: None,
+        switch_reason: None,
+        alternatives: Vec::new(),
+        pending_candidate: None,
+        no_provider: None,
+    }
+}
+
+/// Turn a `SwitchOutcome` into the frontend's `StreamsResponse`, fetching
+/// MovieBox subtitles only when MovieBox is still the serving provider.
+/// A switched title gets no subtitles in v1 — the drawer discloses that
+/// instead of hiding it (design §7b).
+async fn streams_response_from_outcome(
+    state: &AppState,
+    outcome: SwitchOutcome,
+    preferred: ProviderKind,
+    preferred_id: &str,
+    sibling_ids: &[String],
+    season: usize,
+    episode: usize,
+) -> StreamsResponse {
+    match outcome {
+        SwitchOutcome::Stayed { releases } => {
+            let mut subtitles = Vec::new();
+            if preferred == ProviderKind::MovieBox {
+                let rid = releases
+                    .iter()
+                    .find_map(|r| r.resource_id.as_deref())
+                    .unwrap_or("");
+                if let Ok(caps) = state
+                    .service
+                    .get_ext_captions(preferred_id, rid, sibling_ids, season, episode)
+                    .await
+                {
+                    subtitles = caps;
+                }
+            }
+            StreamsResponse {
+                releases,
+                subtitles,
+                served_by: preferred.cache_key().to_string(),
+                served_id: Some(preferred_id.to_string()),
+                switched_from: None,
+                switch_reason: None,
+                alternatives: Vec::new(),
+                pending_candidate: None,
+                no_provider: None,
+            }
+        }
+        SwitchOutcome::Switched {
+            candidate,
+            reason,
+            alternatives,
+        } => StreamsResponse {
+            releases: candidate.releases,
+            subtitles: Vec::new(),
+            served_by: candidate.provider.cache_key().to_string(),
+            served_id: Some(candidate.details.id.value),
+            switched_from: Some(preferred.cache_key().to_string()),
+            switch_reason: Some(switch_reason_str(reason).to_string()),
+            alternatives,
+            pending_candidate: None,
+            no_provider: None,
+        },
+        SwitchOutcome::NeedsConfirmation {
+            candidate,
+            alternatives,
+        } => {
+            // Nothing playable yet — the frontend asks once inline.
+            let mut resp = empty_streams_response(preferred, preferred_id.to_string());
+            resp.pending_candidate = Some(candidate);
+            resp.alternatives = alternatives;
+            resp
+        }
+        SwitchOutcome::NotFound {
+            info,
+            preview_releases,
+        } => {
+            // The preview releases ride along so the frontend can offer
+            // "Play the 15-min preview anyway" (§6, preview-only case).
+            let mut resp = empty_streams_response(preferred, preferred_id.to_string());
+            resp.releases = preview_releases;
+            resp.no_provider = Some(info);
+            resp
+        }
+    }
+}
+
 #[tauri::command]
 async fn get_episode_streams(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     provider: String,
     id: String,
     season: usize,
     episode: usize,
     sibling_ids: Vec<String>,
+    title: Option<String>,
+    year: Option<String>,
+    media_type: Option<String>,
+    auto_switch: Option<bool>,
 ) -> Result<StreamsResponse, String> {
     let kind = parse_provider(Some(&provider));
-    let releases = match kind {
-        ProviderKind::MovieBox => state
-            .service
-            .client
-            .episode_streams(&id, season, episode)
-            .await
-            .map_err(|e| e.user_message(kind))?,
-        ProviderKind::FourKHdHub => {
-            let client = state
+    let cfg = config::load();
+    let want_switch = auto_switch.unwrap_or(cfg.auto_switch);
+    if want_switch {
+        if let (Some(title), Some(media)) = (title.as_deref(), parse_media_type(media_type.as_deref())) {
+            let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+            let pinned = cfg
+                .provider_pins
+                .get(&pin_key(title, year_num, media))
+                .copied();
+            let enabled = enabled_providers(&cfg);
+            // Live progress for the inline status line (§4): the trigger
+            // event carries the §1 reason, then one event per provider
+            // attempt ("Checking Dramachi…").
+            let app_clone = app.clone();
+            let progress: SwitchProgressCallback = std::sync::Arc::new(move |p| match p {
+                SwitchProgress::Trigger { reason } => {
+                    let _ = app_clone.emit(
+                        "provider-switch-trigger",
+                        serde_json::json!({
+                            "reason": switch_reason_str(reason),
+                            "from": kind.cache_key(),
+                        }),
+                    );
+                }
+                SwitchProgress::Trying(provider) => {
+                    let _ = app_clone.emit("provider-switch-progress", provider.cache_key());
+                }
+            });
+            let outcome = state
                 .service
-                .fourk_client
-                .as_ref()
-                .ok_or_else(|| "4KHDHub provider is unavailable".to_string())?;
-            client
-                .episode_streams(&id, season, episode)
-                .await
-                .map_err(|e| e.user_message(kind))?
-        }
-        ProviderKind::Dramachi => {
-            ReleaseProvider::episode_streams(&state.service.dramachi_client, &id, season, episode)
-                .await
-                .map_err(|e| e.user_message(kind))?
-        }
-        ProviderKind::Addons => {
-            let addons = config::load_addons();
-            let (rels, errs) = moviebox_tui::providers::addons::aggregate_streams(
-                &state.service.addon_client,
-                &addons,
+                .resolve_playable_source(
+                    title,
+                    year_num,
+                    media,
+                    season,
+                    episode,
+                    kind,
+                    &id,
+                    &enabled,
+                    pinned,
+                    Some(progress),
+                )
+                .await;
+            return Ok(streams_response_from_outcome(
+                &state,
+                outcome,
+                kind,
                 &id,
+                &sibling_ids,
                 season,
                 episode,
-                season > 0 || episode > 0,
             )
-            .await;
-            if rels.is_empty() && !errs.is_empty() {
-                return Err(errs.join("; "));
-            }
-            rels
+            .await);
         }
-        ProviderKind::BdixCircleFtp => state
-            .service
-            .circleftp_client
-            .episode_streams(&id, season, episode)
-            .await
-            .map_err(|e| e.user_message(kind))?,
-        ProviderKind::BdixDhakaFlix => state
-            .service
-            .dhakaflix_client
-            .episode_streams(&id, season, episode)
-            .await
-            .map_err(|e| e.user_message(kind))?,
-    };
+    }
+
+    // Auto-switch off (or no title context): today's behaviour exactly,
+    // single provider, plus the serving-provider metadata.
+    let releases = state
+        .service
+        .episode_streams_typed(kind, &id, season, episode)
+        .await
+        .map_err(|e| e.user_message(kind))?;
 
     let mut subtitles = Vec::new();
     if kind == ProviderKind::MovieBox {
@@ -327,9 +501,86 @@ async fn get_episode_streams(
     Ok(StreamsResponse {
         releases,
         subtitles,
+        served_by: kind.cache_key().to_string(),
+        served_id: Some(id),
+        switched_from: None,
+        switch_reason: None,
+        alternatives: Vec::new(),
+        pending_candidate: None,
+        no_provider: None,
     })
 }
 
+/// All matches for a title across the fallback providers, without
+/// auto-playing anything — the drawer's "Also available on" section and the
+/// manual "Try another provider" button (design §5, §8 step 2).
+#[tauri::command]
+async fn find_alternatives(
+    state: State<'_, AppState>,
+    title: String,
+    year: Option<String>,
+    media_type: Option<String>,
+    season: usize,
+    episode: usize,
+) -> Result<Vec<SwitchCandidate>, String> {
+    let cfg = config::load();
+    let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+    let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+    let enabled = enabled_providers(&cfg);
+    Ok(state
+        .service
+        .find_alternatives(&title, year_num, media, season, episode, &enabled)
+        .await)
+}
+
+/// Per-title provider pin ("Always use X for this title", design §5).
+/// Stored in config, keyed by normalised title + year + type.
+#[tauri::command]
+fn set_provider_pin(
+    title: String,
+    year: Option<String>,
+    media_type: Option<String>,
+    provider: String,
+) -> Result<(), String> {
+    let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+    let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+    let key = pin_key(&title, year_num, media);
+    let kind = parse_provider(Some(&provider));
+    config::update(|cfg| {
+        cfg.provider_pins.insert(key, kind);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn clear_provider_pin(
+    title: String,
+    year: Option<String>,
+    media_type: Option<String>,
+) -> Result<(), String> {
+    let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+    let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+    let key = pin_key(&title, year_num, media);
+    config::update(|cfg| {
+        cfg.provider_pins.remove(&key);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn get_provider_pin(
+    title: String,
+    year: Option<String>,
+    media_type: Option<String>,
+) -> Result<Option<String>, String> {
+    let cfg = config::load();
+    let media = parse_media_type(media_type.as_deref()).unwrap_or(MediaType::Movie);
+    let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
+    Ok(cfg
+        .provider_pins
+        .get(&pin_key(&title, year_num, media))
+        .map(|k| k.cache_key().to_string()))
+}
 // --- Chunk 3: Stremio addon presets, debrid keys, magnet intents ---------
 // There is no in-app addon installer beyond this: addons used to be
 // hand-edited into addons_config.json. These commands are the installer.
@@ -1771,6 +2022,7 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
         tv_playlists: load_tv_playlists(),
         auto_update: cfg.auto_update,
         last_update_check: cfg.last_update_check,
+        auto_switch: cfg.auto_switch,
     })
 }
 
@@ -1779,6 +2031,7 @@ fn save_settings(
     default_player: String,
     active_provider: String,
     download_dir: Option<String>,
+    auto_switch: Option<bool>,
 ) -> Result<(), String> {
     config::update(|cfg| {
         cfg.default_player = Some(normalize_default_player(&default_player));
@@ -1792,6 +2045,9 @@ fn save_settings(
             } else {
                 Some(trimmed)
             };
+        }
+        if let Some(auto) = auto_switch {
+            cfg.auto_switch = auto;
         }
     });
     Ok(())
@@ -2068,6 +2324,10 @@ pub fn run() {
             get_homepage_catalog,
             get_media_details,
             get_episode_streams,
+            find_alternatives,
+            set_provider_pin,
+            clear_provider_pin,
+            get_provider_pin,
             play_media,
             get_addons,
             install_addon_preset,

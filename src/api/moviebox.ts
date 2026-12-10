@@ -84,9 +84,37 @@ export interface SubtitleOption {
   url: string
 }
 
+export interface SwitchCandidate {
+  provider: ProviderKind
+  details: MediaDetails
+  releases: Release[]
+  confidence: number
+}
+
+export interface NoProviderInfo {
+  checked: ProviderKind[]
+  preview_only: boolean
+  unreachable: ProviderKind[]
+  unchecked?: ProviderKind[]
+}
+
 export interface StreamsResponse {
   releases: Release[]
   subtitles: SubtitleOption[]
+  /** Provider actually serving these releases — may differ from the requested one after a switch. */
+  served_by: ProviderKind
+  /** Provider-scoped subject id on served_by; play_media must use this id. */
+  served_id?: string | null
+  /** Provider the switch moved away from, when a switch happened. */
+  switched_from?: ProviderKind | null
+  /** "preview_only" | "no_streams" | "preferred_unreachable", when switched. */
+  switch_reason?: string | null
+  /** Other providers where a match was found during the switch. */
+  alternatives: SwitchCandidate[]
+  /** Best match scored 0.70–0.89: never auto-played; ask once inline. */
+  pending_candidate?: SwitchCandidate | null
+  /** Set when no provider has a playable full-length copy (§6 states). */
+  no_provider?: NoProviderInfo | null
 }
 
 export interface UiHistoryItem {
@@ -156,6 +184,8 @@ export interface UiSettings {
   auto_update: boolean
   /** Epoch seconds of the last update check (0 = never). */
   last_update_check: number
+  /** Automatic provider switching (design Part 3 §5). Defaults to true. */
+  auto_switch: boolean
 }
 
 // --- In-app updates (Android first) -------------------------------------
@@ -225,6 +255,12 @@ export async function getEpisodeStreams(
   season: number,
   episode: number,
   siblingIds: string[] = [],
+  opts: {
+    title?: string | null
+    year?: string | null
+    mediaType?: string | null
+    autoSwitch?: boolean | null
+  } = {},
 ): Promise<StreamsResponse> {
   return invoke<StreamsResponse>('get_episode_streams', {
     provider,
@@ -232,6 +268,66 @@ export async function getEpisodeStreams(
     season,
     episode,
     siblingIds,
+    title: opts.title ?? null,
+    year: opts.year ?? null,
+    mediaType: opts.mediaType ?? null,
+    autoSwitch: opts.autoSwitch ?? null,
+  })
+}
+
+/** All matches for a title across the fallback providers — no auto-play. */
+export async function findAlternatives(
+  title: string,
+  year: string | null,
+  mediaType: string,
+  season: number,
+  episode: number,
+): Promise<SwitchCandidate[]> {
+  return invoke<SwitchCandidate[]>('find_alternatives', {
+    title,
+    year: year ?? null,
+    mediaType,
+    season,
+    episode,
+  })
+}
+
+/** Per-title provider pin ("Always use X for this title"). */
+export async function setProviderPin(
+  title: string,
+  year: string | null,
+  mediaType: string,
+  provider: string,
+): Promise<void> {
+  return invoke<void>('set_provider_pin', {
+    title,
+    year: year ?? null,
+    mediaType,
+    provider,
+  })
+}
+
+export async function clearProviderPin(
+  title: string,
+  year: string | null,
+  mediaType: string,
+): Promise<void> {
+  return invoke<void>('clear_provider_pin', {
+    title,
+    year: year ?? null,
+    mediaType,
+  })
+}
+
+export async function getProviderPin(
+  title: string,
+  year: string | null,
+  mediaType: string,
+): Promise<string | null> {
+  return invoke<string | null>('get_provider_pin', {
+    title,
+    year: year ?? null,
+    mediaType,
   })
 }
 
@@ -437,8 +533,14 @@ export async function saveSettings(
   defaultPlayer: string,
   activeProvider: string,
   downloadDir?: string,
+  autoSwitch?: boolean,
 ): Promise<void> {
-  return invoke<void>('save_settings', { defaultPlayer, activeProvider, downloadDir })
+  return invoke<void>('save_settings', {
+    defaultPlayer,
+    activeProvider,
+    downloadDir,
+    autoSwitch: autoSwitch ?? null,
+  })
 }
 
 export async function checkAppUpdate(forced = false): Promise<AppUpdateInfo> {

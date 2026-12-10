@@ -1,12 +1,22 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::models::BrowseMetrics;
 use crate::providers::Provider;
 use crate::providers::bdix::circleftp::CircleFtpClient;
 use crate::providers::bdix::dhakaflix::client::DhakaFlixClient;
 use crate::providers::fourkhdhub::FourKHdHubClient;
-use crate::providers::models::{CatalogItem, MediaDetails, ProviderError, ProviderKind};
+use crate::providers::matcher::{
+    ASK_THRESHOLD, AUTO_SWITCH_THRESHOLD, match_cache_key, negative_cache_key, normalize_title,
+    score_candidate,
+};
+use crate::providers::models::{
+    CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderError, ProviderKind, Release,
+    SwitchCandidate, SwitchOutcome, SwitchReason,
+};
+use crate::providers::ReleaseProvider;
 use crate::providers::moviebox::client::MovieBoxClient;
 
 #[derive(Clone)]
@@ -18,6 +28,59 @@ pub struct MovieBoxService {
     pub addon_client: crate::providers::addons::AddonClient,
     pub dramachi_client: crate::providers::dramachi::DramachiClient,
     pub http_client: reqwest::Client,
+    /// Match cache (design §7d): normalised title|year|type →
+    /// (provider, provider id, confidence). TTL 24 h. A cached match is
+    /// always re-verified (details + streams) before it is used, so a stale
+    /// entry costs one round-trip, never a wrong play.
+    /// In-memory maps, not the file typed-cache helpers: those helpers are
+    /// one file per (provider, id, S/E) and don't fit a title-keyed lookup
+    /// with a TTL sweep.
+    match_cache: Arc<Mutex<HashMap<String, MatchCacheEntry>>>,
+    /// Negative cache (design §7d): normalised title|year|type|provider →
+    /// "no title match here". TTL 15 min — short, so a catalog that gains
+    /// the title is re-found quickly. Only set when the *search* yields no
+    /// passing candidate (title-level); never for a missing episode or an
+    /// empty stream list, which are per-episode facts the key can't express.
+    /// A preview-only verdict is never cached beyond this TTL.
+    negative_cache: Arc<Mutex<HashMap<String, Instant>>>,
+}
+
+#[derive(Clone)]
+struct MatchCacheEntry {
+    provider: ProviderKind,
+    subject_id: String,
+    confidence: f32,
+    inserted: Instant,
+}
+
+/// Per-provider timeouts (design §7d) and the overall switch budget.
+const SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
+const DETAILS_TIMEOUT: Duration = Duration::from_secs(5);
+const STREAMS_TIMEOUT: Duration = Duration::from_secs(8);
+const SWITCH_BUDGET: Duration = Duration::from_secs(12);
+const MATCH_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Progress events from the switch walk, so the UI can show the §4
+/// sequence live: first the trigger ("Only a 15-min preview on MovieBox —
+/// checking other providers…"), then each provider as it is tried
+/// ("Checking Dramachi…").
+#[derive(Debug, Clone, Copy)]
+pub enum SwitchProgress {
+    /// §1 fired on the preferred provider — a switch is being attempted.
+    Trigger { reason: SwitchReason },
+    /// A fallback provider is being tried now.
+    Trying(ProviderKind),
+}
+
+/// Progress callback for the switch walk.
+pub type SwitchProgressCallback = Arc<dyn Fn(SwitchProgress) + Send + Sync>;
+
+/// True when a provider error means "unreachable", not "missing".
+/// Network / rate-limit / unavailable / timeout are never treated as the
+/// title being absent — those go in `NoProviderInfo.unreachable` (§6).
+fn is_unreachable_error(err: &ProviderError) -> bool {
+    !matches!(err, ProviderError::NotFound)
 }
 
 impl Default for MovieBoxService {
@@ -41,6 +104,8 @@ impl MovieBoxService {
             addon_client: crate::providers::addons::AddonClient::new(),
             dramachi_client: crate::providers::dramachi::DramachiClient::new(),
             http_client,
+            match_cache: Arc::new(Mutex::new(HashMap::new())),
+            negative_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -159,6 +224,608 @@ impl MovieBoxService {
             ProviderKind::Addons => Provider::details(&self.addon_client, subject_id).await,
             ProviderKind::Dramachi => Provider::details(&self.dramachi_client, subject_id).await,
         }
+    }
+
+    /// Shared per-provider `episode_streams` dispatch (design §7a). This is
+    /// the single definition the Tauri `get_episode_streams` command and the
+    /// switcher both call, so the two can never drift apart. Previously the
+    /// `match kind {…}` lived only in `src-tauri/src/lib.rs`.
+    pub async fn episode_streams_typed(
+        &self,
+        provider: ProviderKind,
+        id: &str,
+        season: usize,
+        episode: usize,
+    ) -> Result<Vec<Release>, ProviderError> {
+        match provider {
+            ProviderKind::MovieBox => {
+                crate::providers::ReleaseProvider::episode_streams(
+                    &self.client,
+                    id,
+                    season,
+                    episode,
+                )
+                .await
+            }
+            ProviderKind::FourKHdHub => {
+                let client = self.fourk_client.as_ref().ok_or_else(|| {
+                    ProviderError::Unavailable("4KHDHub is unavailable".to_string())
+                })?;
+                client.episode_streams(id, season, episode).await
+            }
+            ProviderKind::Dramachi => {
+                ReleaseProvider::episode_streams(&self.dramachi_client, id, season, episode).await
+            }
+            ProviderKind::Addons => {
+                let addons = crate::config::load_addons();
+                let (rels, errs) =
+                    crate::providers::addons::aggregate_streams(
+                        &self.addon_client,
+                        &addons,
+                        id,
+                        season,
+                        episode,
+                        season > 0 || episode > 0,
+                    )
+                    .await;
+                if rels.is_empty() && !errs.is_empty() {
+                    return Err(ProviderError::Unavailable(errs.join("; ")));
+                }
+                Ok(rels)
+            }
+            ProviderKind::BdixCircleFtp => {
+                self.circleftp_client
+                    .episode_streams(id, season, episode)
+                    .await
+            }
+            ProviderKind::BdixDhakaFlix => {
+                self.dhakaflix_client
+                    .episode_streams(id, season, episode)
+                    .await
+            }
+        }
+    }
+
+    /// §2 try order for a content type, filtered to `enabled`, minus the
+    /// preferred provider. BDIX is never in the order (Bangladesh-only,
+    /// unreachable from India). Addons only when a stream addon is actually
+    /// installed — the default install is Cinemeta only, which serves zero
+    /// streams.
+    pub fn fallback_order(
+        media_type: MediaType,
+        preferred: ProviderKind,
+        enabled: &[ProviderKind],
+    ) -> Vec<ProviderKind> {
+        let base: &[ProviderKind] = match media_type {
+            // Anime / series: Dramachi first — series-native API, direct
+            // full files, no scrape.
+            MediaType::Series => &[
+                ProviderKind::Dramachi,
+                ProviderKind::FourKHdHub,
+                ProviderKind::Addons,
+            ],
+            // Movies / unknown: 4KHDHub first — movie-first index.
+            MediaType::Movie => &[
+                ProviderKind::FourKHdHub,
+                ProviderKind::Dramachi,
+                ProviderKind::Addons,
+            ],
+        };
+        let has_stream_addon = base.contains(&ProviderKind::Addons)
+            && crate::config::load_addons()
+                .iter()
+                .any(|a| a.enabled && a.provides_stream);
+        base.iter()
+            .copied()
+            .filter(|p| {
+                *p != preferred
+                    && !p.is_bdix()
+                    && enabled.contains(p)
+                    && (*p != ProviderKind::Addons || has_stream_addon)
+            })
+            .collect()
+    }
+
+    /// True when the requested season/episode exists in a candidate's
+    /// details (design §3 step 4). An empty season list means the provider
+    /// didn't report seasons at all — that can't disprove the episode, so
+    /// it passes (the stream call is the real test then).
+    fn has_requested_episode(details: &MediaDetails, season: usize, episode: usize) -> bool {
+        if season == 0 && episode == 0 {
+            return true; // movies: no S/E to verify
+        }
+        if details.seasons.is_empty() {
+            return true;
+        }
+        details.seasons.iter().any(|s| {
+            s.number == season && s.episodes.iter().any(|e| e.number == episode)
+        })
+    }
+
+    fn cached_match(
+        &self,
+        title: &str,
+        year: Option<i32>,
+        media_type: MediaType,
+    ) -> Option<MatchCacheEntry> {
+        let key = match_cache_key(title, year, media_type);
+        let mut guard = self.match_cache.lock().ok()?;
+        let entry = guard.get(&key)?.clone();
+        if entry.inserted.elapsed() > MATCH_CACHE_TTL {
+            guard.remove(&key);
+            return None;
+        }
+        Some(entry)
+    }
+
+    fn store_match(
+        &self,
+        title: &str,
+        year: Option<i32>,
+        media_type: MediaType,
+        provider: ProviderKind,
+        subject_id: &str,
+        confidence: f32,
+    ) {
+        if let Ok(mut guard) = self.match_cache.lock() {
+            if guard.len() > 512 {
+                guard.retain(|_, e| e.inserted.elapsed() <= MATCH_CACHE_TTL);
+                if guard.len() > 512 {
+                    guard.clear();
+                }
+            }
+            guard.insert(
+                match_cache_key(title, year, media_type),
+                MatchCacheEntry {
+                    provider,
+                    subject_id: subject_id.to_string(),
+                    confidence,
+                    inserted: Instant::now(),
+                },
+            );
+        }
+    }
+
+    fn drop_cached_match(&self, title: &str, year: Option<i32>, media_type: MediaType) {
+        if let Ok(mut guard) = self.match_cache.lock() {
+            guard.remove(&match_cache_key(title, year, media_type));
+        }
+    }
+
+    fn negative_cached(
+        &self,
+        title: &str,
+        year: Option<i32>,
+        media_type: MediaType,
+        provider: ProviderKind,
+    ) -> bool {
+        let key = negative_cache_key(title, year, media_type, provider);
+        let mut guard = match self.negative_cache.lock() {
+            Ok(g) => g,
+            Err(_) => return false,
+        };
+        match guard.get(&key) {
+            Some(inserted) if inserted.elapsed() <= NEGATIVE_CACHE_TTL => true,
+            Some(_) => {
+                guard.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn store_negative(
+        &self,
+        title: &str,
+        year: Option<i32>,
+        media_type: MediaType,
+        provider: ProviderKind,
+    ) {
+        if let Ok(mut guard) = self.negative_cache.lock() {
+            if guard.len() > 512 {
+                guard.retain(|_, t| t.elapsed() <= NEGATIVE_CACHE_TTL);
+            }
+            guard.insert(
+                negative_cache_key(title, year, media_type, provider),
+                Instant::now(),
+            );
+        }
+    }
+
+    /// Re-verify a cached match: details + S/E check + streams. Returns the
+    /// candidate only when the episode is actually playable there.
+    async fn verify_cached_match(
+        &self,
+        provider: ProviderKind,
+        subject_id: &str,
+        confidence: f32,
+        season: usize,
+        episode: usize,
+        is_series: bool,
+    ) -> Option<SwitchCandidate> {
+        let details = tokio::time::timeout(
+            DETAILS_TIMEOUT,
+            self.details_typed(provider, subject_id),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if is_series && !Self::has_requested_episode(&details, season, episode) {
+            return None;
+        }
+        let releases = tokio::time::timeout(
+            STREAMS_TIMEOUT,
+            self.episode_streams_typed(provider, subject_id, season, episode),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if releases.is_empty() {
+            return None;
+        }
+        Some(SwitchCandidate {
+            provider,
+            details,
+            releases,
+            confidence,
+        })
+    }
+
+    /// One fallback-provider attempt: search → score → details → S/E check
+    /// → streams. Returns the candidate when the title matched (even when
+    /// its streams are all previews — the caller decides what that means),
+    /// or `None` with a reason tag when the provider had no match or could
+    /// not be reached.
+    async fn try_fallback_provider(
+        &self,
+        provider: ProviderKind,
+        title: &str,
+        year: Option<i32>,
+        media_type: MediaType,
+        season: usize,
+        episode: usize,
+        is_series: bool,
+    ) -> Result<Option<SwitchCandidate>, ProviderError> {
+        let query = normalize_title(title);
+        let search_query = if query.is_empty() { title } else { &query };
+        let hits = match tokio::time::timeout(
+            SEARCH_TIMEOUT,
+            self.search_typed(provider, search_query, 1),
+        )
+        .await
+        {
+            Ok(Ok(hits)) => hits,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(ProviderError::Network(format!(
+                    "{} search timed out",
+                    provider.label()
+                )));
+            }
+        };
+        let mut best: Option<(f32, &CatalogItem)> = None;
+        for hit in hits.iter().take(5) {
+            let score = score_candidate(title, year, media_type, hit);
+            if score >= ASK_THRESHOLD && best.is_none_or(|(s, _)| score > s) {
+                best = Some((score, hit));
+            }
+        }
+        let Some((confidence, hit)) = best else {
+            // Title-level no-match — the one case the negative cache records.
+            self.store_negative(title, year, media_type, provider);
+            return Ok(None);
+        };
+        let subject_id = hit.id.value.clone();
+        let details = match tokio::time::timeout(
+            DETAILS_TIMEOUT,
+            self.details_typed(provider, &subject_id),
+        )
+        .await
+        {
+            Ok(Ok(d)) => d,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(ProviderError::Network(format!(
+                    "{} details timed out",
+                    provider.label()
+                )));
+            }
+        };
+        if is_series && !Self::has_requested_episode(&details, season, episode) {
+            return Ok(None);
+        }
+        let releases = match tokio::time::timeout(
+            STREAMS_TIMEOUT,
+            self.episode_streams_typed(provider, &subject_id, season, episode),
+        )
+        .await
+        {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => return Err(e),
+            Err(_) => {
+                return Err(ProviderError::Network(format!(
+                    "{} streams timed out",
+                    provider.label()
+                )));
+            }
+        };
+        if releases.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(SwitchCandidate {
+            provider,
+            details,
+            releases,
+            confidence,
+        }))
+    }
+
+    /// Automatic provider switch (design Part 3 §7a). Applies the §1
+    /// decision rule to the preferred provider, then walks the §2 order
+    /// until the first full-length hit, inside a ~12 s overall budget.
+    /// Sequential attempts first — deterministic order, less load.
+    ///
+    /// `enabled` is the caller's inclusion list (the existing `*_enabled`
+    /// config flags); `pinned` is the per-title pin for this title, if any
+    /// (tried first, then the normal order if it fails). `progress` is
+    /// invoked with each provider as it is tried.
+    ///
+    /// Note: the §7a signature has no subject id, but step (1) — fetching
+    /// the preferred provider's streams — needs the provider-scoped id, so
+    /// this method takes `preferred_id` as well.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn resolve_playable_source(
+        &self,
+        title: &str,
+        year: Option<i32>,
+        media_type: MediaType,
+        season: usize,
+        episode: usize,
+        preferred: ProviderKind,
+        preferred_id: &str,
+        enabled: &[ProviderKind],
+        pinned: Option<ProviderKind>,
+        progress: Option<SwitchProgressCallback>,
+    ) -> SwitchOutcome {
+        let deadline = Instant::now() + SWITCH_BUDGET;
+        let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
+        let mut checked: Vec<ProviderKind> = vec![preferred];
+        let mut unreachable: Vec<ProviderKind> = Vec::new();
+        let mut unchecked: Vec<ProviderKind> = Vec::new();
+        let mut alternatives: Vec<SwitchCandidate> = Vec::new();
+        let mut pending: Option<SwitchCandidate> = None;
+        let mut saw_preview_only_match = false;
+
+        // (1) Preferred provider — the §1 decision rule, in order:
+        // any full-length → stay; all previews → switch (preview_only);
+        // empty → switch (no_streams). Errors that are not "not found"
+        // are unreachable, never "missing".
+        let reason: SwitchReason;
+        let mut preview_releases: Vec<Release> = Vec::new();
+        match tokio::time::timeout(
+            STREAMS_TIMEOUT,
+            self.episode_streams_typed(preferred, preferred_id, season, episode),
+        )
+        .await
+        {
+            Ok(Ok(rels)) => {
+                if rels.iter().any(|r| r.is_full_length()) {
+                    return SwitchOutcome::Stayed { releases: rels };
+                }
+                if rels.is_empty() {
+                    reason = SwitchReason::NoStreams;
+                } else {
+                    reason = SwitchReason::PreviewOnly;
+                    saw_preview_only_match = true;
+                    preview_releases = rels;
+                }
+            }
+            Ok(Err(ProviderError::NotFound)) => {
+                reason = SwitchReason::NoStreams;
+            }
+            Ok(Err(_)) => {
+                unreachable.push(preferred);
+                reason = SwitchReason::PreferredUnreachable;
+            }
+            Err(_) => {
+                unreachable.push(preferred);
+                reason = SwitchReason::PreferredUnreachable;
+            }
+        }
+
+        // §1 fired (Stayed returned above) — tell the UI a switch is
+        // being attempted, before the cache / walk below.
+        if let Some(cb) = &progress {
+            cb(SwitchProgress::Trigger { reason });
+        }
+
+        // (2) Match-cache fast path: a known-good (provider, id) is
+        // re-verified (details + S/E + streams) before it is trusted.
+        if let Some(entry) = self.cached_match(title, year, media_type)
+            && entry.provider != preferred
+            && enabled.contains(&entry.provider)
+            && Instant::now() < deadline
+        {
+            if let Some(cb) = &progress {
+                cb(SwitchProgress::Trying(entry.provider));
+            }
+            checked.push(entry.provider);
+            match self
+                .verify_cached_match(
+                    entry.provider,
+                    &entry.subject_id,
+                    entry.confidence,
+                    season,
+                    episode,
+                    is_series,
+                )
+                .await
+            {
+                Some(cand) if cand.releases.iter().any(|r| r.is_full_length()) => {
+                    return SwitchOutcome::Switched {
+                        candidate: cand,
+                        reason,
+                        alternatives,
+                    };
+                }
+                Some(cand) => {
+                    saw_preview_only_match = true;
+                    alternatives.push(cand);
+                }
+                None => self.drop_cached_match(title, year, media_type),
+            }
+        }
+
+        // (3) Walk the §2 order (pinned provider first, if any).
+        let mut order = Self::fallback_order(media_type, preferred, enabled);
+        if let Some(pin) = pinned
+            && pin != preferred
+            && enabled.contains(&pin)
+            && !pin.is_bdix()
+        {
+            order.retain(|p| *p != pin);
+            order.insert(0, pin);
+        }
+        for provider in order {
+            if Instant::now() >= deadline {
+                unchecked.push(provider);
+                continue;
+            }
+            if checked.contains(&provider) {
+                continue; // already tried via the match cache
+            }
+            if self.negative_cached(title, year, media_type, provider) {
+                checked.push(provider);
+                continue;
+            }
+            if let Some(cb) = &progress {
+                cb(SwitchProgress::Trying(provider));
+            }
+            checked.push(provider);
+            match self
+                .try_fallback_provider(
+                    provider, title, year, media_type, season, episode, is_series,
+                )
+                .await
+            {
+                Ok(Some(cand)) => {
+                    if cand.releases.iter().any(|r| r.is_full_length()) {
+                        if cand.confidence >= AUTO_SWITCH_THRESHOLD {
+                            self.store_match(
+                                title,
+                                year,
+                                media_type,
+                                provider,
+                                &cand.details.id.value,
+                                cand.confidence,
+                            );
+                            return SwitchOutcome::Switched {
+                                candidate: cand,
+                                reason,
+                                alternatives,
+                            };
+                        }
+                        // 0.70–0.89: remember the best one, keep walking
+                        // for a confident hit; ask about this one at the end.
+                        if pending
+                            .as_ref()
+                            .is_none_or(|p: &SwitchCandidate| cand.confidence > p.confidence)
+                        {
+                            pending = Some(cand.clone());
+                        }
+                        alternatives.push(cand);
+                    } else {
+                        saw_preview_only_match = true;
+                        alternatives.push(cand);
+                    }
+                }
+                Ok(None) => {
+                    // No title match on this provider — already recorded
+                    // in the negative cache by try_fallback_provider.
+                }
+                Err(e) if is_unreachable_error(&e) => {
+                    unreachable.push(provider);
+                }
+                Err(_) => {
+                    // NotFound / parse failure on details: the search hit
+                    // was stale — no match, not an outage.
+                }
+            }
+            // If the budget expired mid-walk, the top-of-loop check marks
+            // the remaining providers unchecked.
+        }
+
+        // Ambiguous best match: ask once inline, never auto-play it.
+        if let Some(cand) = pending {
+            return SwitchOutcome::NeedsConfirmation {
+                candidate: cand,
+                alternatives,
+            };
+        }
+
+        SwitchOutcome::NotFound {
+            info: NoProviderInfo {
+                checked,
+                preview_only: saw_preview_only_match,
+                unreachable,
+                unchecked,
+            },
+            preview_releases,
+        }
+    }
+
+    /// All matches for a title across the fallback providers, without
+    /// auto-playing anything — the engine behind `find_alternatives` and
+    /// the drawer's "Also available on" section. Walks every enabled
+    /// non-BDIX provider (MovieBox first, then the §2 order for the type)
+    /// inside the same ~12 s budget; the frontend filters out the provider
+    /// already serving the title.
+    pub async fn find_alternatives(
+        &self,
+        title: &str,
+        year: Option<i32>,
+        media_type: MediaType,
+        season: usize,
+        episode: usize,
+        enabled: &[ProviderKind],
+    ) -> Vec<SwitchCandidate> {
+        let deadline = Instant::now() + SWITCH_BUDGET;
+        let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
+        let mut order: Vec<ProviderKind> = vec![ProviderKind::MovieBox];
+        order.extend(Self::fallback_order(media_type, ProviderKind::MovieBox, enabled));
+        // fallback_order excludes the preferred (MovieBox) from its own
+        // list, so the combined order is MovieBox + type order, deduped.
+        let mut out: Vec<SwitchCandidate> = Vec::new();
+        let mut seen: Vec<ProviderKind> = Vec::new();
+        for provider in order {
+            if Instant::now() >= deadline || seen.contains(&provider) {
+                continue;
+            }
+            if !enabled.contains(&provider) || provider.is_bdix() {
+                continue;
+            }
+            if provider == ProviderKind::Addons
+                && !crate::config::load_addons()
+                    .iter()
+                    .any(|a| a.enabled && a.provides_stream)
+            {
+                continue;
+            }
+            seen.push(provider);
+            if self.negative_cached(title, year, media_type, provider) {
+                continue;
+            }
+            match self
+                .try_fallback_provider(
+                    provider, title, year, media_type, season, episode, is_series,
+                )
+                .await
+            {
+                Ok(Some(cand)) => out.push(cand),
+                Ok(None) | Err(_) => {}
+            }
+        }
+        out
     }
 
     pub async fn homepage(
