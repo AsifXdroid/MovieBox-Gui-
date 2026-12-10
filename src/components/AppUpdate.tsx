@@ -21,8 +21,12 @@ export interface AppUpdateCardProps {
   onOpenInstallSettings: () => void
   needsInstallPermission: boolean
   status: string | null
-  /** Compact banner (Home) vs full card (Settings). */
-  compact?: boolean
+  /** True when the user dismissed this version's update notice ("Not now"). */
+  dismissed?: boolean
+  /** Hide the update notice for the current latest version. */
+  onDismissUpdate?: () => void
+  /** Bring back a dismissed update notice. */
+  onShowUpdate?: () => void
 }
 
 function formatCheckedAt(epochSecs: number): string {
@@ -33,6 +37,9 @@ function formatCheckedAt(epochSecs: number): string {
 
 /**
  * Cross-platform in-app updates card (Android + Desktop).
+ * Lives in Settings only. The available-update notice is a single compact
+ * row with a "Not now" dismiss; a dismissed version collapses to one muted
+ * line until a newer version appears.
  */
 export function AppUpdateCard(props: AppUpdateCardProps) {
   const {
@@ -52,12 +59,12 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
     onOpenInstallSettings,
     needsInstallPermission,
     status,
-    compact,
+    dismissed,
+    onDismissUpdate,
+    onShowUpdate,
   } = props
 
   const available = info?.update_available ?? false
-  const notes = (info?.notes ?? '').trim()
-  const shortNotes = notes.length > 220 ? `${notes.slice(0, 220)}…` : notes
 
   return (
     <LiquidGlass radius={26} bezelWidth={18} refract>
@@ -106,18 +113,22 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
           </button>
         </label>
 
-        {available && info && (
+        {available && info && !dismissed && (
           <div className="rounded-[16px] bg-white/[0.06] border border-white/[0.1] p-3.5 space-y-2.5">
-            <p className="text-xs font-medium text-white">
-              Update available: v{info.latest_version}
-              {info.asset_name ? ` · ${info.asset_name}` : ''}
-              {info.apk_size ? ` · ${formatBytes(info.apk_size)}` : ''}
-            </p>
-            {!compact && shortNotes && (
-              <p className="text-[11px] text-zinc-300 leading-relaxed whitespace-pre-wrap">
-                {shortNotes}
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-medium text-white min-w-0">
+                Update available: v{info.latest_version}
+                {info.apk_size ? ` · ${formatBytes(info.apk_size)}` : ''}
               </p>
-            )}
+              {!downloading && !downloadedPath && (
+                <button
+                  onClick={onDismissUpdate}
+                  className="text-[11px] text-[#8A8F98] hover:text-white transition-colors shrink-0"
+                >
+                  Not now
+                </button>
+              )}
+            </div>
             {downloading && (
               <div>
                 <div className="flex justify-between font-mono text-[10px] text-[#8A8F98] mb-1">
@@ -196,6 +207,20 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                     ? 'No matching installer asset was attached for this platform yet — open the GitHub Release to download manually.'
                     : 'Android opens the system installer — tap Install there. The update must be signed with the same key as this install.'}
             </p>
+          </div>
+        )}
+
+        {available && info && dismissed && (
+          <div className="flex items-center justify-between gap-2 rounded-[16px] bg-white/[0.03] border border-white/[0.06] px-3.5 py-2.5">
+            <p className="text-[11px] text-[#8A8F98] min-w-0">
+              Update v{info.latest_version} available
+            </p>
+            <button
+              onClick={onShowUpdate}
+              className="text-[11px] text-zinc-100 hover:text-white transition-colors shrink-0"
+            >
+              Show
+            </button>
           </div>
         )}
 
