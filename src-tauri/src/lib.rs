@@ -416,9 +416,10 @@ async fn play_media(
                         if h > 0 { format!("{h}p") } else { "Auto".to_string() }
                     });
                 // A preview MPD and a full stream share the same base quality
-                // (e.g. "1080p"); the URL is the only signal that tells them
-                // apart, so carry it in the label and as an explicit flag.
-                let is_preview = r_url.to_ascii_lowercase().contains("/preview/");
+                // (e.g. "1080p"); Release::is_preview() is the single
+                // definition that tells them apart, so carry it in the label
+                // and as an explicit flag.
+                let is_preview = rel.is_preview();
                 let label = if is_preview {
                     format!("{base_label} (Preview)")
                 } else {

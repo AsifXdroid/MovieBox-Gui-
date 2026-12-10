@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { listen } from '@tauri-apps/api/event'
 import {
+  AlertTriangle,
   Clock,
   Compass,
   Download,
@@ -112,9 +113,14 @@ function mockToCatalog(): CatalogItem[] {
 }
 
 // True when a release's stream is a MovieBox 15-minute preview: its mirror
-// URL carries a /preview/ segment (same signal the backend sort uses).
+// URL carries a /preview/ segment (same signal the backend sort uses), or the
+// backend tagged "[Preview]" onto the filename / mirror label. Mirrors
+// Release::is_preview() in moviebox-core/src/providers/models.rs — keep the
+// two in sync.
 const isPreviewRelease = (r: Release): boolean =>
-  r.mirrors.some((m) => m.resolver_url.toLowerCase().includes('/preview/'))
+  r.mirrors.some((m) => m.resolver_url.toLowerCase().includes('/preview/')) ||
+  r.filename.includes('[Preview]') ||
+  r.mirrors.some((m) => m.label.includes('[Preview]'))
 
 // localStorage key for the update version the user dismissed with "Not now".
 // A dismissal only hides that one version: a later check that finds a newer
@@ -201,6 +207,13 @@ export default function App() {
   const [subtitles, setSubtitles] = useState<SubtitleOption[]>([])
   const [streamsLoading, setStreamsLoading] = useState(false)
   const [selectedRelease, setSelectedRelease] = useState<Release | null>(null)
+  // The user explicitly accepted playing a preview-only title this once
+  // (via "Play preview anyway"); reset on every stream load so each
+  // episode asks again.
+  const [previewAcked, setPreviewAcked] = useState(false)
+  // Non-empty and every release a preview: the 15-min wall, not a playable
+  // title. handlePlay refuses to auto-play these until previewAcked.
+  const previewOnly = releases.length > 0 && releases.every(isPreviewRelease)
   const [selectedSubtitle, setSelectedSubtitle] = useState<SubtitleOption | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [launchingPlayer, setLaunchingPlayer] = useState(false)
@@ -699,13 +712,17 @@ export default function App() {
     setReleases([])
     setSubtitles([])
     setSelectedRelease(null)
+    setPreviewAcked(false)
     setSelectedSubtitle(null)
     try {
       const res = await getEpisodeStreams(prov, id, season, episode, siblings)
       if (seq !== streamSeqRef.current) return
       setReleases(res.releases)
       setSubtitles(res.subtitles)
-      setSelectedRelease(res.releases[0] ?? null)
+      // Full-length first: never auto-pick a preview when a full stream
+      // exists in the same list (the backend sort usually guarantees this,
+      // but make it explicit — a one-line guard, not a sort assumption).
+      setSelectedRelease(res.releases.find((r) => !isPreviewRelease(r)) ?? res.releases[0] ?? null)
       setSelectedSubtitle(res.subtitles[0] ?? null)
     } catch (e) {
       if (seq === streamSeqRef.current) showToast(String(e))
@@ -823,7 +840,7 @@ export default function App() {
     return undefined
   }
 
-  const handlePlay = async (releaseOverride?: Release | null) => {
+  const handlePlay = async (releaseOverride?: Release | null, allowPreview = false) => {
     if (launchingPlayerRef.current || detailsLoading) return
     let rel = releaseOverride ?? selectedRelease
     if (!details) {
@@ -853,13 +870,28 @@ export default function App() {
         setReleases(res.releases)
         setSubtitles(res.subtitles)
         allReleases = res.releases
-        rel = res.releases[0] ?? null
+        rel = res.releases.find((r) => !isPreviewRelease(r)) ?? res.releases[0] ?? null
         activeSub = res.subtitles[0] ?? null
         setSelectedRelease(rel)
         setSelectedSubtitle(activeSub)
       }
       if (!rel) {
         showToast('No playable stream sources available')
+        return
+      }
+      // Preview-only title: never silently auto-play the 15-min preview.
+      // The user must tap "Play preview anyway" in the inline warning
+      // first (allowPreview) or have already accepted it (previewAcked).
+      // A deliberately chosen preview when a full-length release also
+      // exists is fine — this guard only fires when *all* are previews.
+      if (
+        !allowPreview &&
+        !previewAcked &&
+        isPreviewRelease(rel) &&
+        allReleases.length > 0 &&
+        allReleases.every(isPreviewRelease)
+      ) {
+        showToast('Only a 15-min preview is available — tap "Play preview anyway" to play it')
         return
       }
       const isSeries = item?.media_type === 'series' || (item?.seasons?.length ?? 0) > 0
@@ -938,6 +970,7 @@ export default function App() {
     launchingPlayerRef.current = true
     setSelectedSeason(target.se)
     setSelectedEpisode(target.ep)
+    setPreviewAcked(false)
     setLaunchingPlayer(true)
     try {
       const siblings = item.dubs.map((x) => x.subject_id)
@@ -945,12 +978,19 @@ export default function App() {
       if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
       setReleases(res.releases)
       setSubtitles(res.subtitles)
-      const nextRel = res.releases[0] ?? null
+      const nextRel = res.releases.find((r) => !isPreviewRelease(r)) ?? res.releases[0] ?? null
       const nextSub = res.subtitles[0] ?? null
       setSelectedRelease(nextRel)
       setSelectedSubtitle(nextSub)
       if (!nextRel) {
         showToast(`No streams found for S${target.se}E${target.ep}`)
+        return
+      }
+      // Never silently auto-play a preview-only next episode — this path
+      // is also the in-player auto-next. Leave the warning on the detail
+      // page for the user to accept explicitly.
+      if (res.releases.length > 0 && res.releases.every(isPreviewRelease)) {
+        showToast(`Only a 15-min preview is available for S${target.se}E${target.ep}`)
         return
       }
       const following = getNextEpisode(target.se, target.ep)
@@ -1611,6 +1651,25 @@ export default function App() {
                         <Heart className={`w-3.5 h-3.5 ${isFavorited ? 'fill-current' : ''}`} />
                       </motion.button>
                     </div>
+
+                    {previewOnly && !previewAcked && !streamsLoading && (
+                      <div className="mt-4 rounded-[14px] border border-amber-400/30 bg-amber-400/[0.08] px-4 py-3 flex flex-wrap items-center gap-3">
+                        <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
+                        <p className="flex-1 min-w-[200px] text-xs text-amber-100/90">
+                          Only a 15-min preview is available for this title on MovieBox — it will
+                          stop at 15 minutes.
+                        </p>
+                        <button
+                          onClick={() => {
+                            setPreviewAcked(true)
+                            void handlePlay(undefined, true)
+                          }}
+                          className="h-8 px-4 rounded-full bg-amber-300 text-[#08090A] hover:bg-amber-200 text-xs font-medium transition-colors"
+                        >
+                          Play preview anyway
+                        </button>
+                      </div>
+                    )}
                   </div>
                 </div>
               </LiquidGlass>

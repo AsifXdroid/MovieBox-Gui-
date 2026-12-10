@@ -292,6 +292,26 @@ impl Release {
     pub fn direct_url(&self) -> Option<&str> {
         self.mirrors.first().map(|m| m.resolver_url.as_str())
     }
+
+    /// True when this release is a capped MovieBox preview (a ~15-minute
+    /// `/preview/` DASH stream). The backend tags such releases with
+    /// `" [Preview]"` in the filename and mirror labels (see
+    /// `providers/moviebox/adapt.rs`), so all three signals count here.
+    /// This is the single definition of "preview" — the MovieBox sort, the
+    /// `play_media` quality options and the frontend auto-pick / warning
+    /// all use it, so "preview" can never again mean different things in
+    /// different places.
+    pub fn is_preview(&self) -> bool {
+        self.direct_url()
+            .is_some_and(|u| u.to_ascii_lowercase().contains("/preview/"))
+            || self.filename.contains("[Preview]")
+            || self.mirrors.iter().any(|m| m.label.contains("[Preview]"))
+    }
+
+    /// True when this release is a full-length stream (i.e. not a preview).
+    pub fn is_full_length(&self) -> bool {
+        !self.is_preview()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,6 +509,94 @@ mod tests {
         assert_eq!(make_release(Some("2160p")).resolution_u64(), 2160);
         assert_eq!(make_release(Some("1080p")).resolution_u64(), 1080);
         assert_eq!(make_release(None).resolution_u64(), 1080);
+    }
+
+    #[test]
+    fn test_release_is_preview() {
+        let make_release = |filename: &str, url: Option<&str>, label: Option<&str>| Release {
+            provider: ProviderKind::MovieBox,
+            filename: filename.to_string(),
+            quality: Some("1080p".to_string()),
+            codec: None,
+            language: None,
+            size_bytes: None,
+            season: None,
+            episode: None,
+            mirrors: url
+                .map(|u| SourceMirror {
+                    label: label.unwrap_or("Direct").to_string(),
+                    resolver_url: u.to_string(),
+                    headers: Vec::new(),
+                    direct_file: false,
+                })
+                .into_iter()
+                .collect(),
+            resource_id: None,
+        };
+
+        // Preview DASH URL.
+        let preview_url = make_release(
+            "Tenet 2020 1080p.mkv",
+            Some("https://cdn.example.com/preview/abc/index.mpd"),
+            None,
+        );
+        assert!(preview_url.is_preview());
+        assert!(!preview_url.is_full_length());
+
+        // /PREVIEW/ matches case-insensitively.
+        let preview_upper = make_release(
+            "Tenet 2020 1080p.mkv",
+            Some("https://cdn.example.com/PREVIEW/abc/index.mpd"),
+            None,
+        );
+        assert!(preview_upper.is_preview());
+
+        // [Preview] tag in the filename (backend tagging in adapt.rs).
+        let preview_name = make_release(
+            "Tenet 2020 1080p [Preview].mkv",
+            Some("https://cdn.example.com/low/abc.mp4"),
+            None,
+        );
+        assert!(preview_name.is_preview());
+
+        // [Preview] tag on a mirror label (adapt.rs tags those too).
+        let preview_label = make_release(
+            "Tenet 2020 1080p.mkv",
+            Some("https://cdn.example.com/low/abc.mp4"),
+            Some("CDN 1080p [Preview]"),
+        );
+        assert!(preview_label.is_preview());
+
+        // Plain full-length stream.
+        let full = make_release(
+            "Tenet 2020 480p.mp4",
+            Some("https://cdn.example.com/low/abc.mp4"),
+            None,
+        );
+        assert!(!full.is_preview());
+        assert!(full.is_full_length());
+
+        // Multi-resolution release: preview status is independent of quality.
+        let multi_preview = Release {
+            quality: Some("multi".to_string()),
+            ..make_release(
+                "Tenet 2020 [Preview].mkv",
+                Some("https://cdn.example.com/preview/abc/index.mpd"),
+                None,
+            )
+        };
+        assert!(multi_preview.is_multi_resolution());
+        assert!(multi_preview.is_preview());
+        let multi_full = Release {
+            quality: Some("multi".to_string()),
+            ..make_release(
+                "Tenet 2020.mkv",
+                Some("https://cdn.example.com/low/abc.mp4"),
+                None,
+            )
+        };
+        assert!(multi_full.is_multi_resolution());
+        assert!(multi_full.is_full_length());
     }
 
     #[test]
