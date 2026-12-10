@@ -79,6 +79,7 @@ import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
 import { AppUpdateCard } from './components/AppUpdate'
 import { HistoryItemRow } from './components/HistoryItemRow'
+import { ContinueWatchingRow } from './components/ContinueWatchingRow'
 
 type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
 type BrowseFilter = 'all' | 'movie' | 'series' | 'favorites' | 'live' | 'history'
@@ -276,6 +277,21 @@ export default function App() {
   // history remove/clear actions. All history surfaces below read the same
   // historyItems state, so removing here stays in sync everywhere.
   const lastWatched = historyItems[0] ?? null
+
+  // Continue Watching shelf (Home): same `is_in_progress` semantics as
+  // history.rs — watched >= 30s and < 90% of a known duration, not completed.
+  const inProgressItems = useMemo(
+    () =>
+      historyItems.filter(
+        (h) =>
+          !h.completed &&
+          h.progress_seconds >= 30 &&
+          h.duration_seconds != null &&
+          h.duration_seconds > 0 &&
+          h.progress_seconds < h.duration_seconds * 0.9,
+      ),
+    [historyItems],
+  )
 
   const handleResumeLast = () => {
     if (!lastWatched) return
@@ -1818,6 +1834,24 @@ export default function App() {
                         {pill.label}
                       </motion.button>
                     ))}
+                  </motion.div>
+                )}
+              </AnimatePresence>
+
+              <AnimatePresence>
+                {!homeQuery.trim() && !mobileSearchActive && inProgressItems.length > 0 && (
+                  <motion.div
+                    initial={{ opacity: 0, y: 10 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, y: 6 }}
+                    transition={SPRING_SNAPPY}
+                    className="w-full mt-8"
+                  >
+                    <ContinueWatchingRow
+                      items={inProgressItems}
+                      onOpen={openHistoryEntry}
+                      onSeeAll={() => navigateTo('history')}
+                    />
                   </motion.div>
                 )}
               </AnimatePresence>
