@@ -837,7 +837,7 @@ async fn open_external_url(app: tauri::AppHandle, url: String) -> Result<(), Str
         let payload = serde_json::json!({ "url": url });
         handle
             .0
-            .run_mobile_plugin("openUrl", payload)
+            .run_mobile_plugin::<()>("openUrl", payload)
             .map_err(|e| format!("Could not open link: {e}"))?;
         Ok(())
     }
