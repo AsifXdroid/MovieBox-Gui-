@@ -17,15 +17,15 @@ use moviebox_tui::download::{self, safe_file_stem};
 use moviebox_tui::favorites::{FavoriteItem, FavoritesManager};
 use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
 use moviebox_tui::player::{self, PlayerKind};
-use moviebox_tui::providers::matcher::{parse_year, pin_key};
 use moviebox_tui::providers::addons::client::AddonClient;
 use moviebox_tui::providers::addons::models::{
     addon_preset, build_debrid_manifest_url, debrid_provider_of, strip_debrid_segment,
     InstalledAddon,
 };
+use moviebox_tui::providers::matcher::{parse_year, pin_key};
 use moviebox_tui::providers::models::{
-    CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderKind, Release,
-    ResolutionIntent, SubtitleOption, SwitchCandidate, SwitchOutcome, SwitchReason,
+    CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderKind, Release, ResolutionIntent,
+    SubtitleOption, SwitchCandidate, SwitchOutcome, SwitchReason,
 };
 use moviebox_tui::providers::tv::{Channel, M3UParser};
 use moviebox_tui::service::{MovieBoxService, SwitchProgress, SwitchProgressCallback};
@@ -91,6 +91,7 @@ pub struct DesktopPlaybackState {
     pub ended: bool,
     pub next_requested: bool,
     pub last_position: u64,
+    pub last_duration: u64,
 }
 
 pub struct AppState {
@@ -499,7 +500,9 @@ async fn get_episode_streams(
     let cfg = config::load();
     let want_switch = auto_switch.unwrap_or(cfg.auto_switch);
     if want_switch {
-        if let (Some(title), Some(media)) = (title.as_deref(), parse_media_type(media_type.as_deref())) {
+        if let (Some(title), Some(media)) =
+            (title.as_deref(), parse_media_type(media_type.as_deref()))
+        {
             let year_num = year.as_deref().and_then(|y| parse_year(Some(y)));
             let pinned = cfg
                 .provider_pins
@@ -710,8 +713,7 @@ async fn install_addon_preset(
     state: State<'_, AppState>,
     preset: String,
 ) -> Result<Vec<UiAddon>, String> {
-    let preset = addon_preset(&preset)
-        .ok_or_else(|| format!("Unknown addon preset: {preset}"))?;
+    let preset = addon_preset(&preset).ok_or_else(|| format!("Unknown addon preset: {preset}"))?;
     let manifest_url = AddonClient::normalize_manifest_url(preset.manifest_url);
     let mut addons = config::load_addons();
     // Idempotent: already installed (with or without a debrid segment) is
@@ -781,10 +783,7 @@ fn remove_addon(manifest_url: String) -> Result<Vec<UiAddon>, String> {
 }
 
 #[tauri::command]
-async fn open_magnet(
-    app: tauri::AppHandle,
-    magnet_uri: String,
-) -> Result<String, String> {
+async fn open_magnet(app: tauri::AppHandle, magnet_uri: String) -> Result<String, String> {
     let magnet = magnet_uri.trim().to_string();
     if !magnet.starts_with("magnet:?xt=urn:btih:") {
         return Err("Not a magnet link".to_string());
@@ -956,7 +955,11 @@ async fn play_media(
                     .filter(|q| !q.trim().is_empty())
                     .unwrap_or_else(|| {
                         let h = rel.resolution_u64();
-                        if h > 0 { format!("{h}p") } else { "Auto".to_string() }
+                        if h > 0 {
+                            format!("{h}p")
+                        } else {
+                            "Auto".to_string()
+                        }
                     });
                 // A preview MPD and a full stream share the same base quality
                 // (e.g. "1080p"); Release::is_preview() is the single
@@ -1049,7 +1052,11 @@ async fn play_media(
 
         if !req.subject_id.is_empty() && req.provider != "live" {
             let mut hist = HistoryManager::new();
-            let stype = if req.media_type.eq_ignore_ascii_case("series") { 2 } else { 1 };
+            let stype = if req.media_type.eq_ignore_ascii_case("series") {
+                2
+            } else {
+                1
+            };
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1115,7 +1122,9 @@ async fn play_media(
                 routed_dash = true;
                 PlayerKind::Mpv
             } else {
-                return Err("DASH (.mpd) streams require MPV; VLC cannot play MPEG-DASH".to_string());
+                return Err(
+                    "DASH (.mpd) streams require MPV; VLC cannot play MPEG-DASH".to_string()
+                );
             }
         } else if !detected.contains(&requested_kind) {
             player::clear_cached_player_executables();
@@ -1126,7 +1135,9 @@ async fn play_media(
                 } else {
                     detected
                         .iter()
-                        .filter(|k| matches!(k, PlayerKind::Mpv | PlayerKind::Vlc | PlayerKind::Iina))
+                        .filter(|k| {
+                            matches!(k, PlayerKind::Mpv | PlayerKind::Vlc | PlayerKind::Iina)
+                        })
                         .map(|k| k.label())
                         .collect::<Vec<_>>()
                         .join(", ")
@@ -1143,26 +1154,28 @@ async fn play_media(
 
         // VLC CLI cannot forward arbitrary custom HTTP headers cleanly across
         // platforms; route non-local header-protected streams through LocalStreamProxy.
-        let (launch_url, launch_headers) =
-            if player_kind == PlayerKind::Vlc && !headers.is_empty() && !stream_url.starts_with('/') {
-                let proxy = {
-                    let mut guard = state.proxy.lock().await;
-                    if guard.is_none() {
-                        *guard = Some(LocalStreamProxy::start().await?);
-                    }
-                    guard.clone().ok_or("Stream proxy unavailable")?
-                };
-                let (proxied_url, _) = proxy
-                    .register(StreamEntry {
-                        url: stream_url.clone(),
-                        headers: headers.clone(),
-                        subtitle_url: req.subtitle_url.clone(),
-                    })
-                    .await;
-                (proxied_url, Vec::new())
-            } else {
-                (stream_url.clone(), headers.clone())
+        let (launch_url, launch_headers) = if player_kind == PlayerKind::Vlc
+            && !headers.is_empty()
+            && !stream_url.starts_with('/')
+        {
+            let proxy = {
+                let mut guard = state.proxy.lock().await;
+                if guard.is_none() {
+                    *guard = Some(LocalStreamProxy::start().await?);
+                }
+                guard.clone().ok_or("Stream proxy unavailable")?
             };
+            let (proxied_url, _) = proxy
+                .register(StreamEntry {
+                    url: stream_url.clone(),
+                    headers: headers.clone(),
+                    subtitle_url: req.subtitle_url.clone(),
+                })
+                .await;
+            (proxied_url, Vec::new())
+        } else {
+            (stream_url.clone(), headers.clone())
+        };
 
         let tracker_args = if !req.subject_id.is_empty() && req.provider != "live" {
             Some((
@@ -1306,6 +1319,7 @@ async fn play_media(
                 ended: false,
                 next_requested: false,
                 last_position: initial_pos,
+                last_duration: 0,
             });
         }
 
@@ -1315,15 +1329,18 @@ async fn play_media(
             let elapsed = started_at.elapsed().as_secs();
             let mut mpv_completed = false;
             let mut final_pos = initial_pos;
+            let mut final_dur: u64 = 0;
 
             if is_mpv {
                 if let Some(ref sf) = state_file_wait {
                     if let Ok(raw) = std::fs::read_to_string(sf) {
-                        if let Ok(st) =
-                            serde_json::from_str::<moviebox_tui::history::PendingPlaybackState>(&raw)
+                        if let Ok(st) = serde_json::from_str::<
+                            moviebox_tui::history::PendingPlaybackState,
+                        >(&raw)
                         {
                             mpv_completed = st.completed;
                             final_pos = st.progress_seconds;
+                            final_dur = st.duration_seconds.unwrap_or(0);
                         }
                     }
                 }
@@ -1337,7 +1354,13 @@ async fn play_media(
                 final_pos = initial_pos.saturating_add(elapsed);
                 let mut hist = HistoryManager::new();
                 if let Some(existing) = hist
-                    .get_item(&provider_key, &subject_id_wait, season_wait, episode_wait, Some(&title_wait))
+                    .get_item(
+                        &provider_key,
+                        &subject_id_wait,
+                        season_wait,
+                        episode_wait,
+                        Some(&title_wait),
+                    )
                     .cloned()
                 {
                     let completed = existing
@@ -1376,6 +1399,9 @@ async fn play_media(
                         sess.running = false;
                         sess.ended = true;
                         sess.last_position = final_pos;
+                        if final_dur > 0 {
+                            sess.last_duration = final_dur;
+                        }
                         if mpv_completed && sess.auto_next && sess.has_next {
                             sess.next_requested = true;
                         }
@@ -1387,12 +1413,120 @@ async fn play_media(
         if routed_dash {
             Ok(format!("Launched MPV (DASH stream) for {}", req.title))
         } else {
-            Ok(format!("Launched {} for {}", player_kind.label(), req.title))
+            Ok(format!(
+                "Launched {} for {}",
+                player_kind.label(),
+                req.title
+            ))
         }
     }
 }
 
+/// Android background downloads: drive the foreground service +
+/// notification from Rust (the worker's owner), so it works while the
+/// WebView is backgrounded. No-op off Android. Never fails the download.
+fn set_download_service(app: &tauri::AppHandle, active: bool, title: &str, percent: i64) {
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+        let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin(
+            "setDownloadService",
+            serde_json::json!({ "active": active, "title": title, "percent": percent }),
+        );
+        let _ = res;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, active, title, percent);
+    }
+}
+
+fn notify_download_done(app: &tauri::AppHandle, title: &str, success: bool) {
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+        let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin(
+            "notifyDownloadDone",
+            serde_json::json!({ "title": title, "success": success }),
+        );
+        let _ = res;
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, title, success);
+    }
+}
+
+/// Recompute the foreground-service state from the download list: keep
+/// it running (with the first active title) while anything downloads,
+/// stop it when nothing does.
+async fn refresh_download_service(
+    app: &tauri::AppHandle,
+    downloads_ref: &Arc<Mutex<Vec<UiDownloadItem>>>,
+) {
+    let active = {
+        let list = downloads_ref.lock().await;
+        list.iter()
+            .find(|d| d.status == "Downloading")
+            .map(|d| (d.title.clone(), d.percent.round() as i64))
+    };
+    match active {
+        Some((title, percent)) => set_download_service(app, true, &title, percent),
+        None => set_download_service(app, false, "", -1),
+    }
+}
+
+/// Publish a finished staging file to the public Download/MovieBox
+/// folder (Android, via MediaStore — see PlayerPlugin.publishDownload).
+/// Returns the public path on success; on any failure the staging file
+/// is kept and None is returned, so the download is never lost.
+async fn publish_download_public(app: &tauri::AppHandle, staging: &PathBuf) -> Option<PathBuf> {
+    #[cfg(target_os = "android")]
+    {
+        let display_name = staging.file_name()?.to_string_lossy().into_owned();
+        let staging_path = staging.to_string_lossy().into_owned();
+        let app_clone = app.clone();
+        // The plugin call blocks until the copy finishes — keep it off
+        // the async runtime threads.
+        let joined = tokio::task::spawn_blocking(move || {
+            let handle = app_clone.state::<AndroidPlayerHandle<tauri::Wry>>();
+            let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin(
+                "publishDownload",
+                serde_json::json!({ "path": staging_path, "displayName": display_name }),
+            );
+            res.ok()
+                .and_then(|v: serde_json::Value| {
+                    v.get("publicPath")
+                        .and_then(|x: &serde_json::Value| x.as_str())
+                        .map(|s: &str| s.to_string())
+                })
+                .filter(|s: &String| !s.is_empty())
+        })
+        .await;
+        match joined {
+            Ok(Some(public_path)) => {
+                let _ = tokio::fs::remove_file(staging).await;
+                Some(PathBuf::from(public_path))
+            }
+            _ => None,
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, staging);
+        None
+    }
+}
+
+/// Public Download/MovieBox dir on Android (library scan + delete
+/// allowlist). The files there are ours (published via MediaStore).
+#[cfg(target_os = "android")]
+fn public_moviebox_dir() -> PathBuf {
+    PathBuf::from("/storage/emulated/0/Download/MovieBox")
+}
+
 async fn spawn_download_worker(
+    app: tauri::AppHandle,
     service: Arc<MovieBoxService>,
     downloads_ref: Arc<Mutex<Vec<UiDownloadItem>>>,
     proxy_mutex: Arc<Mutex<Option<LocalStreamProxy>>>,
@@ -1409,7 +1543,12 @@ async fn spawn_download_worker(
         .ok_or_else(|| "No download mirror available".to_string())?;
     // Backstop (the UI guards this too): a magnet fed to the HTTP
     // downloader "starts" and fails minutes later with a technical error.
-    if mirror.resolver_url.trim_start().to_ascii_lowercase().starts_with("magnet:") {
+    if mirror
+        .resolver_url
+        .trim_start()
+        .to_ascii_lowercase()
+        .starts_with("magnet:")
+    {
         return Err(
             "Torrent sources can't be downloaded — pick a non-torrent source, or play it instead"
                 .to_string(),
@@ -1440,6 +1579,8 @@ async fn spawn_download_worker(
                 entry.bytes_per_second = 0.0;
                 entry.status = "Failed: DASH/HLS download is not supported on Android; pick a direct MP4/MKV source or stream in VLC/MX Player".to_string();
             }
+            drop(list);
+            refresh_download_service(&app, &downloads_ref).await;
             return Ok(());
         }
         #[cfg(not(target_os = "android"))]
@@ -1506,7 +1647,9 @@ async fn spawn_download_worker(
                                     let bytes = meta.len();
                                     let elapsed = start.elapsed().as_secs_f64().max(0.5);
                                     let mut list = downloads_poll.lock().await;
-                                    if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id_poll) {
+                                    if let Some(entry) =
+                                        list.iter_mut().find(|d| d.id == dl_id_poll)
+                                    {
                                         if entry.status == "Downloading" {
                                             entry.downloaded = bytes;
                                             entry.bytes_per_second = bytes as f64 / elapsed;
@@ -1521,7 +1664,9 @@ async fn spawn_download_worker(
                         });
                         match child.wait_with_output().await {
                             Ok(out) if out.status.success() => ok = true,
-                            Ok(out) => err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                            Ok(out) => {
+                                err_msg = String::from_utf8_lossy(&out.stderr).trim().to_string()
+                            }
                             Err(e) => err_msg = e.to_string(),
                         }
                         done_flag.store(true, Ordering::Relaxed);
@@ -1535,7 +1680,10 @@ async fn spawn_download_worker(
                 }
 
                 let was_paused = cancel.load(Ordering::SeqCst);
-                let final_size = tokio::fs::metadata(&dest).await.map(|m| m.len()).unwrap_or(0);
+                let final_size = tokio::fs::metadata(&dest)
+                    .await
+                    .map(|m| m.len())
+                    .unwrap_or(0);
                 let mut list = downloads_ref.lock().await;
                 if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
                     if was_paused {
@@ -1555,6 +1703,8 @@ async fn spawn_download_worker(
                         };
                     }
                 }
+                drop(list);
+                refresh_download_service(&app, &downloads_ref).await;
             });
         }
     } else {
@@ -1579,41 +1729,93 @@ async fn spawn_download_worker(
         tokio::spawn(async move {
             let dl_id_cb = dl_id.clone();
             let downloads_cb = Arc::clone(&downloads_ref);
-            let res = download::download(&client, &download_url, &dest, Arc::clone(&cancel), move |prog| {
-                let downloads_inner = Arc::clone(&downloads_cb);
-                let id_inner = dl_id_cb.clone();
-                tokio::spawn(async move {
-                    let mut list = downloads_inner.lock().await;
-                    if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
-                        entry.downloaded = prog.downloaded;
-                        entry.total = prog.total;
-                        entry.bytes_per_second = prog.bytes_per_second;
-                        entry.percent = prog
-                            .total
-                            .filter(|&t| t > 0)
-                            .map(|t| ((prog.downloaded as f64 / t as f64) * 100.0).min(100.0))
-                            .unwrap_or(0.0);
-                    }
-                });
-            })
+            let app_cb = app.clone();
+            // Notification updates are throttled to whole-percent changes
+            // so the plugin bridge is not hammered per chunk.
+            let last_notified = Arc::new(AtomicU64::new(u64::MAX));
+            let res = download::download(
+                &client,
+                &download_url,
+                &dest,
+                Arc::clone(&cancel),
+                move |prog| {
+                    let downloads_inner = Arc::clone(&downloads_cb);
+                    let id_inner = dl_id_cb.clone();
+                    let app_inner = app_cb.clone();
+                    let last_inner = Arc::clone(&last_notified);
+                    tokio::spawn(async move {
+                        let mut notify: Option<(String, i64)> = None;
+                        {
+                            let mut list = downloads_inner.lock().await;
+                            if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
+                                entry.downloaded = prog.downloaded;
+                                entry.total = prog.total;
+                                entry.bytes_per_second = prog.bytes_per_second;
+                                entry.percent = prog
+                                    .total
+                                    .filter(|&t| t > 0)
+                                    .map(|t| {
+                                        ((prog.downloaded as f64 / t as f64) * 100.0).min(100.0)
+                                    })
+                                    .unwrap_or(0.0);
+                                let pct = entry.percent.round() as u64;
+                                if entry.status == "Downloading"
+                                    && last_inner.swap(pct, Ordering::Relaxed) != pct
+                                {
+                                    notify = Some((entry.title.clone(), pct as i64));
+                                }
+                            }
+                        }
+                        if let Some((title, pct)) = notify {
+                            set_download_service(&app_inner, true, &title, pct);
+                        }
+                    });
+                },
+            )
             .await;
 
-            let mut list = downloads_ref.lock().await;
-            if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
-                entry.bytes_per_second = 0.0;
-                match res {
-                    Ok(moviebox_tui::download::DownloadOutcome::Paused { bytes }) => {
-                        entry.downloaded = bytes;
-                        entry.status = "Paused".to_string();
-                    }
-                    Ok(_) => {
-                        entry.percent = 100.0;
-                        entry.status = "Completed".to_string();
-                    }
-                    Err(e) => {
-                        entry.status = format!("Failed: {}", e.user_message());
+            // Finished file: publish to public Download/MovieBox
+            // (Android). Failure keeps the staging file — status still
+            // Completed, path still points at a real file.
+            let completed = matches!(
+                res,
+                Ok(moviebox_tui::download::DownloadOutcome::Completed { .. })
+            );
+            let public_path = if completed {
+                publish_download_public(&app, &dest).await
+            } else {
+                None
+            };
+
+            let mut done_notice: Option<(String, bool)> = None;
+            {
+                let mut list = downloads_ref.lock().await;
+                if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
+                    entry.bytes_per_second = 0.0;
+                    match res {
+                        Ok(moviebox_tui::download::DownloadOutcome::Paused { bytes }) => {
+                            entry.downloaded = bytes;
+                            entry.status = "Paused".to_string();
+                        }
+                        Ok(_) => {
+                            entry.percent = 100.0;
+                            entry.status = "Completed".to_string();
+                            if let Some(public) = &public_path {
+                                entry.path = public.to_string_lossy().into_owned();
+                                entry.subtitle = format!("{} · Download/MovieBox", entry.subtitle);
+                            }
+                            done_notice = Some((entry.title.clone(), true));
+                        }
+                        Err(e) => {
+                            entry.status = format!("Failed: {}", e.user_message());
+                            done_notice = Some((entry.title.clone(), false));
+                        }
                     }
                 }
+            }
+            refresh_download_service(&app, &downloads_ref).await;
+            if let Some((title, success)) = done_notice {
+                notify_download_done(&app, &title, success);
             }
         });
     }
@@ -1622,6 +1824,7 @@ async fn spawn_download_worker(
 
 #[tauri::command]
 async fn start_download(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     req: DownloadRequest,
 ) -> Result<UiDownloadItem, String> {
@@ -1709,7 +1912,11 @@ async fn start_download(
         );
     }
 
+    // Foreground service from the first byte: backgrounding the app
+    // (or swiping it from Recents) must not kill the download.
+    set_download_service(&app, true, &item.title, 0);
     if let Err(e) = spawn_download_worker(
+        app.clone(),
         Arc::clone(&state.service),
         Arc::clone(&state.downloads),
         Arc::clone(&state.proxy),
@@ -1722,11 +1929,14 @@ async fn start_download(
     .await
     {
         // Never leave the entry stuck at "Downloading 0%".
-        let mut list = state.downloads.lock().await;
-        if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
-            entry.status = format!("Failed: {e}");
-            entry.bytes_per_second = 0.0;
+        {
+            let mut list = state.downloads.lock().await;
+            if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
+                entry.status = format!("Failed: {e}");
+                entry.bytes_per_second = 0.0;
+            }
         }
+        refresh_download_service(&app, &state.downloads).await;
         return Err(e);
     }
 
@@ -1734,7 +1944,11 @@ async fn start_download(
 }
 
 #[tauri::command]
-async fn pause_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+async fn pause_download(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
     {
         let mut list = state.downloads.lock().await;
         let Some(entry) = list.iter_mut().find(|d| d.id == id) else {
@@ -1755,11 +1969,16 @@ async fn pause_download(state: State<'_, AppState>, id: String) -> Result<(), St
                 .status();
         }
     }
+    refresh_download_service(&app, &state.downloads).await;
     Ok(())
 }
 
 #[tauri::command]
-async fn retry_download(state: State<'_, AppState>, id: String) -> Result<(), String> {
+async fn retry_download(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
     {
         let mut list = state.downloads.lock().await;
         let Some(entry) = list.iter_mut().find(|d| d.id == id) else {
@@ -1793,7 +2012,9 @@ async fn retry_download(state: State<'_, AppState>, id: String) -> Result<(), St
         );
         (existing.req, existing.dest, fresh_cancel, fresh_pid)
     };
+    refresh_download_service(&app, &state.downloads).await;
     if let Err(e) = spawn_download_worker(
+        app.clone(),
         Arc::clone(&state.service),
         Arc::clone(&state.downloads),
         Arc::clone(&state.proxy),
@@ -1805,11 +2026,14 @@ async fn retry_download(state: State<'_, AppState>, id: String) -> Result<(), St
     )
     .await
     {
-        let mut list = state.downloads.lock().await;
-        if let Some(entry) = list.iter_mut().find(|d| d.id == id) {
-            entry.status = format!("Failed: {e}");
-            entry.bytes_per_second = 0.0;
+        {
+            let mut list = state.downloads.lock().await;
+            if let Some(entry) = list.iter_mut().find(|d| d.id == id) {
+                entry.status = format!("Failed: {e}");
+                entry.bytes_per_second = 0.0;
+            }
         }
+        refresh_download_service(&app, &state.downloads).await;
         return Err(e);
     }
     Ok(())
@@ -1817,6 +2041,7 @@ async fn retry_download(state: State<'_, AppState>, id: String) -> Result<(), St
 
 #[tauri::command]
 async fn delete_download(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
     delete_file: bool,
@@ -1836,12 +2061,26 @@ async fn delete_download(
             let _ = tokio::fs::remove_file(meta).await;
         }
     }
-    let mut list = state.downloads.lock().await;
-    list.retain(|d| d.id != id);
+    {
+        let mut list = state.downloads.lock().await;
+        // After publishing, entry.path is the public Download/MovieBox
+        // file while the control still points at staging — delete both.
+        if delete_file {
+            if let Some(entry) = list.iter().find(|d| d.id == id) {
+                let _ = tokio::fs::remove_file(&entry.path).await;
+            }
+        }
+        list.retain(|d| d.id != id);
+    }
+    refresh_download_service(&app, &state.downloads).await;
     Ok(())
 }
 
-fn collect_media_files(dir: &std::path::Path, out: &mut Vec<LocalMediaFile>, base: &std::path::Path) {
+fn collect_media_files(
+    dir: &std::path::Path,
+    out: &mut Vec<LocalMediaFile>,
+    base: &std::path::Path,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -1872,7 +2111,10 @@ fn collect_media_files(dir: &std::path::Path, out: &mut Vec<LocalMediaFile>, bas
                     .components()
                     .map(|c| c.as_os_str().to_string_lossy().into_owned())
                     .collect();
-                let category = if comps.first().is_some_and(|c| c.eq_ignore_ascii_case("Series")) {
+                let category = if comps
+                    .first()
+                    .is_some_and(|c| c.eq_ignore_ascii_case("Series"))
+                {
                     "Series".to_string()
                 } else {
                     "Movie".to_string()
@@ -1902,6 +2144,22 @@ fn get_downloaded_library() -> Result<Vec<LocalMediaFile>, String> {
     let base_dir = moviebox_tui::service::resolve_download_dir(custom_dir.as_deref());
     let mut files = Vec::new();
     collect_media_files(&base_dir, &mut files, &base_dir);
+    // Finished downloads are published to public Download/MovieBox
+    // (Android) — scan it too, deduped by path. Unreadable (scoped
+    // storage) simply yields nothing; the staging copy is only deleted
+    // after a successful publish, and our own MediaStore files are
+    // readable by direct path.
+    #[cfg(target_os = "android")]
+    {
+        let public_dir = public_moviebox_dir();
+        let mut public_files = Vec::new();
+        collect_media_files(&public_dir, &mut public_files, &public_dir);
+        for f in public_files {
+            if !files.iter().any(|x| x.path == f.path) {
+                files.push(f);
+            }
+        }
+    }
     files.sort_by(|a, b| b.modified.cmp(&a.modified));
     Ok(files)
 }
@@ -1912,14 +2170,18 @@ fn delete_local_file(path: String) -> Result<(), String> {
     if !p.exists() {
         return Ok(());
     }
-    let canonical = std::fs::canonicalize(&p)
-        .map_err(|e| format!("Failed to resolve file path: {e}"))?;
+    let canonical =
+        std::fs::canonicalize(&p).map_err(|e| format!("Failed to resolve file path: {e}"))?;
     let cfg = config::load();
     let dl_dir = moviebox_tui::service::resolve_download_dir(
         cfg.download_dir.as_deref().map(PathBuf::from).as_deref(),
     );
     let cache_dir = config::cache_dir();
-    let allowed = [dl_dir, cache_dir].into_iter().any(|root| {
+    #[cfg(target_os = "android")]
+    let roots = vec![dl_dir, cache_dir, public_moviebox_dir()];
+    #[cfg(not(target_os = "android"))]
+    let roots = vec![dl_dir, cache_dir];
+    let allowed = roots.into_iter().any(|root| {
         std::fs::canonicalize(&root)
             .map(|r| canonical.starts_with(r))
             .unwrap_or(false)
@@ -1994,7 +2256,12 @@ fn get_history() -> Result<Vec<UiHistoryItem>, String> {
 /// state), or clear the whole history. Used by the History page, the
 /// Browse-feed history section and the embedded history lists.
 #[tauri::command]
-fn remove_history_item(provider: String, subject_id: String, season: usize, episode: usize) -> Result<(), String> {
+fn remove_history_item(
+    provider: String,
+    subject_id: String,
+    season: usize,
+    episode: usize,
+) -> Result<(), String> {
     let mut hist = HistoryManager::new();
     hist.remove(&provider, &subject_id, season, episode);
     Ok(())
@@ -2130,7 +2397,11 @@ fn get_settings(app: tauri::AppHandle) -> Result<UiSettings, String> {
         let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("detectPlayers", ());
         let found: Vec<String> = res
             .ok()
-            .and_then(|v: serde_json::Value| v.get("players").and_then(|p: &serde_json::Value| p.as_array()).cloned())
+            .and_then(|v: serde_json::Value| {
+                v.get("players")
+                    .and_then(|p: &serde_json::Value| p.as_array())
+                    .cloned()
+            })
             .map(|arr: Vec<serde_json::Value>| {
                 arr.into_iter()
                     .filter_map(|x: serde_json::Value| x.as_str().map(|s: &str| s.to_string()))
@@ -2226,7 +2497,13 @@ fn save_watch_progress(
     let kind = parse_provider(Some(&provider));
     let mut hist = HistoryManager::new();
     if let Some(existing) = hist
-        .get_item(kind.cache_key(), &subject_id, season, episode, title.as_deref())
+        .get_item(
+            kind.cache_key(),
+            &subject_id,
+            season,
+            episode,
+            title.as_deref(),
+        )
         .cloned()
     {
         let dur_opt = if duration_seconds > 0 {
@@ -2251,9 +2528,7 @@ fn save_watch_progress(
         let entry = WatchHistoryItem {
             provider: kind.cache_key().to_string(),
             subject_id: subject_id.clone(),
-            title: title
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or(subject_id),
+            title: title.filter(|t| !t.trim().is_empty()).unwrap_or(subject_id),
             cover_url: None,
             stype: if season > 0 || episode > 0 { 2 } else { 1 },
             release_year: String::new(),
@@ -2353,8 +2628,7 @@ async fn is_wifi_connected(app: tauri::AppHandle) -> Result<bool, String> {
     #[cfg(target_os = "android")]
     {
         let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
-        let res: Result<serde_json::Value, _> =
-            handle.0.run_mobile_plugin("isWifiConnected", ());
+        let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("isWifiConnected", ());
         match res {
             Ok(v) => Ok(v
                 .get("wifi")
@@ -2373,6 +2647,9 @@ async fn is_wifi_connected(app: tauri::AppHandle) -> Result<bool, String> {
 #[derive(Serialize)]
 pub struct PlayerState {
     pub position_seconds: u64,
+    /// Real media length from the player (0 = unknown yet). Saved with
+    /// progress so Continue Watching has a duration to measure against.
+    pub duration_seconds: u64,
     pub next_requested: bool,
     pub prev_requested: bool,
     pub ended: bool,
@@ -2396,6 +2673,10 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                     .get("positionSeconds")
                     .and_then(|x: &serde_json::Value| x.as_u64())
                     .unwrap_or(0),
+                duration_seconds: v
+                    .get("durationSeconds")
+                    .and_then(|x: &serde_json::Value| x.as_u64())
+                    .unwrap_or(0),
                 next_requested: v
                     .get("nextRequested")
                     .and_then(|x: &serde_json::Value| x.as_bool())
@@ -2404,8 +2685,14 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                     .get("prevRequested")
                     .and_then(|x: &serde_json::Value| x.as_bool())
                     .unwrap_or(false),
-                ended: v.get("ended").and_then(|x: &serde_json::Value| x.as_bool()).unwrap_or(false),
-                closed: v.get("closed").and_then(|x: &serde_json::Value| x.as_bool()).unwrap_or(false),
+                ended: v
+                    .get("ended")
+                    .and_then(|x: &serde_json::Value| x.as_bool())
+                    .unwrap_or(false),
+                closed: v
+                    .get("closed")
+                    .and_then(|x: &serde_json::Value| x.as_bool())
+                    .unwrap_or(false),
                 auto_next_pending: v
                     .get("autoNextPending")
                     .and_then(|x: &serde_json::Value| x.as_bool())
@@ -2413,6 +2700,7 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
             },
             Err(_) => PlayerState {
                 position_seconds: 0,
+                duration_seconds: 0,
                 next_requested: false,
                 prev_requested: false,
                 ended: false,
@@ -2427,6 +2715,7 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
         let Ok(mut guard) = state.desktop_player.lock() else {
             return PlayerState {
                 position_seconds: 0,
+                duration_seconds: 0,
                 next_requested: false,
                 prev_requested: false,
                 ended: false,
@@ -2437,6 +2726,7 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
         let Some(sess) = guard.as_mut() else {
             return PlayerState {
                 position_seconds: 0,
+                duration_seconds: 0,
                 next_requested: false,
                 prev_requested: false,
                 ended: false,
@@ -2451,6 +2741,9 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                         serde_json::from_str::<moviebox_tui::history::PendingPlaybackState>(&raw)
                     {
                         sess.last_position = st.progress_seconds;
+                        if let Some(d) = st.duration_seconds.filter(|&d| d > 0) {
+                            sess.last_duration = d;
+                        }
                     }
                 }
             }
@@ -2459,6 +2752,7 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
         sess.next_requested = false;
         PlayerState {
             position_seconds: sess.last_position,
+            duration_seconds: sess.last_duration,
             next_requested: next_req,
             prev_requested: false,
             ended: sess.ended,
@@ -2491,38 +2785,36 @@ pub fn run() {
         desktop_player: Arc::new(std::sync::Mutex::new(None)),
     };
 
-    let builder = tauri::Builder::default()
-        .manage(state)
-        .setup(|app| {
-            #[cfg(target_os = "android")]
-            {
-                if let Ok(data_dir) = app.path().app_data_dir() {
-                    let _ = std::fs::create_dir_all::<&PathBuf>(&data_dir);
-                    let cfg_dir = data_dir.join("config");
-                    let dl_dir = data_dir.join("downloads");
-                    let _ = std::fs::create_dir_all(&cfg_dir);
-                    let _ = std::fs::create_dir_all(&dl_dir);
-                    unsafe {
-                        std::env::set_var("MOVIEBOX_CONFIG_DIR", &cfg_dir);
-                        std::env::set_var("MOVIEBOX_DATA_DIR", &data_dir);
-                    }
-                    config::update(|cfg| {
-                        if cfg.download_dir.is_none() {
-                            cfg.download_dir = Some(dl_dir.to_string_lossy().into_owned());
-                        }
-                    });
+    let builder = tauri::Builder::default().manage(state).setup(|app| {
+        #[cfg(target_os = "android")]
+        {
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                let _ = std::fs::create_dir_all::<&PathBuf>(&data_dir);
+                let cfg_dir = data_dir.join("config");
+                let dl_dir = data_dir.join("downloads");
+                let _ = std::fs::create_dir_all(&cfg_dir);
+                let _ = std::fs::create_dir_all(&dl_dir);
+                unsafe {
+                    std::env::set_var("MOVIEBOX_CONFIG_DIR", &cfg_dir);
+                    std::env::set_var("MOVIEBOX_DATA_DIR", &data_dir);
                 }
-                if let Ok(cache_dir) = app.path().app_cache_dir() {
-                    let _ = std::fs::create_dir_all(&cache_dir);
-                    unsafe {
-                        std::env::set_var("MOVIEBOX_CACHE_DIR", &cache_dir);
+                config::update(|cfg| {
+                    if cfg.download_dir.is_none() {
+                        cfg.download_dir = Some(dl_dir.to_string_lossy().into_owned());
                     }
+                });
+            }
+            if let Ok(cache_dir) = app.path().app_cache_dir() {
+                let _ = std::fs::create_dir_all(&cache_dir);
+                unsafe {
+                    std::env::set_var("MOVIEBOX_CACHE_DIR", &cache_dir);
                 }
             }
-            #[cfg(not(target_os = "android"))]
-            let _ = app;
-            Ok(())
-        });
+        }
+        #[cfg(not(target_os = "android"))]
+        let _ = app;
+        Ok(())
+    });
 
     #[cfg(target_os = "android")]
     let builder = builder.plugin(init_android_player_plugin());
