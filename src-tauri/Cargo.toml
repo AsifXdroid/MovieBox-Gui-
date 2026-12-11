@@ -29,3 +29,12 @@ moviebox-tui = { path = "../moviebox-core" }
 # tiny Range-capable 127.0.0.1 server (mirrors stream_proxy.rs) instead
 # of rqbit's axum server — fewer deps, ephemeral port, tokenised URL.
 librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
+# Preview-channel artifact downloads: unzip the APK out of the GitHub
+# Actions artifact zip. Deflate only — GitHub artifact zips are
+# deflate-compressed, and the full default feature set would pull in
+# zstd/bzip2/lzma C code for the Android build for no benefit.
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+# Pin: leaky-bucket 1.1.4 pulls parking_lot 0.13, which needs rustc 1.95,
+# but CI pins Rust 1.92.0 — a fresh resolution would fail the CI build.
+# Keep the 1.1.0 pin from the torrent spike (411c017).
+leaky-bucket = "=1.1.0"
