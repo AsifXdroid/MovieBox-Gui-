@@ -21,6 +21,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -81,6 +82,10 @@ class PlayerActivity : AppCompatActivity() {
 
     // Shared state polled by the frontend via PlayerPlugin.getPlayerState.
     @Volatile var lastPositionSeconds: Long = 0
+    // Real media length from ExoPlayer (0 = unknown yet). The frontend
+    // saves this with progress; without it Continue Watching can never
+    // fill, because the shelf needs a known duration.
+    @Volatile var lastDurationSeconds: Long = 0
     @Volatile var nextRequested: Boolean = false
     @Volatile var prevRequested: Boolean = false
     @Volatile var ended: Boolean = false
@@ -97,6 +102,7 @@ class PlayerActivity : AppCompatActivity() {
 
     fun resetState() {
       lastPositionSeconds = 0
+      lastDurationSeconds = 0
       nextRequested = false
       prevRequested = false
       ended = false
@@ -122,7 +128,7 @@ class PlayerActivity : AppCompatActivity() {
 
   // MX Player-style vertical gesture HUD + double-tap seek HUD
   private lateinit var gestureHud: LinearLayout
-  private lateinit var gestureIcon: TextView
+  private lateinit var gestureIcon: ImageView
   private lateinit var gestureFillView: View
   private lateinit var gestureTrackLayout: FrameLayout
   private lateinit var gesturePctText: TextView
@@ -429,11 +435,9 @@ class PlayerActivity : AppCompatActivity() {
       )
     }
 
-    gestureIcon = TextView(this).apply {
-      text = "☀"
-      textSize = 17f
-      setTextColor(Color.WHITE)
-      gravity = Gravity.CENTER
+    gestureIcon = ImageView(this).apply {
+      setImageResource(R.drawable.ic_brightness)
+      layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
     }
 
     gestureTrackLayout = FrameLayout(this).apply {
@@ -900,13 +904,13 @@ class PlayerActivity : AppCompatActivity() {
               val nextB = (startBrightness + deltaRatio).coerceIn(0.02f, 1f)
               brightnessPref = nextB
               applyBrightness()
-              showGestureHud("☀", nextB, isLeft = true)
+              showGestureHud(isBrightness = true, nextB, isLeft = true)
             } else {
               val nextV = (startVolumeRatio + deltaRatio).coerceIn(0f, 1f)
               val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
               val targetStreamVol = (nextV * maxVol).roundToInt().coerceIn(0, maxVol)
               audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetStreamVol, 0)
-              showGestureHud("🔊", nextV, isLeft = false)
+              showGestureHud(isBrightness = false, nextV, isLeft = false)
             }
           }
           true
@@ -924,10 +928,16 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
-  private fun showGestureHud(icon: String, ratio: Float, isLeft: Boolean) {
+  private fun showGestureHud(isBrightness: Boolean, ratio: Float, isLeft: Boolean) {
     uiHandler.removeCallbacks(hideGestureHudRunnable)
     val clamped = ratio.coerceIn(0f, 1f)
-    gestureIcon.text = icon
+    gestureIcon.setImageResource(
+      when {
+        isBrightness -> R.drawable.ic_brightness
+        clamped <= 0.01f -> R.drawable.ic_volume_off
+        else -> R.drawable.ic_volume
+      },
+    )
     gesturePctText.text = "${(clamped * 100f).roundToInt()}%"
     val hudLp = gestureHud.layoutParams as FrameLayout.LayoutParams
     hudLp.gravity = Gravity.CENTER_VERTICAL or (if (isLeft) Gravity.START else Gravity.END)
@@ -1103,6 +1113,10 @@ class PlayerActivity : AppCompatActivity() {
         val p = exoPlayer
         if (p != null && p.playbackState != Player.STATE_IDLE) {
           lastPositionSeconds = (p.currentPosition / 1000L).coerceAtLeast(0L)
+          val durMs = p.duration
+          if (durMs != C.TIME_UNSET && durMs > 0L) {
+            lastDurationSeconds = durMs / 1000L
+          }
         }
         uiHandler.postDelayed(this, 1000L)
       }
@@ -1356,6 +1370,9 @@ class PlayerActivity : AppCompatActivity() {
       if (savePosition) {
         savedPosition = it.currentPosition.coerceAtLeast(0L)
         lastPositionSeconds = savedPosition / 1000L
+        if (it.duration != C.TIME_UNSET && it.duration > 0L) {
+          lastDurationSeconds = it.duration / 1000L
+        }
         savedPlayWhenReady = it.playWhenReady
       }
       it.release()

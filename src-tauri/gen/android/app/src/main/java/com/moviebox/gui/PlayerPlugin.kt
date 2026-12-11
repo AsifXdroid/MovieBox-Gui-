@@ -6,9 +6,15 @@ import android.content.Intent
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.net.Uri
+import android.content.ContentValues
+import android.content.pm.PackageManager
 import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
 import android.provider.Settings
 import android.view.Display
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -60,6 +66,25 @@ class OpenUrlArgs {
 }
 
 @InvokeArg
+class SetDownloadServiceArgs {
+  var active: Boolean = false
+  var title: String? = null
+  var percent: Int? = null
+}
+
+@InvokeArg
+class NotifyDownloadDoneArgs {
+  var title: String = ""
+  var success: Boolean = false
+}
+
+@InvokeArg
+class PublishDownloadArgs {
+  var path: String = ""
+  var displayName: String = ""
+}
+
+@InvokeArg
 class SetRefreshRateArgs {
   var mode: String = "auto"
 }
@@ -88,6 +113,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     }
     val ret = JSObject()
     ret.put("positionSeconds", PlayerActivity.lastPositionSeconds)
+    ret.put("durationSeconds", PlayerActivity.lastDurationSeconds)
     ret.put("nextRequested", nextReq)
     ret.put("prevRequested", prevReq)
     ret.put("ended", PlayerActivity.ended)
@@ -487,5 +513,159 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       },
     )
     invoke.resolve(ret)
+  }
+
+  // --- Background downloads ---------------------------------------------
+  // The Rust download worker drives this: active=true starts the
+  // foreground service (process stays alive backgrounded / swiped from
+  // Recents, progress notification showing), percent updates re-post
+  // the notification, active=false stops it. Never rejects — a failed
+  // service start must not fail the download itself.
+  @Command
+  fun setDownloadService(invoke: Invoke) {
+    val args = invoke.parseArgs(SetDownloadServiceArgs::class.java)
+    try {
+      if (args.active) {
+        requestNotificationPermissionIfNeeded()
+        val title = args.title?.takeIf { it.isNotBlank() } ?: "Downloading"
+        val percent = args.percent ?: -1
+        if (downloadServiceRunning) {
+          DownloadService.update(activity, title, percent)
+        } else {
+          DownloadService.start(activity, title, percent)
+          downloadServiceRunning = true
+        }
+      } else {
+        DownloadService.stop(activity)
+        downloadServiceRunning = false
+      }
+    } catch (_: Exception) {
+      // Download continues in-process regardless; only the keep-alive
+      // guarantee is lost (e.g. OEM foreground-service restrictions).
+    }
+    invoke.resolve(JSObject())
+  }
+
+  @Command
+  fun notifyDownloadDone(invoke: Invoke) {
+    val args = invoke.parseArgs(NotifyDownloadDoneArgs::class.java)
+    try {
+      DownloadService.notifyDone(
+        activity,
+        args.title.ifBlank { "MovieBox download" },
+        args.success,
+      )
+    } catch (_: Exception) {
+    }
+    invoke.resolve(JSObject())
+  }
+
+  private var downloadServiceRunning: Boolean = false
+
+  private fun requestNotificationPermissionIfNeeded() {
+    if (Build.VERSION.SDK_INT < 33) return
+    val granted = ContextCompat.checkSelfPermission(
+      activity,
+      android.Manifest.permission.POST_NOTIFICATIONS,
+    ) == PackageManager.PERMISSION_GRANTED
+    if (!granted) {
+      // Ask once per download start; if the user declines, downloads
+      // still run — only the notification is hidden by the system.
+      ActivityCompat.requestPermissions(
+        activity,
+        arrayOf(android.Manifest.permission.POST_NOTIFICATIONS),
+        4203,
+      )
+    }
+  }
+
+  // --- Public download folder -------------------------------------------
+  // Downloads land in app-private staging first (the Rust downloader
+  // needs a real file path for segmented resume). On completion this
+  // publishes the file to the public Download/MovieBox folder, visible
+  // in any file manager:
+  //  - Android 10+ (API 29): MediaStore Downloads collection with
+  //    RELATIVE_PATH Download/MovieBox. No permission needed under
+  //    scoped storage; IS_PENDING hides the half-copied file.
+  //  - Android 9 and below: direct copy into the public Downloads dir
+  //    (WRITE_EXTERNAL_STORAGE, maxSdkVersion 28 in the manifest).
+  // Runs on a worker thread — copying gigabytes on the main thread
+  // would ANR. Resolves {publicPath}; rejects with a plain reason and
+  // the caller keeps the staging file (nothing is lost).
+  @Command
+  fun publishDownload(invoke: Invoke) {
+    val args = invoke.parseArgs(PublishDownloadArgs::class.java)
+    val source = File(args.path)
+    val displayName = args.displayName.ifBlank { source.name }
+    Thread {
+      try {
+        if (!source.exists() || source.length() == 0L) {
+          invoke.reject("Downloaded file not found")
+          return@Thread
+        }
+        val publicPath = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+          publishViaMediaStore(source, displayName)
+        } else {
+          publishLegacy(source, displayName)
+        }
+        val res = JSObject()
+        res.put("publicPath", publicPath)
+        invoke.resolve(res)
+      } catch (e: Exception) {
+        invoke.reject("Could not save to Download/MovieBox: ${e.message}")
+      }
+    }.start()
+  }
+
+  private fun publishViaMediaStore(source: File, displayName: String): String {
+    val resolver = activity.contentResolver
+    val relativePath = "${Environment.DIRECTORY_DOWNLOADS}/MovieBox"
+    // Replace a previous copy of the same name instead of piling up
+    // "Movie (1).mp4" duplicates on re-download.
+    resolver.delete(
+      MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+      "${MediaStore.MediaColumns.DISPLAY_NAME} = ? AND " +
+        "${MediaStore.MediaColumns.RELATIVE_PATH} = ?",
+      arrayOf(displayName, "$relativePath/"),
+    )
+    val values = ContentValues().apply {
+      put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
+      put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+      put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+      put(MediaStore.MediaColumns.IS_PENDING, 1)
+    }
+    val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+      ?: throw IllegalStateException("MediaStore refused the file")
+    try {
+      val out = resolver.openOutputStream(uri)
+        ?: throw IllegalStateException("Could not open the public file")
+      out.use { output ->
+        source.inputStream().use { input -> input.copyTo(output, 1024 * 1024) }
+      }
+      val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+      resolver.update(uri, done, null, null)
+    } catch (e: Exception) {
+      resolver.delete(uri, null, null)
+      throw e
+    }
+    val publicDir = Environment.getExternalStoragePublicDirectory(
+      Environment.DIRECTORY_DOWNLOADS,
+    )
+    return File(File(publicDir, "MovieBox"), displayName).absolutePath
+  }
+
+  private fun publishLegacy(source: File, displayName: String): String {
+    val publicDir = File(
+      Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+      "MovieBox",
+    )
+    if (!publicDir.exists() && !publicDir.mkdirs()) {
+      throw IllegalStateException("Could not create Download/MovieBox")
+    }
+    val dest = File(publicDir, displayName)
+    source.inputStream().use { input ->
+      dest.outputStream().use { output -> input.copyTo(output, 1024 * 1024) }
+    }
+    return dest.absolutePath
   }
 }
