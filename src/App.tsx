@@ -291,6 +291,35 @@ const sourceMeta = (rels: Release[], d: MediaDetails | null): string => {
   return [best.quality ?? 'Auto', audios.join(', ')].filter(Boolean).join(' · ')
 }
 
+// Best-source score for the all-sources compare view: full-length
+// first, then picture quality, then a phone-friendly size (2–5 GB is
+// the sweet spot; huge files sink, unknown size is neutral — HTTP
+// streams often report none). Direct streams edge out torrents at
+// equal quality/size because they start instantly.
+const sourceScore = (r: Release): number => {
+  let score = isPreviewRelease(r) ? 0 : 100000
+  score += qualityRank(r.quality) * 10
+  if (!isTorrentRelease(r)) score += 500
+  const size = r.size_bytes
+  if (size !== null && size > 0) {
+    const gb = size / (1024 * 1024 * 1024)
+    if (gb >= 1.5 && gb <= 5) score += 800
+    else if (gb < 1.5) score += 300
+    else score -= Math.min(4000, (gb - 5) * 120)
+  }
+  return score
+}
+
+const bestOverallRelease = (groups: Release[][]): Release | null => {
+  let best: Release | null = null
+  for (const rels of groups) {
+    for (const r of rels) {
+      if (!best || sourceScore(r) > sourceScore(best)) best = r
+    }
+  }
+  return best
+}
+
 // Release choices in display order (mobile-friendly sizes first), with
 // huge files folded behind a "Show larger files" toggle so an 80 GB
 // copy never leads the list but stays one tap away. When EVERY release
@@ -301,16 +330,31 @@ function ReleaseOptions({
   releases,
   selectedRelease,
   onPick,
+  bestReleaseRef = null,
 }: {
   releases: Release[]
   selectedRelease: Release | null
   onPick: (rel: Release) => void
+  /** The single best source across ALL providers — badged "Best". */
+  bestReleaseRef?: Release | null
 }) {
   const [showBig, setShowBig] = useState(false)
+  const [showAll, setShowAll] = useState(false)
   const sorted = sortReleasesForDisplay(releases)
-  const friendly = sorted.filter(isMobileFriendlySize)
+  const friendlyAll = sorted.filter(isMobileFriendlySize)
+  // Fold long lists (Torrentio can return 100+): first rows are the
+  // best-sorted ones; the rest stay one tap away so the page is fast
+  // and never a wall of rows. The selected/best row is always shown.
+  const FOLD_AT = 6
+  const mustShow = friendlyAll.filter(
+    (r) => r === selectedRelease || r === bestReleaseRef,
+  )
+  const friendly =
+    showAll || friendlyAll.length <= FOLD_AT
+      ? friendlyAll
+      : [...friendlyAll.slice(0, FOLD_AT), ...mustShow.filter((r) => !friendlyAll.slice(0, FOLD_AT).includes(r))]
   const big = sorted.filter((r) => !isMobileFriendlySize(r))
-  const bigVisible = showBig || friendly.length === 0
+  const bigVisible = showBig || friendlyAll.length === 0
   const row = (rel: Release, idx: number) => {
     const active = selectedRelease === rel
     const label = rel.mirrors[0]?.label ?? rel.provider
@@ -333,6 +377,11 @@ function ReleaseOptions({
             {isTorrentRelease(rel) && (
               <span className="text-[10px] text-[#8A8F98] shrink-0">Torrent</span>
             )}
+            {rel === bestReleaseRef && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+                Best
+              </span>
+            )}
             <span className="text-[11px] text-[#8A8F98] truncate">{label}</span>
           </div>
           <p className="font-mono text-[10px] text-[#8A8F98] mt-0.5 truncate">
@@ -347,7 +396,20 @@ function ReleaseOptions({
   return (
     <div className="space-y-1.5">
       {friendly.map(row)}
-      {big.length > 0 && friendly.length > 0 && (
+      {friendlyAll.length > FOLD_AT && (
+        <button
+          onClick={() => setShowAll((v) => !v)}
+          className="w-full text-left px-2.5 py-2 rounded-[14px] text-[11px] text-[#8A8F98] hover:text-white hover:bg-white/[0.04] transition-colors flex items-center justify-between"
+        >
+          <span>
+            {showAll ? 'Show fewer' : `Show all ${friendlyAll.length} options`}
+          </span>
+          <ChevronDown
+            className={`w-3.5 h-3.5 shrink-0 transition-transform ${showAll ? 'rotate-180' : ''}`}
+          />
+        </button>
+      )}
+      {big.length > 0 && friendlyAll.length > 0 && (
         <button
           onClick={() => setShowBig((v) => !v)}
           className="w-full text-left px-2.5 py-2 rounded-[14px] text-[11px] text-[#8A8F98] hover:text-white hover:bg-white/[0.04] transition-colors flex items-center justify-between"
@@ -363,6 +425,144 @@ function ReleaseOptions({
         </button>
       )}
       {bigVisible && big.map((rel, idx) => row(rel, friendly.length + idx))}
+    </div>
+  )
+}
+
+// ONE all-sources compare view: every provider's options in a single
+// list — quality, size, language — so the user can compare and choose
+// without the old options vanishing on switch. The best source overall
+// (full-length, good quality, right size) is badged and its group
+// leads; everything else stays folded (long lists + huge files).
+// Tapping a row in another provider switches to that exact source and
+// keeps the previous provider in the list. Never invents data: only
+// known quality/size/language are shown.
+function AllSourcesCompare({
+  currentProvider,
+  currentReleases,
+  currentDetails,
+  candidates,
+  selectedRelease,
+  pinnedProvider,
+  loading,
+  onPickCurrent,
+  onPickCandidate,
+  onTogglePin,
+}: {
+  currentProvider: string
+  currentReleases: Release[]
+  currentDetails: MediaDetails | null
+  candidates: SwitchCandidate[]
+  selectedRelease: Release | null
+  pinnedProvider: string | null
+  loading: boolean
+  onPickCurrent: (rel: Release) => void
+  onPickCandidate: (cand: SwitchCandidate, rel: Release) => void
+  onTogglePin: (cand: SwitchCandidate) => void
+}) {
+  const best = bestOverallRelease([
+    currentReleases,
+    ...candidates.map((c) => c.releases),
+  ])
+  const groups: {
+    key: string
+    provider: string
+    releases: Release[]
+    details: MediaDetails | null
+    cand: SwitchCandidate | null
+  }[] = [
+    {
+      key: `current-${currentProvider}`,
+      provider: currentProvider,
+      releases: currentReleases,
+      details: currentDetails,
+      cand: null,
+    },
+    ...candidates.map((cand) => ({
+      key: `${cand.provider}-${cand.details.id.value}`,
+      provider: cand.provider as string,
+      releases: cand.releases,
+      details: cand.details,
+      cand,
+    })),
+  ]
+  // Group with the best source first, then the playing group, then rest.
+  const rank = (g: (typeof groups)[number]) =>
+    best && g.releases.includes(best) ? 0 : g.cand === null ? 1 : 2
+  const ordered = [...groups].sort((a, b) => rank(a) - rank(b))
+  return (
+    <div className="space-y-2">
+      {ordered.map((g) => {
+        const audios = sourceAudios(g.releases, g.details)
+        const groupBest = bestRelease(g.releases)
+        const isCurrent = g.cand === null
+        return (
+          <div
+            key={g.key}
+            className={`p-2.5 rounded-[16px] border ${
+              isCurrent
+                ? 'bg-white/[0.06] border-white/[0.14]'
+                : 'bg-white/[0.02] border-white/[0.06]'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2 px-0.5 pb-2">
+              <span className="flex items-center gap-2 min-w-0">
+                <span className="font-mono text-xs font-semibold text-white">
+                  {providerLabel(g.provider)}
+                </span>
+                {isCurrent && (
+                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+                    Playing
+                  </span>
+                )}
+                {groupBest && (
+                  <span
+                    className={`text-[10px] shrink-0 ${
+                      isPreviewRelease(groupBest) ? 'text-amber-300' : 'text-emerald-300'
+                    }`}
+                  >
+                    {isPreviewRelease(groupBest) ? 'Preview only' : 'Full'}
+                  </span>
+                )}
+              </span>
+              <span className="text-[11px] text-[#8A8F98] truncate">
+                {groupBest?.quality ?? ''}
+                {audios.length > 0 ? ` · ${audios.join(', ')}` : ''}
+              </span>
+            </div>
+            {g.releases.length > 0 ? (
+              <ReleaseOptions
+                releases={g.releases}
+                selectedRelease={isCurrent ? selectedRelease : null}
+                bestReleaseRef={best}
+                onPick={(rel) =>
+                  g.cand ? onPickCandidate(g.cand, rel) : onPickCurrent(rel)
+                }
+              />
+            ) : (
+              <p className="text-xs text-[#8A8F98] px-0.5">No streams found.</p>
+            )}
+            {g.cand && (
+              <button
+                onClick={() => onTogglePin(g.cand as SwitchCandidate)}
+                className="mt-1.5 px-0.5 text-[11px] text-[#8A8F98] hover:text-white transition-colors"
+              >
+                {pinnedProvider === g.provider
+                  ? `Pinned to ${providerLabel(g.provider)} — tap to remove`
+                  : `Always use ${providerLabel(g.provider)} for this title`}
+              </button>
+            )}
+          </div>
+        )
+      })}
+      {loading && candidates.length === 0 && (
+        <p className="text-xs text-[#8A8F98] px-0.5 py-1">Checking other providers…</p>
+      )}
+      {!loading && candidates.length === 0 && (
+        <p className="text-xs text-[#8A8F98] px-0.5 py-1">
+          No other providers found for this title.
+        </p>
+      )}
     </div>
   )
 }
@@ -1055,7 +1255,40 @@ export default function App() {
       getPlayerState()
         .then((st) => {
           if (cancelled) return
+          // Save progress with the REAL duration the player reports.
+          // (Before: duration was hardcoded 0, so duration_seconds
+          // stayed null and Continue Watching could never fill.)
+          const saveProgress = (force: boolean) => {
+            if (!isAndroid) return
+            const track = androidTrackRef.current
+            if (!track || st.position_seconds <= 0) return
+            const knownDuration = st.duration_seconds > 0 ? st.duration_seconds : track.duration
+            const durationNewlyKnown = track.duration <= 0 && knownDuration > 0
+            if (
+              !force &&
+              !durationNewlyKnown &&
+              Math.abs(st.position_seconds - androidLastSavedRef.current) < 10
+            ) {
+              return
+            }
+            track.duration = knownDuration
+            androidLastSavedRef.current = st.position_seconds
+            saveWatchProgress(
+              track.provider,
+              track.subjectId,
+              track.season,
+              track.episode,
+              st.position_seconds,
+              knownDuration,
+              track.title,
+            )
+              .then(() => {
+                if (force) getHistory().then(setHistoryItems).catch(() => {})
+              })
+              .catch(() => {})
+          }
           if (st.next_requested) {
+            saveProgress(true)
             setPlayerPolling(false)
             void stopTorrentIfActive()
             if (!isAndroid) {
@@ -1063,42 +1296,28 @@ export default function App() {
             }
             handlePlayNextEpisodeRef.current?.()
           } else if (st.prev_requested) {
+            saveProgress(true)
             setPlayerPolling(false)
             void stopTorrentIfActive()
             handlePlayPrevEpisodeRef.current?.()
           } else if (st.closed) {
-            // Player backed out (or finished and closed): stop polling
-            // and stop the torrent — it must not keep downloading unseen.
+            // Player backed out: final save (with duration), refresh
+            // the shelf, stop polling and stop the torrent.
+            saveProgress(true)
             setPlayerPolling(false)
             void stopTorrentIfActive()
             if (!isAndroid) {
               getHistory().then(setHistoryItems).catch(() => {})
             }
           } else if (st.ended && !st.auto_next_pending) {
-            // Ended with no "Up next" countdown: terminal. While the
-            // countdown runs (auto_next_pending) we keep polling — the
-            // old code stopped here, so the countdown's next request
-            // had no listener and auto-next never fired.
+            saveProgress(true)
             setPlayerPolling(false)
             void stopTorrentIfActive()
             if (!isAndroid) {
               getHistory().then(setHistoryItems).catch(() => {})
             }
           } else if (isAndroid && st.position_seconds > 0) {
-            const track = androidTrackRef.current
-            if (!track) return
-            if (Math.abs(st.position_seconds - androidLastSavedRef.current) >= 10) {
-              androidLastSavedRef.current = st.position_seconds
-              saveWatchProgress(
-                track.provider,
-                track.subjectId,
-                track.season,
-                track.episode,
-                st.position_seconds,
-                track.duration,
-                track.title,
-              ).catch(() => {})
-            }
+            saveProgress(false)
           }
         })
         .catch(() => {})
@@ -2892,18 +3111,37 @@ export default function App() {
     showToast(`No ${language} audio in the current sources`)
   }
 
-  // Switch playback to an alternative provider (same path as the drawer).
-  const handlePickProvider = (cand: SwitchCandidate) => {
+  // Pick an exact source from another provider in the compare view:
+  // switch in place (no reload, no vanishing options) — the provider
+  // we came from stays in the list as an alternative, so the user can
+  // compare back and forth and choose. Subtitles for the new provider
+  // are unknown here, so captions reset to Off rather than guessing.
+  const handlePickCandidateRelease = (cand: SwitchCandidate, rel: Release) => {
     if (!details) return
-    setPickerOpen(null)
-    setDrawerOpen(false)
-    const siblings = details.dubs.map((x) => x.subject_id)
-    void loadStreams(cand.provider, cand.details.id.value, selectedSeason, selectedEpisode, siblings, {
-      title: details.title,
-      year: details.year,
-      mediaType: details.media_type,
-      autoSwitch: false,
-    })
+    const previous: SwitchCandidate = {
+      provider: servedBy,
+      details,
+      releases,
+      confidence: 1,
+    }
+    const rest = providerOptions.filter(
+      (c) => !(c.provider === cand.provider && c.details.id.value === cand.details.id.value),
+    )
+    const nextAlternatives = [previous, ...rest]
+    setAlternatives(nextAlternatives)
+    setDrawerAlternatives(nextAlternatives)
+    setSwitchedFrom(servedBy)
+    setSwitchReason(null)
+    setServedBy(cand.provider)
+    setServedId(cand.details.id.value)
+    setReleases(cand.releases)
+    setSelectedRelease(rel)
+    setSubtitles([])
+    setSelectedSubtitle(null)
+    setPreviewAcked(false)
+    showToast(
+      `Source: ${providerLabel(cand.provider)} · ${rel.quality ?? 'Auto'} · ${formatBytes(rel.size_bytes)}`,
+    )
   }
 
   // The update notice is dismissed per version: only the version the user
@@ -3150,84 +3388,32 @@ export default function App() {
                     {details && !detailsLoading && (
                       <div className="mt-6 rounded-[18px] border border-white/[0.1] bg-white/[0.03] px-3 py-1">
                         <PickerRow
-                          label="Provider"
+                          label="All sources"
                           value={`Playing from ${providerLabel(servedBy)}`}
                           open={pickerOpen === 'provider'}
                           onToggle={() =>
                             setPickerOpen(pickerOpen === 'provider' ? null : 'provider')
                           }
                         >
-                          <div className="space-y-1.5">
-                            <div className="p-2.5 rounded-[14px] border bg-white/[0.06] border-white/[0.14] flex items-center justify-between gap-2">
-                              <span className="flex items-center gap-2 min-w-0">
-                                <span className="font-mono text-xs font-semibold text-white">
-                                  {providerLabel(servedBy)}
-                                </span>
-                                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
-                                  Playing
-                                </span>
-                              </span>
-                              <span className="text-[11px] text-[#8A8F98] truncate">
-                                {sourceMeta(releases, details)}
-                              </span>
-                            </div>
-                            {providerOptions.map((cand) => {
-                              const best = bestRelease(cand.releases)
-                              const candAudios = sourceAudios(cand.releases, cand.details)
-                              const isPinned = pinnedProvider === cand.provider
-                              return (
-                                <div
-                                  key={`${cand.provider}-${cand.details.id.value}`}
-                                  className="p-2.5 rounded-[14px] border bg-white/[0.02] border-white/[0.06] text-zinc-300"
-                                >
-                                  <button
-                                    onClick={() => handlePickProvider(cand)}
-                                    className="w-full text-left flex items-center justify-between gap-2"
-                                  >
-                                    <span className="flex items-center gap-2 min-w-0">
-                                      <span className="font-mono text-xs font-semibold text-white">
-                                        {providerLabel(cand.provider)}
-                                      </span>
-                                      <span className="text-[11px] text-[#8A8F98] truncate">
-                                        {best?.quality ?? 'Auto'}
-                                        {candAudios.length > 0 &&
-                                          ` · ${candAudios.join(', ')}`}
-                                      </span>
-                                      {best && (
-                                        <span
-                                          className={`text-[10px] shrink-0 ${
-                                            isPreviewRelease(best)
-                                              ? 'text-amber-300'
-                                              : 'text-emerald-300'
-                                          }`}
-                                        >
-                                          {isPreviewRelease(best) ? 'Preview only' : 'Full'}
-                                        </span>
-                                      )}
-                                    </span>
-                                    <ChevronRight className="w-3.5 h-3.5 text-[#8A8F98] shrink-0" />
-                                  </button>
-                                  <button
-                                    onClick={() => void handleTogglePin(cand)}
-                                    className="mt-1.5 text-[11px] text-[#8A8F98] hover:text-white transition-colors"
-                                  >
-                                    {isPinned
-                                      ? `Pinned to ${providerLabel(cand.provider)} — tap to remove`
-                                      : `Always use ${providerLabel(cand.provider)} for this title`}
-                                  </button>
-                                </div>
-                              )
-                            })}
-                            {drawerAltLoading && providerOptions.length === 0 && (
-                              <p className="text-xs text-[#8A8F98] px-0.5 py-1">
-                                Checking other providers…
-                              </p>
-                            )}
-                            {!drawerAltLoading && providerOptions.length === 0 && (
-                              <p className="text-xs text-[#8A8F98] px-0.5 py-1">
-                                No other providers found for this title.
-                              </p>
-                            )}
+                          <div className="max-h-[55vh] overflow-y-auto pr-0.5">
+                            <AllSourcesCompare
+                              currentProvider={servedBy}
+                              currentReleases={releases}
+                              currentDetails={details}
+                              candidates={providerOptions}
+                              selectedRelease={selectedRelease}
+                              pinnedProvider={pinnedProvider}
+                              loading={drawerAltLoading}
+                              onPickCurrent={(rel) => {
+                                setSelectedRelease(rel)
+                                setPickerOpen(null)
+                              }}
+                              onPickCandidate={(cand, rel) => {
+                                handlePickCandidateRelease(cand, rel)
+                                setPickerOpen(null)
+                              }}
+                              onTogglePin={(cand) => void handleTogglePin(cand)}
+                            />
                           </div>
                         </PickerRow>
 
@@ -4486,6 +4672,12 @@ export default function App() {
               className="max-w-5xl mx-auto pt-8 space-y-8"
             >
               {/* Active Queue */}
+              {isAndroid && (
+                <p className="text-xs text-[#8A8F98]">
+                  Downloads keep going in the background and save to
+                  Download/MovieBox — visible in your file manager.
+                </p>
+              )}
               {downloads.length > 0 && (
                 <section className="space-y-3">
                   <div className="flex items-center justify-between">
@@ -4877,7 +5069,7 @@ export default function App() {
                   </SettingsSection>
 
                   <SettingsSection title="Storage & Updates">
-                    <SettingsRow label="Download location" value={downloadDir} />
+                    <SettingsRow label="Download location" value={isAndroid ? 'Download/MovieBox' : downloadDir} />
                     <SettingsRow
                       label="Storage used"
                       value={storageInfo ? formatBytes(storageInfo.bytes) : '…'}
@@ -5281,7 +5473,7 @@ export default function App() {
                               : 'Unknown'
                           }
                         />
-                        <SettingsRow label="Download location" value={downloadDir} />
+                        <SettingsRow label="Download location" value={isAndroid ? 'Download/MovieBox' : downloadDir} />
                         <SettingsRow
                           label="Clear cache"
                           value="Not available yet"
@@ -5739,101 +5931,18 @@ export default function App() {
                       <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2">
                         Sources
                       </p>
-                      {/* Current source first, marked Playing, with its
-                          quality options inline — tap one to pick it. */}
-                      <div className="p-2.5 rounded-[14px] border bg-white/[0.06] border-white/[0.14] mb-1.5">
-                        <div className="flex items-center justify-between gap-2 px-0.5 pb-2">
-                          <span className="flex items-center gap-2 min-w-0">
-                            <span className="font-mono text-xs font-semibold text-white">
-                              {providerLabel(servedBy)}
-                            </span>
-                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
-                              Playing
-                            </span>
-                          </span>
-                          <span className="flex items-center gap-2 min-w-0">
-                            {previewOnly && (
-                              <span className="text-[10px] text-amber-300 shrink-0">
-                                Preview only
-                              </span>
-                            )}
-                            <span className="text-[11px] text-[#8A8F98] truncate">
-                              {sourceMeta(releases, details)}
-                            </span>
-                          </span>
-                        </div>
-                      <ReleaseOptions
-                        releases={releases}
+                      <AllSourcesCompare
+                        currentProvider={servedBy}
+                        currentReleases={releases}
+                        currentDetails={details}
+                        candidates={providerOptions}
                         selectedRelease={selectedRelease}
-                        onPick={setSelectedRelease}
+                        pinnedProvider={pinnedProvider}
+                        loading={drawerAltLoading}
+                        onPickCurrent={setSelectedRelease}
+                        onPickCandidate={handlePickCandidateRelease}
+                        onTogglePin={(cand) => void handleTogglePin(cand)}
                       />
-                      {!streamsLoading && releases.length === 0 && (
-                        <p className="text-xs text-[#8A8F98]">No streams found.</p>
-                      )}
-                      </div>
-
-                    {/* Other sources (§5): every provider where a match was
-                        found. One row per source — tap to switch playback.
-                        Only rendered when something was found. */}
-                    {(drawerAltLoading || drawerAlternatives.length > 0) && (
-                      <div className="space-y-1.5">
-                        {drawerAltLoading && drawerAlternatives.length === 0 ? (
-                          <p className="text-xs text-[#8A8F98]">Checking other providers…</p>
-                        ) : (
-                          <div className="space-y-1.5">
-                            {drawerAlternatives.map((cand) => {
-                              const best = bestRelease(cand.releases)
-                              const candAudios = sourceAudios(cand.releases, cand.details)
-                              const isPinned = pinnedProvider === cand.provider
-                              return (
-                                <div
-                                  key={`${cand.provider}-${cand.details.id.value}`}
-                                  className="w-full p-2.5 rounded-[14px] border bg-white/[0.02] border-white/[0.06] text-zinc-300"
-                                >
-                                  <button
-                                    onClick={() => handlePickProvider(cand)}
-                                    className="w-full text-left flex items-center justify-between gap-2"
-                                  >
-                                    <span className="min-w-0">
-                                      <span className="flex items-center gap-2">
-                                        <span className="font-mono text-xs font-semibold text-white">
-                                          {providerLabel(cand.provider)}
-                                        </span>
-                                        <span className="text-[11px] text-[#8A8F98] truncate">
-                                          {best?.quality ?? 'Auto'}
-                                          {candAudios.length > 0 &&
-                                            ` · ${candAudios.join(', ')}`}
-                                        </span>
-                                        {best && (
-                                          <span
-                                            className={`text-[10px] shrink-0 ${
-                                              isPreviewRelease(best)
-                                                ? 'text-amber-300'
-                                                : 'text-emerald-300'
-                                            }`}
-                                          >
-                                            {isPreviewRelease(best) ? 'Preview only' : 'Full'}
-                                          </span>
-                                        )}
-                                      </span>
-                                    </span>
-                                    <ChevronRight className="w-3.5 h-3.5 text-[#8A8F98] shrink-0" />
-                                  </button>
-                                  <button
-                                    onClick={() => void handleTogglePin(cand)}
-                                    className="mt-1.5 text-[11px] text-[#8A8F98] hover:text-white transition-colors"
-                                  >
-                                    {isPinned
-                                      ? `Pinned to ${providerLabel(cand.provider)} — tap to remove`
-                                      : `Always use ${providerLabel(cand.provider)} for this title`}
-                                  </button>
-                                </div>
-                              )
-                            })}
-                          </div>
-                        )}
-                      </div>
-                    )}
                     </div>
 
                     <div>
