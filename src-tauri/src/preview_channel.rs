@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::app_update::{github_client, DownloadedUpdate};
+use crate::app_update::{github_client, github_download_client, DownloadedUpdate};
 
 /// GitHub repo whose preview workflow we query. Same repo as releases.
 pub const PREVIEW_OWNER: &str = "AsifXdroid";
@@ -130,6 +130,39 @@ fn github_get(
     }
 }
 
+/// Plain-words error for a failed GitHub response. A 403 is NOT always a
+/// rate limit: with a token it usually means the token lacks permission
+/// (wrong repo, or Actions: Read not granted) — saying "rate limited"
+/// sent the tester waiting instead of fixing the token. GitHub marks a
+/// real rate limit with `x-ratelimit-remaining: 0` (or Retry-After).
+fn github_status_error(resp: &reqwest::Response, had_token: bool) -> String {
+    let status = resp.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return "That token doesn't work — check it and try again (it needs Actions: Read on this repo)"
+            .to_string();
+    }
+    if status == reqwest::StatusCode::FORBIDDEN
+        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        let rate_limited = resp
+            .headers()
+            .get("x-ratelimit-remaining")
+            .and_then(|v| v.to_str().ok())
+            == Some("0")
+            || resp.headers().contains_key("retry-after");
+        if rate_limited {
+            return "GitHub is rate-limiting requests right now — wait a few minutes and try again"
+                .to_string();
+        }
+        if had_token {
+            return "GitHub refused that token — make sure it is for this repo (AsifXdroid/MovieBox-Gui-) with Actions: Read permission"
+                .to_string();
+        }
+        return "GitHub refused the request — add your GitHub token and try again".to_string();
+    }
+    format!("GitHub request failed (HTTP {status}) — try again in a bit")
+}
+
 /// Latest successful muse preview build. With no token the run is still
 /// listed (public API) but the artifact id is left empty — the token is
 /// only needed to list/download artifacts.
@@ -144,19 +177,8 @@ pub async fn check_preview_build(token: Option<String>) -> Result<PreviewBuildIn
         .send()
         .await
         .map_err(|e| format!("GitHub request failed: {e}"))?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
-    {
-        return Err("GitHub API rate limited — try again later".to_string());
-    }
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(
-            "That token doesn't work — check it and try again (it needs Actions: Read on this repo)"
-                .to_string(),
-        );
-    }
-    if !status.is_success() {
-        return Err(format!("GitHub API {status}"));
+    if !resp.status().is_success() {
+        return Err(github_status_error(&resp, token.is_some()));
     }
     let runs: serde_json::Value = resp
         .json()
@@ -201,15 +223,8 @@ pub async fn check_preview_build(token: Option<String>) -> Result<PreviewBuildIn
         .send()
         .await
         .map_err(|e| format!("GitHub request failed: {e}"))?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(
-            "That token doesn't work — check it and try again (it needs Actions: Read on this repo)"
-                .to_string(),
-        );
-    }
-    if !status.is_success() {
-        return Err(format!("GitHub API {status}"));
+    if !resp.status().is_success() {
+        return Err(github_status_error(&resp, true));
     }
     let artifacts: serde_json::Value = resp
         .json()
@@ -229,6 +244,14 @@ pub async fn check_preview_build(token: Option<String>) -> Result<PreviewBuildIn
                 .to_string(),
         );
     };
+    // An expired artifact is still listed but its download 404s — say so
+    // now instead of offering a download that cannot work.
+    if artifact["expired"].as_bool() == Some(true) {
+        return Err(
+            "That preview download has expired (kept 30 days) — a newer preview build is needed"
+                .to_string(),
+        );
+    }
     Ok(PreviewBuildInfo {
         run_number,
         run_id,
@@ -261,7 +284,9 @@ pub async fn download_preview_build(
     if token.is_empty() {
         return Err("Add your GitHub token first — preview downloads need one".to_string());
     }
-    let client = github_client()?;
+    // Download client (no total timeout) — the preview zip is ~46 MB
+    // and the API client's 30s cap killed it partway on slow Wi-Fi.
+    let client = github_download_client()?;
     let url = format!(
         "https://api.github.com/repos/{PREVIEW_OWNER}/{PREVIEW_REPO}/actions/artifacts/{artifact_id}/zip"
     );
@@ -270,17 +295,11 @@ pub async fn download_preview_build(
         .await
         .map_err(|e| format!("Preview download failed: {e}"))?;
     let status = resp.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(
-            "That token doesn't work — check it and try again (it needs Actions: Read on this repo)"
-                .to_string(),
-        );
-    }
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err("That preview download is gone (artifacts are kept 30 days)".to_string());
     }
     if !status.is_success() {
-        return Err(format!("Preview download failed: HTTP {status}"));
+        return Err(github_status_error(&resp, true));
     }
     // The API answers with a redirect to a signed blob URL; reqwest
     // follows it and drops the Authorization header for the other host,

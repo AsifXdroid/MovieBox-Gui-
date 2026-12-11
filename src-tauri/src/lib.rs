@@ -213,6 +213,8 @@ pub struct PlayRequest {
     #[serde(default)]
     pub captions_enabled: Option<bool>,
     #[serde(default)]
+    pub caption_size: Option<u32>,
+    #[serde(default)]
     pub quality: Option<String>,
     #[serde(default)]
     pub all_releases: Option<Vec<Release>>,
@@ -1027,8 +1029,11 @@ async fn play_media(
             "prevEpisode": req.prev_episode,
             "autoNext": req.auto_next,
             "captionTheme": req.caption_theme,
+            "captionsEnabled": req.captions_enabled,
+            "captionSize": req.caption_size,
             "brightness": req.brightness,
             "volume": req.volume,
+            "speed": req.speed,
             "quality": req.quality,
             "qualityOptions": quality_options_json,
         });
@@ -1402,6 +1407,14 @@ async fn spawn_download_worker(
         .mirrors
         .first()
         .ok_or_else(|| "No download mirror available".to_string())?;
+    // Backstop (the UI guards this too): a magnet fed to the HTTP
+    // downloader "starts" and fails minutes later with a technical error.
+    if mirror.resolver_url.trim_start().to_ascii_lowercase().starts_with("magnet:") {
+        return Err(
+            "Torrent sources can't be downloaded — pick a non-torrent source, or play it instead"
+                .to_string(),
+        );
+    }
     let download_url = if req.release.provider == ProviderKind::FourKHdHub {
         let client = service
             .fourk_client
@@ -1626,6 +1639,31 @@ async fn start_download(
     let _ = tokio::fs::create_dir_all(&target_dir).await;
     let dest = target_dir.join(format!("{file_stem}.mp4"));
 
+    // Double-tap guard: two workers on one file fight over the same
+    // .part file. One active download per destination.
+    {
+        let list = state.downloads.lock().await;
+        if list
+            .iter()
+            .any(|d| d.path == dest.to_string_lossy() && d.status == "Downloading")
+        {
+            return Err("This is already downloading — see Downloads".to_string());
+        }
+    }
+    // Free-space guard: a big file on a nearly-full phone otherwise
+    // fails late in technical words.
+    if let Some(size) = req.release.size_bytes.filter(|&n| n > 0) {
+        if let Some(free) = download::free_space_bytes(&target_dir) {
+            if size > free {
+                return Err(format!(
+                    "Not enough space on this device: this file is {:.1} GB and only {:.1} GB is free",
+                    size as f64 / 1_073_741_824.0,
+                    free as f64 / 1_073_741_824.0
+                ));
+            }
+        }
+    }
+
     let dl_id = format!(
         "{}-{}",
         safe_title,
@@ -1671,17 +1709,26 @@ async fn start_download(
         );
     }
 
-    spawn_download_worker(
+    if let Err(e) = spawn_download_worker(
         Arc::clone(&state.service),
         Arc::clone(&state.downloads),
         Arc::clone(&state.proxy),
-        dl_id,
+        dl_id.clone(),
         dest,
         req,
         cancel,
         pid_slot,
     )
-    .await?;
+    .await
+    {
+        // Never leave the entry stuck at "Downloading 0%".
+        let mut list = state.downloads.lock().await;
+        if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
+            entry.status = format!("Failed: {e}");
+            entry.bytes_per_second = 0.0;
+        }
+        return Err(e);
+    }
 
     Ok(item)
 }
@@ -1746,17 +1793,26 @@ async fn retry_download(state: State<'_, AppState>, id: String) -> Result<(), St
         );
         (existing.req, existing.dest, fresh_cancel, fresh_pid)
     };
-    spawn_download_worker(
+    if let Err(e) = spawn_download_worker(
         Arc::clone(&state.service),
         Arc::clone(&state.downloads),
         Arc::clone(&state.proxy),
-        id,
+        id.clone(),
         dest,
         req,
         cancel,
         pid_slot,
     )
     .await
+    {
+        let mut list = state.downloads.lock().await;
+        if let Some(entry) = list.iter_mut().find(|d| d.id == id) {
+            entry.status = format!("Failed: {e}");
+            entry.bytes_per_second = 0.0;
+        }
+        return Err(e);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -2239,7 +2295,7 @@ impl Default for PlayerPrefs {
             captions_enabled: true,
             caption_theme: "default".to_string(),
             caption_size: 100,
-            player_brightness: 1.0,
+            player_brightness: -1.0,
             player_volume: 1.0,
             playback_speed: 1.0,
             auto_next: true,
@@ -2255,7 +2311,14 @@ fn get_player_prefs() -> Result<PlayerPrefs, String> {
         captions_enabled: cfg.captions_enabled,
         caption_theme: cfg.caption_theme,
         caption_size: cfg.caption_size,
-        player_brightness: cfg.player_brightness,
+        // 1.0 was the old default and there is no brightness setting in
+        // the UI, so a saved 1.0 was never user-chosen — it forced every
+        // playback to full brightness. Treat it as system default.
+        player_brightness: if cfg.player_brightness >= 1.0 {
+            -1.0
+        } else {
+            cfg.player_brightness
+        },
         player_volume: cfg.player_volume,
         playback_speed: cfg.playback_speed,
         auto_next: cfg.auto_next,
@@ -2313,6 +2376,11 @@ pub struct PlayerState {
     pub next_requested: bool,
     pub prev_requested: bool,
     pub ended: bool,
+    /// Android player activity destroyed (backed out / next / prev).
+    /// Desktop: always false (session end is reported via `ended`).
+    pub closed: bool,
+    /// "Up next" countdown running — keep polling for next_requested.
+    pub auto_next_pending: bool,
 }
 
 #[tauri::command]
@@ -2337,12 +2405,19 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                     .and_then(|x: &serde_json::Value| x.as_bool())
                     .unwrap_or(false),
                 ended: v.get("ended").and_then(|x: &serde_json::Value| x.as_bool()).unwrap_or(false),
+                closed: v.get("closed").and_then(|x: &serde_json::Value| x.as_bool()).unwrap_or(false),
+                auto_next_pending: v
+                    .get("autoNextPending")
+                    .and_then(|x: &serde_json::Value| x.as_bool())
+                    .unwrap_or(false),
             },
             Err(_) => PlayerState {
                 position_seconds: 0,
                 next_requested: false,
                 prev_requested: false,
                 ended: false,
+                closed: false,
+                auto_next_pending: false,
             },
         }
     }
@@ -2355,6 +2430,8 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                 next_requested: false,
                 prev_requested: false,
                 ended: false,
+                closed: false,
+                auto_next_pending: false,
             };
         };
         let Some(sess) = guard.as_mut() else {
@@ -2363,6 +2440,8 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
                 next_requested: false,
                 prev_requested: false,
                 ended: false,
+                closed: false,
+                auto_next_pending: false,
             };
         };
         if sess.running {
@@ -2383,6 +2462,8 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
             next_requested: next_req,
             prev_requested: false,
             ended: sess.ended,
+            closed: false,
+            auto_next_pending: false,
         }
     }
 }

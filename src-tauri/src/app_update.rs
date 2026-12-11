@@ -156,6 +156,20 @@ pub(crate) fn github_client() -> Result<reqwest::Client, String> {
         .map_err(|e| format!("HTTP client: {e}"))
 }
 
+/// Client for downloading a whole APK / preview zip. NO total timeout:
+/// the 30s cap above killed every update download partway on a slow
+/// connection (and retry restarted from zero). A read timeout still
+/// fails a truly stalled connection — 60s with no bytes at all — while
+/// a slow-but-moving download is allowed to finish.
+pub(crate) fn github_download_client() -> Result<reqwest::Client, String> {
+    moviebox_tui::net::http_client_builder_base()
+        .user_agent("MovieBox-GUI")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
+        .build()
+        .map_err(|e| format!("HTTP client: {e}"))
+}
+
 #[derive(Debug, Clone)]
 struct SelectedAsset {
     name: String,
@@ -462,7 +476,9 @@ pub async fn download_app_update(
     let tmp_path = dir.join(format!("{filename}.part"));
     let final_path = dir.join(&filename);
 
-    let client = github_client()?;
+    // Download client (no total timeout) — a 75 MB APK on slow Wi-Fi
+    // takes far longer than the API client's 30s cap.
+    let client = github_download_client()?;
     let resp = client
         .get(&apk_url)
         .send()

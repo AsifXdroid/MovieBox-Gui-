@@ -75,7 +75,8 @@ use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use librqbit::{
@@ -103,6 +104,44 @@ const READ_CHUNK: usize = 64 * 1024;
 
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "m2ts"];
 
+/// Torrent currently starting (metadata/peers resolving), before its
+/// session is stored in AppState. The loading overlay polls status
+/// during this phase — without this it would see "idle" for the whole
+/// peer-finding wait, exactly when visible progress matters most.
+fn pending_handle() -> &'static Mutex<Option<Arc<ManagedTorrent>>> {
+    static PENDING: OnceLock<Mutex<Option<Arc<ManagedTorrent>>>> = OnceLock::new();
+    PENDING.get_or_init(|| Mutex::new(None))
+}
+
+/// Set by stop_torrent_stream while a start is in flight (overlay
+/// Cancel); the start aborts after the metadata wait instead of
+/// launching playback the user already cancelled.
+static START_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+fn status_from_handle(handle: &ManagedTorrent) -> TorrentStreamStatus {
+    let stats = handle.stats();
+    let (down, up, peers_connected, peers_seen) = match &stats.live {
+        Some(live) => (
+            live.download_speed.as_bytes(),
+            live.upload_speed.as_bytes(),
+            live.snapshot.peer_stats.live,
+            live.snapshot.peer_stats.seen,
+        ),
+        None => (0, 0, 0, 0),
+    };
+    TorrentStreamStatus {
+        active: true,
+        file_name: None,
+        file_size_bytes: None,
+        downloaded_bytes: stats.progress_bytes,
+        download_speed_bps: down,
+        upload_speed_bps: up,
+        peers_connected,
+        peers_seen,
+        state: stats.state.to_string(),
+    }
+}
+
 #[derive(Clone, Serialize)]
 pub struct TorrentStreamInfo {
     pub stream_url: String,
@@ -119,6 +158,10 @@ pub struct TorrentStreamStatus {
     pub downloaded_bytes: u64,
     pub download_speed_bps: u64,
     pub upload_speed_bps: u64,
+    /// Peers currently connected / seen — shown in the loading overlay
+    /// so the user can see the torrent finding people to download from.
+    pub peers_connected: u32,
+    pub peers_seen: u32,
     /// "initializing" | "live" | "paused" | "error" | "idle"
     pub state: String,
 }
@@ -280,6 +323,10 @@ impl TorrentStreamSession {
         };
         let torrent_id = handle.id();
         let info_hash = handle.info_hash().as_string();
+        // Visible to status polls during the metadata wait (overlay).
+        if let Ok(mut slot) = pending_handle().lock() {
+            *slot = Some(Arc::clone(&handle));
+        }
 
         // Wait for metadata (DHT / tracker resolve). Without it there is
         // no file list and nothing to play.
@@ -291,6 +338,9 @@ impl TorrentStreamSession {
             .and_then(|r| {
                 r.map_err(|e| format!("Could not resolve this stream: {e:#}"))
             })?;
+        if START_CANCELLED.load(Ordering::SeqCst) {
+            return Err("Cancelled".to_string());
+        }
 
         let files: Vec<(usize, String, u64)> = handle
             .with_metadata(|md| {
@@ -409,20 +459,10 @@ impl TorrentStreamSession {
     }
 
     fn status(&self) -> TorrentStreamStatus {
-        let stats = self.handle.stats();
-        let (down, up) = match &stats.live {
-            Some(live) => (live.download_speed.as_bytes(), live.upload_speed.as_bytes()),
-            None => (0, 0),
-        };
-        TorrentStreamStatus {
-            active: true,
-            file_name: Some(self.file_name.clone()),
-            file_size_bytes: Some(self.file_len),
-            downloaded_bytes: stats.progress_bytes,
-            download_speed_bps: down,
-            upload_speed_bps: up,
-            state: stats.state.to_string(),
-        }
+        let mut st = status_from_handle(&self.handle);
+        st.file_name = Some(self.file_name.clone());
+        st.file_size_bytes = Some(self.file_len);
+        st
     }
 }
 
@@ -591,6 +631,7 @@ pub async fn start_torrent_stream(
     state: State<'_, AppState>,
     magnet: String,
 ) -> Result<TorrentStreamInfo, String> {
+    START_CANCELLED.store(false, Ordering::SeqCst);
     // Stop any active stream first (one title at a time).
     let old = {
         let mut guard = state.torrent_stream.lock().await;
@@ -599,7 +640,11 @@ pub async fn start_torrent_stream(
     if let Some(old) = old {
         old.stop().await;
     }
-    let (sess, info) = TorrentStreamSession::start(&app, &magnet).await?;
+    let started = TorrentStreamSession::start(&app, &magnet).await;
+    if let Ok(mut slot) = pending_handle().lock() {
+        *slot = None;
+    }
+    let (sess, info) = started?;
     {
         let mut guard = state.torrent_stream.lock().await;
         *guard = Some(sess);
@@ -611,6 +656,8 @@ pub async fn start_torrent_stream(
 /// downloaded. Safe to call when nothing is streaming.
 #[tauri::command]
 pub async fn stop_torrent_stream(state: State<'_, AppState>) -> Result<(), String> {
+    // Also cancels a start still resolving peers (overlay Cancel).
+    START_CANCELLED.store(true, Ordering::SeqCst);
     let old = {
         let mut guard = state.torrent_stream.lock().await;
         guard.take()
@@ -628,17 +675,27 @@ pub async fn get_torrent_stream_status(
     state: State<'_, AppState>,
 ) -> Result<TorrentStreamStatus, String> {
     let guard = state.torrent_stream.lock().await;
-    Ok(match guard.as_ref() {
-        Some(sess) => sess.status(),
-        None => TorrentStreamStatus {
-            active: false,
-            file_name: None,
-            file_size_bytes: None,
-            downloaded_bytes: 0,
-            download_speed_bps: 0,
-            upload_speed_bps: 0,
-            state: "idle".to_string(),
-        },
+    if let Some(sess) = guard.as_ref() {
+        return Ok(sess.status());
+    }
+    drop(guard);
+    // Starting phase: report the pending torrent's live stats so the
+    // loading overlay shows peers/speed while metadata resolves.
+    if let Ok(slot) = pending_handle().lock() {
+        if let Some(handle) = slot.as_ref() {
+            return Ok(status_from_handle(handle));
+        }
+    }
+    Ok(TorrentStreamStatus {
+        active: false,
+        file_name: None,
+        file_size_bytes: None,
+        downloaded_bytes: 0,
+        download_speed_bps: 0,
+        upload_speed_bps: 0,
+        peers_connected: 0,
+        peers_seen: 0,
+        state: "idle".to_string(),
     })
 }
 
