@@ -323,7 +323,10 @@ pub async fn download_preview_build(
             let mut entry = archive
                 .by_index(i)
                 .map_err(|e| format!("Could not read preview file: {e}"))?;
-            let name = entry.name().to_string();
+            let name = entry
+                .name()
+                .map_err(|e| format!("Could not read preview file entry name: {e}"))?
+                .into_owned();
             if !name.to_ascii_lowercase().ends_with(".apk") || entry.is_dir() {
                 continue;
             }
