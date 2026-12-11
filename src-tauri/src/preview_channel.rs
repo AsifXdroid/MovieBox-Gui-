@@ -348,15 +348,16 @@ pub async fn download_preview_build(
     .await
     .map_err(|e| format!("Preview extraction failed: {e}"))??;
     let _ = tokio::fs::remove_file(&zip_path).await;
+    let (path, bytes) = extract;
+    let filename = path
+        .rsplit('/')
+        .next()
+        .unwrap_or("preview.apk")
+        .to_string();
     Ok(DownloadedUpdate {
-        path: extract.0,
-        bytes: extract.1,
-        filename: extract
-            .0
-            .rsplit('/')
-            .next()
-            .unwrap_or("preview.apk")
-            .to_string(),
+        path,
+        bytes,
+        filename,
     })
 }
 
