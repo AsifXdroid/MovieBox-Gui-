@@ -16,6 +16,15 @@
     overscroll-behavior-y: contain;
   }
 
+  /* Never let a too-wide child pan the whole page sideways (detail
+     page on many-episode series). clip, not hidden, so no new scroll
+     container / sticky breakage. */
+  html,
+  body {
+    overflow-x: clip;
+    max-width: 100%;
+  }
+
   @media (prefers-reduced-motion: reduce) {
     html,
     body,

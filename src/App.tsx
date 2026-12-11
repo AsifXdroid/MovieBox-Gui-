@@ -3260,14 +3260,14 @@ export default function App() {
 
       {/* Main Content Area */}
       <main
-        className={`flex-1 overflow-y-auto px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] sm:pt-0 relative z-10 ${
+        className={`flex-1 overflow-y-auto overflow-x-clip px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] sm:pt-0 relative z-10 ${
           mobileSearchActive ? 'pb-3 sm:pb-10' : 'pb-24 sm:pb-10'
         }`}
       >
         <AnimatePresence mode="wait">
           {selectedCatalog ? (
             /* Detail View */
-            <motion.div key={viewKey} {...PAGE_TRANSITION} className="max-w-4xl mx-auto pt-8">
+            <motion.div key={viewKey} {...PAGE_TRANSITION} className="max-w-4xl w-full min-w-0 mx-auto pt-8">
               <button
                 onClick={closeDetail}
                 className="text-xs text-[#8A8F98] hover:text-white mb-6 inline-flex items-center gap-1.5 transition-colors"
@@ -3276,12 +3276,19 @@ export default function App() {
               </button>
 
               <LiquidGlass radius={34} bezelWidth={22} className="p-5 sm:p-8" refract={false}>
-                <div className="flex flex-col md:flex-row gap-6 sm:gap-8 items-center md:items-start">
+                {/* items-stretch (not items-center) on mobile: with a
+                    column flex, items-center sizes the text column to
+                    its max-content — the unwrapped single-line width of
+                    the episode chip row — so many-episode series made
+                    the whole page wider than the screen, clipped on
+                    both sides. Stretch + w-full keeps it viewport-wide
+                    and the chips wrap inside it. */}
+                <div className="flex flex-col md:flex-row gap-6 sm:gap-8 items-stretch md:items-start min-w-0">
                   <motion.div
                     initial={{ opacity: 0, scale: 0.94 }}
                     animate={{ opacity: 1, scale: 1 }}
                     transition={SPRING_SOFT}
-                    className="w-36 sm:w-44 aspect-[2/3] rounded-[20px] poster-specular-frame shrink-0 overflow-hidden shadow-2xl"
+                    className="w-36 sm:w-44 aspect-[2/3] rounded-[20px] poster-specular-frame shrink-0 self-center md:self-auto overflow-hidden shadow-2xl"
                   >
                     <PosterArt
                       title={details?.title ?? selectedCatalog.title}
@@ -3291,7 +3298,7 @@ export default function App() {
                     />
                   </motion.div>
 
-                  <div className="flex-1 min-w-0">
+                  <div className="flex-1 min-w-0 w-full max-w-full">
                     <div className="flex items-center gap-2.5 mb-2.5">
                       {details?.imdb_rating && (
                         <span className="font-mono text-[11px] px-2.5 py-0.5 rounded-full bg-white/[0.08] text-zinc-200 border border-white/[0.1]">
@@ -3307,7 +3314,7 @@ export default function App() {
                       </span>
                     </div>
 
-                    <h1 className="text-3xl font-semibold tracking-tight text-white">
+                    <h1 className="text-3xl font-semibold tracking-tight text-white break-words">
                       {details?.title ?? selectedCatalog.title}
                     </h1>
                     {details?.tagline && (
@@ -3333,15 +3340,15 @@ export default function App() {
                         <span>Loading metadata & streams...</span>
                       </div>
                     ) : (
-                      <p className="text-sm text-zinc-300 leading-relaxed mt-4 max-w-2xl">
+                      <p className="text-sm text-zinc-300 leading-relaxed mt-4 max-w-2xl break-words">
                         {details?.description ?? 'No synopsis available for this title.'}
                       </p>
                     )}
 
                     {/* Season & Episode Picker for Series */}
                     {activeSeasons.length > 0 && (
-                      <div className="mt-5 space-y-2.5">
-                        <div className="flex flex-wrap gap-1.5">
+                      <div className="mt-5 space-y-2.5 min-w-0 max-w-full">
+                        <div className="flex flex-wrap gap-1.5 min-w-0 max-w-full">
                           {activeSeasons.map((s) => (
                             <button
                               key={s.number}
@@ -3359,7 +3366,7 @@ export default function App() {
                           ))}
                         </div>
                         {currentSeasonObj && (
-                          <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto pr-1">
+                          <div className="flex flex-wrap gap-1.5 max-h-24 overflow-y-auto overflow-x-hidden pr-1 min-w-0 max-w-full">
                             {currentSeasonObj.episodes.map((ep) => (
                               <button
                                 key={ep.number}
@@ -3386,7 +3393,7 @@ export default function App() {
                         choice marked; audio row hides when the source
                         offers no known languages (never invented). */}
                     {details && !detailsLoading && (
-                      <div className="mt-6 rounded-[18px] border border-white/[0.1] bg-white/[0.03] px-3 py-1">
+                      <div className="mt-6 rounded-[18px] border border-white/[0.1] bg-white/[0.03] px-3 py-1 min-w-0 max-w-full overflow-hidden">
                         <PickerRow
                           label="All sources"
                           value={`Playing from ${providerLabel(servedBy)}`}
@@ -3536,7 +3543,7 @@ export default function App() {
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-2.5 mt-7">
+                    <div className="flex flex-wrap items-center gap-2.5 mt-7 min-w-0 max-w-full">
                       <motion.button
                         autoFocus={!isAndroid}
                         whileHover={{ scale: 1.02 }}
