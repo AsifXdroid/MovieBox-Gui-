@@ -35,6 +35,9 @@ class LaunchPlayerArgs {
   var prevEpisode: Int? = null
   var autoNext: Boolean? = null
   var captionTheme: String? = null
+  var captionsEnabled: Boolean? = null
+  var captionSize: Int? = null
+  var speed: Float? = null
   var brightness: Float? = null
   var volume: Float? = null
   var quality: String? = null
@@ -88,6 +91,8 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     ret.put("nextRequested", nextReq)
     ret.put("prevRequested", prevReq)
     ret.put("ended", PlayerActivity.ended)
+    ret.put("closed", PlayerActivity.closed)
+    ret.put("autoNextPending", PlayerActivity.autoNextPending)
     invoke.resolve(ret)
   }
 
@@ -118,6 +123,9 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       putExtra(PlayerActivity.EXTRA_PREV_EPISODE, args.prevEpisode ?: -1)
       putExtra(PlayerActivity.EXTRA_AUTO_NEXT, args.autoNext ?: true)
       putExtra(PlayerActivity.EXTRA_CAPTION_THEME, args.captionTheme ?: "default")
+      putExtra(PlayerActivity.EXTRA_CAPTIONS_ENABLED, args.captionsEnabled ?: true)
+      putExtra(PlayerActivity.EXTRA_CAPTION_SIZE, args.captionSize ?: 100)
+      putExtra(PlayerActivity.EXTRA_SPEED, args.speed ?: 1f)
       putExtra(PlayerActivity.EXTRA_BRIGHTNESS, args.brightness ?: -1f)
       putExtra(PlayerActivity.EXTRA_VOLUME, args.volume ?: -1f)
       putExtra(PlayerActivity.EXTRA_QUALITY, args.quality ?: "auto")
@@ -292,12 +300,15 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       val viewIntent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
       }
-      if (viewIntent.resolveActivity(activity.packageManager) == null) {
-        invoke.reject("No app can open this link")
-        return
-      }
+      // No resolveActivity() gate: on Android 11+ it returns null unless
+      // the manifest <queries> declares the scheme (now declared for
+      // https/http), and that false "no app" made Settings links look
+      // dead. startActivity throws ActivityNotFoundException when there
+      // truly is no handler — that is the honest signal.
       activity.startActivity(viewIntent)
       invoke.resolve()
+    } catch (e: android.content.ActivityNotFoundException) {
+      invoke.reject("No app can open this link")
     } catch (e: Exception) {
       invoke.reject("Failed to open link: ${e.message}")
     }

@@ -25,6 +25,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
@@ -70,6 +71,9 @@ class PlayerActivity : AppCompatActivity() {
     const val EXTRA_PREV_EPISODE = "extra_prev_episode"
     const val EXTRA_AUTO_NEXT = "extra_auto_next"
     const val EXTRA_CAPTION_THEME = "extra_caption_theme"
+    const val EXTRA_CAPTIONS_ENABLED = "extra_captions_enabled"
+    const val EXTRA_CAPTION_SIZE = "extra_caption_size"
+    const val EXTRA_SPEED = "extra_speed"
     const val EXTRA_BRIGHTNESS = "extra_brightness"
     const val EXTRA_VOLUME = "extra_volume"
     const val EXTRA_QUALITY = "extra_quality"
@@ -80,12 +84,24 @@ class PlayerActivity : AppCompatActivity() {
     @Volatile var nextRequested: Boolean = false
     @Volatile var prevRequested: Boolean = false
     @Volatile var ended: Boolean = false
+    // True once the player activity is destroyed (user backed out, or
+    // next/prev was requested). Without this the frontend could not tell
+    // "player closed" from "still playing" — a torrent kept downloading
+    // after backing out, and polling ran forever.
+    @Volatile var closed: Boolean = false
+    // True while the "Up next in 10s" countdown is running. The frontend
+    // must keep polling through it: treating `ended` as terminal stopped
+    // polling before the countdown fired nextRequested, so auto-next
+    // never started the next episode.
+    @Volatile var autoNextPending: Boolean = false
 
     fun resetState() {
       lastPositionSeconds = 0
       nextRequested = false
       prevRequested = false
       ended = false
+      closed = false
+      autoNextPending = false
     }
 
     private const val STATE_POSITION = "state_position"
@@ -124,6 +140,9 @@ class PlayerActivity : AppCompatActivity() {
   private var savedPosition: Long = 0L
   private var savedPlayWhenReady: Boolean = true
   private var retriedWithProxy: Boolean = false
+  // One plain-words notice per playback when the file HAS audio but no
+  // decoder can play it (silent video otherwise looks like a bug).
+  private var audioNoticeShown: Boolean = false
   private var trackSelector: DefaultTrackSelector? = null
 
   private val speeds = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
@@ -138,6 +157,7 @@ class PlayerActivity : AppCompatActivity() {
   private var aspectIndex = 0
 
   private var captionsEnabled = true
+  private var captionSizePct = 100
   private var captionTheme = "default"
   private var qualityPref = "auto"
   private val qualities = arrayOf("auto", "1080p", "720p", "480p", "360p")
@@ -966,6 +986,10 @@ class PlayerActivity : AppCompatActivity() {
     prevEpisode = intent.getIntExtra(EXTRA_PREV_EPISODE, -1)
     autoNext = intent.getBooleanExtra(EXTRA_AUTO_NEXT, true)
     captionTheme = intent.getStringExtra(EXTRA_CAPTION_THEME) ?: "default"
+    captionsEnabled = intent.getBooleanExtra(EXTRA_CAPTIONS_ENABLED, true)
+    captionSizePct = intent.getIntExtra(EXTRA_CAPTION_SIZE, 100).coerceIn(50, 200)
+    val speedPref = intent.getFloatExtra(EXTRA_SPEED, 1f)
+    speedIndex = speeds.indices.minByOrNull { kotlin.math.abs(speeds[it] - speedPref) } ?: 1
     brightnessPref = intent.getFloatExtra(EXTRA_BRIGHTNESS, -1f)
     val v = intent.getFloatExtra(EXTRA_VOLUME, -1f)
     if (v in 0f..1f) volumePref = v
@@ -1045,7 +1069,8 @@ class PlayerActivity : AppCompatActivity() {
       )
     }
     sv.setStyle(style)
-    sv.setFractionalTextSize(if (captionTheme == "large") 0.068f else 0.0533f)
+    val baseSize = if (captionTheme == "large") 0.068f else 0.0533f
+    sv.setFractionalTextSize(baseSize * captionSizePct / 100f)
   }
 
   private fun toggleCaptions() {
@@ -1094,6 +1119,7 @@ class PlayerActivity : AppCompatActivity() {
   private fun startNextCountdown() {
     if (nextSeason <= 0 || nextEpisode <= 0) return
     cancelNextCountdown()
+    autoNextPending = true
     nextCountdown = 10
     nextOverlay?.visibility = View.VISIBLE
     val tick = object : Runnable {
@@ -1112,6 +1138,7 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   private fun cancelNextCountdown() {
+    autoNextPending = false
     nextTimerRunnable?.let { uiHandler.removeCallbacks(it) }
     nextTimerRunnable = null
     nextOverlay?.visibility = View.GONE
@@ -1247,6 +1274,29 @@ class PlayerActivity : AppCompatActivity() {
 
     player.addListener(object : Player.Listener {
       override fun onTracksChanged(tracks: Tracks) {
+        // Unsupported-audio notice: the file has audio tracks but none
+        // of them can be decoded (e.g. DTS/TrueHD with no decoder), so
+        // ExoPlayer would play silent video with no explanation. Say so
+        // in plain words, once. With the bundled FFmpeg decoder this
+        // should rarely fire.
+        if (!audioNoticeShown) {
+          var hasAudio = false
+          var audioPlayable = false
+          for (group in tracks.groups) {
+            if (group.type == C.TRACK_TYPE_AUDIO) {
+              hasAudio = true
+              if (group.isSupported || group.isSelected) audioPlayable = true
+            }
+          }
+          if (hasAudio && !audioPlayable) {
+            audioNoticeShown = true
+            Toast.makeText(
+              this@PlayerActivity,
+              "This video's sound format isn't supported — try another quality",
+              Toast.LENGTH_LONG,
+            ).show()
+          }
+        }
         if (releaseQualities.size <= 1) {
           val heights = linkedSetOf<Int>()
           for (group in tracks.groups) {
@@ -1364,6 +1414,10 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   override fun onDestroy() {
+    // Tell the frontend the player is gone (backed out / next / prev) so
+    // it stops polling and stops any torrent stream feeding this player.
+    closed = true
+    autoNextPending = false
     uiHandler.removeCallbacksAndMessages(null)
     applyBrightness(overrideOff = true)
     releasePlayer()
