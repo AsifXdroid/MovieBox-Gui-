@@ -10,6 +10,7 @@ import {
   FolderOpen,
   Heart,
   Home,
+  List,
   Loader2,
   Pause,
   Play,
@@ -168,16 +169,52 @@ const isTorrentRelease = (r: Release): boolean =>
   r.mirrors.some((m) => m.resolver_url.startsWith('magnet:')) ||
   r.mirrors.some((m) => m.label.includes('[Torrent]'))
 
+// Mobile-friendly file size: most people watch on a phone and prefer
+// 2 GB, max 4–5 GB. Torrent/source files are often 50–80 GB — those stay
+// reachable but never lead the list, and they never stream over mobile
+// data. Unknown size counts as friendly: HTTP streams often report no
+// size and are the normal playable copies.
+const MOBILE_FRIENDLY_MAX_BYTES = 5 * 1024 * 1024 * 1024
+const isMobileFriendlySize = (r: Release): boolean =>
+  r.size_bytes === null || r.size_bytes <= MOBILE_FRIENDLY_MAX_BYTES
+
+// Display order for a release list: mobile-friendly sizes first (best
+// quality first, then smallest), huge files after (smallest of the huge
+// ones first — closest to usable). Preview copies sink within their
+// size group so a full-length copy always leads.
+const sortReleasesForDisplay = (rels: Release[]): Release[] =>
+  [...rels].sort((a, b) => {
+    const aBig = isMobileFriendlySize(a) ? 0 : 1
+    const bBig = isMobileFriendlySize(b) ? 0 : 1
+    if (aBig !== bBig) return aBig - bBig
+    const aPreview = isPreviewRelease(a) ? 1 : 0
+    const bPreview = isPreviewRelease(b) ? 1 : 0
+    if (aPreview !== bPreview) return aPreview - bPreview
+    if (aBig === 0) {
+      const q = qualityRank(b.quality) - qualityRank(a.quality)
+      if (q !== 0) return q
+    }
+    const aSize = a.size_bytes ?? Number.MAX_SAFE_INTEGER
+    const bSize = b.size_bytes ?? Number.MAX_SAFE_INTEGER
+    if (aSize !== bSize) return aSize - bSize
+    return qualityRank(b.quality) - qualityRank(a.quality)
+  })
+
 // Auto-pick order for a fresh stream list: a full-length HTTP stream first,
 // then any non-torrent stream, then whatever is left (a magnet is better
 // than nothing — handlePlay routes it to a torrent app instead of the
 // player). Never auto-pick a preview or a magnet while a playable stream
-// exists.
-const pickRelease = (rels: Release[]): Release | null =>
-  rels.find((r) => !isPreviewRelease(r) && !isTorrentRelease(r)) ??
-  rels.find((r) => !isTorrentRelease(r)) ??
-  rels[0] ??
-  null
+// exists. Within a tier, the display order decides, so a mobile-friendly
+// size is the default pick instead of an 80 GB file.
+const pickRelease = (rels: Release[]): Release | null => {
+  const sorted = sortReleasesForDisplay(rels)
+  return (
+    sorted.find((r) => !isPreviewRelease(r) && !isTorrentRelease(r)) ??
+    sorted.find((r) => !isTorrentRelease(r)) ??
+    sorted[0] ??
+    null
+  )
+}
 
 // Rank a quality label ("1080p", "720p", "4K", "480p") so a source row can
 // show its best picture quality. Unknown labels rank 0, missing ranks -1.
@@ -187,6 +224,18 @@ const qualityRank = (q: string | null | undefined): number => {
   if (s.includes('2160') || s.includes('4k') || s.includes('uhd')) return 2160
   const m = s.match(/(\d{3,4})\s*p/)
   return m ? parseInt(m[1], 10) : 0
+}
+
+// Settings quality caps playback quality: "Data saver" (480p) must win
+// over a 1080p release, otherwise the setting does nothing. "auto" (or an
+// unknown label) leaves the release quality as picked.
+const cappedQuality = (
+  releaseQuality: string | null | undefined,
+  pref: string,
+): string => {
+  if (!pref || pref === 'auto') return releaseQuality ?? 'auto'
+  if (!releaseQuality) return pref
+  return qualityRank(pref) < qualityRank(releaseQuality) ? pref : releaseQuality
 }
 
 // Best release of a source for display: the highest-quality full-length
@@ -242,6 +291,117 @@ const sourceMeta = (rels: Release[], d: MediaDetails | null): string => {
   return [best.quality ?? 'Auto', audios.join(', ')].filter(Boolean).join(' · ')
 }
 
+// Release choices in display order (mobile-friendly sizes first), with
+// huge files folded behind a "Show larger files" toggle so an 80 GB
+// copy never leads the list but stays one tap away. When EVERY release
+// is huge there is nothing friendly to lead with, so the big files show
+// unfolded (still smallest-first) instead of hiding the only options.
+// Module-level on purpose (see SettingsList) — no remount/focus theft.
+function ReleaseOptions({
+  releases,
+  selectedRelease,
+  onPick,
+}: {
+  releases: Release[]
+  selectedRelease: Release | null
+  onPick: (rel: Release) => void
+}) {
+  const [showBig, setShowBig] = useState(false)
+  const sorted = sortReleasesForDisplay(releases)
+  const friendly = sorted.filter(isMobileFriendlySize)
+  const big = sorted.filter((r) => !isMobileFriendlySize(r))
+  const bigVisible = showBig || friendly.length === 0
+  const row = (rel: Release, idx: number) => {
+    const active = selectedRelease === rel
+    const label = rel.mirrors[0]?.label ?? rel.provider
+    return (
+      <button
+        key={`${rel.filename}-${idx}`}
+        onClick={() => onPick(rel)}
+        className={`w-full text-left p-2.5 rounded-[14px] border transition-colors flex items-center justify-between ${
+          active
+            ? 'bg-white/[0.12] border-white/[0.24] text-white'
+            : 'bg-white/[0.02] border-white/[0.06] text-zinc-300 hover:bg-white/[0.06]'
+        }`}
+      >
+        <div className="min-w-0 pr-2">
+          <div className="flex items-center gap-2">
+            <span className="font-mono text-xs font-semibold">{rel.quality ?? 'Auto'}</span>
+            {isPreviewRelease(rel) && (
+              <span className="text-[10px] text-amber-300 shrink-0">Preview</span>
+            )}
+            {isTorrentRelease(rel) && (
+              <span className="text-[10px] text-[#8A8F98] shrink-0">Torrent</span>
+            )}
+            <span className="text-[11px] text-[#8A8F98] truncate">{label}</span>
+          </div>
+          <p className="font-mono text-[10px] text-[#8A8F98] mt-0.5 truncate">
+            {rel.codec ?? 'Stream'} · {formatBytes(rel.size_bytes)}
+            {rel.language ? ` · ${rel.language}` : ''}
+          </p>
+        </div>
+        {active && <Check className="w-3.5 h-3.5 text-white shrink-0" />}
+      </button>
+    )
+  }
+  return (
+    <div className="space-y-1.5">
+      {friendly.map(row)}
+      {big.length > 0 && friendly.length > 0 && (
+        <button
+          onClick={() => setShowBig((v) => !v)}
+          className="w-full text-left px-2.5 py-2 rounded-[14px] text-[11px] text-[#8A8F98] hover:text-white hover:bg-white/[0.04] transition-colors flex items-center justify-between"
+        >
+          <span>
+            {showBig
+              ? 'Hide larger files'
+              : `Show larger files (${big.length}) — ${formatBytes(big[0].size_bytes)} and up`}
+          </span>
+          <ChevronDown
+            className={`w-3.5 h-3.5 shrink-0 transition-transform ${showBig ? 'rotate-180' : ''}`}
+          />
+        </button>
+      )}
+      {bigVisible && big.map((rel, idx) => row(rel, friendly.length + idx))}
+    </div>
+  )
+}
+
+// One detail-page picker row: label left, current choice + chevron
+// right, tap to expand the choices inline below. Module-level on
+// purpose (see SettingsList) — no remount/focus theft.
+function PickerRow({
+  label,
+  value,
+  open,
+  onToggle,
+  children,
+}: {
+  label: string
+  value: string
+  open: boolean
+  onToggle: () => void
+  children: React.ReactNode
+}) {
+  return (
+    <div className="border-b border-white/[0.06] last:border-b-0">
+      <button
+        onClick={onToggle}
+        className="w-full min-h-[48px] px-1 py-2.5 flex items-center justify-between gap-3 text-left rounded-xl hover:bg-white/[0.04] active:bg-white/[0.06] transition-colors"
+      >
+        <span className="text-xs font-medium text-[#8A8F98] shrink-0">{label}</span>
+        <span className="flex items-center gap-1.5 min-w-0">
+          <span className="text-xs text-white truncate">{value}</span>
+          <ChevronDown
+            className={`w-4 h-4 text-[#8A8F98] shrink-0 transition-transform ${open ? 'rotate-180' : ''}`}
+          />
+        </span>
+      </button>
+      {open && <div className="pb-3 px-1">{children}</div>}
+    </div>
+  )
+}
+
 // Chunk 3: one-tap Stremio addon presets. Torrentio is free with no key;
 // MediaFusion and Comet need setup / a debrid key — the UI labels them so.
 // Manifest URLs match the backend presets in
@@ -283,6 +443,7 @@ const DEBRID_PROVIDERS: { id: string; label: string }[] = [
 // A dismissal only hides that one version: a later check that finds a newer
 // latest_version no longer matches, so the notice comes back on its own.
 const DISMISSED_UPDATE_KEY = 'moviebox.dismissed_update_version'
+const INSTALLED_PREVIEW_KEY = 'moviebox.installed_preview_run'
 
 // localStorage key for the smooth-scrolling mode (Track 1, Advanced).
 // Persisted locally because the native set_refresh_rate command (Kotlin
@@ -448,6 +609,11 @@ export default function App() {
   const previewOnly = releases.length > 0 && releases.every(isPreviewRelease)
   const [selectedSubtitle, setSelectedSubtitle] = useState<SubtitleOption | null>(null)
   const [drawerOpen, setDrawerOpen] = useState(false)
+  // Detail-page picker rows (provider / quality / audio / captions):
+  // which row is expanded inline. One at a time, null = all folded.
+  const [pickerOpen, setPickerOpen] = useState<
+    'provider' | 'quality' | 'audio' | 'captions' | null
+  >(null)
   const [launchingPlayer, setLaunchingPlayer] = useState(false)
 
   // User data & Settings
@@ -476,6 +642,13 @@ export default function App() {
   const [torrentActive, setTorrentActive] = useState(false)
   const [torrentStatus, setTorrentStatus] = useState<TorrentStreamStatus | null>(null)
   const torrentActiveRef = useRef(false)
+  // Torrent start overlay: live peers/speed/buffered + elapsed seconds,
+  // so the wait visibly moves every second and never reads as frozen.
+  const [torrentStarting, setTorrentStarting] = useState(false)
+  const [torrentStartStatus, setTorrentStartStatus] =
+    useState<TorrentStreamStatus | null>(null)
+  const [torrentStartElapsed, setTorrentStartElapsed] = useState(0)
+  const torrentStartCancelledRef = useRef(false)
 
   // Chunk 3: installed Stremio addons (Settings → Stream Addons).
   const [addons, setAddons] = useState<UiAddon[]>([])
@@ -507,6 +680,15 @@ export default function App() {
   const [refreshRateSupported, setRefreshRateSupported] = useState(true)
   // Bug 4: shown when a magnet has nowhere to go (no torrent app).
   const [magnetNoApp, setMagnetNoApp] = useState(false)
+  // One shared confirmation dialog (delete a download/file, download a
+  // preview-only copy): destructive or misleading actions are never one
+  // accidental tap.
+  const [confirmAction, setConfirmAction] = useState<{
+    title: string
+    body: string
+    confirmLabel: string
+    onConfirm: () => void
+  } | null>(null)
   // Episode currently playing, for progress saves on Android.
   const androidTrackRef = useRef<{
     provider: string
@@ -776,11 +958,12 @@ export default function App() {
       .catch(() => {})
   }, [inTauri])
 
-  // Sources drawer: lazily fetch per-source alternatives + the
-  // per-title pin when it opens (not on every stream load — the drawer is
-  // where the "better 1080p elsewhere" upgrade lives, as a choice).
+  // Sources drawer + detail-page provider picker: lazily fetch
+  // per-source alternatives + the per-title pin when either opens (not
+  // on every stream load — choosing a provider is where the "better
+  // 1080p elsewhere" upgrade lives, as a choice).
   useEffect(() => {
-    if (!drawerOpen || !details || !inTauri) return
+    if ((!drawerOpen && pickerOpen !== 'provider') || !details || !inTauri) return
     let cancelled = false
     setDrawerAltLoading(true)
     findAlternatives(
@@ -807,9 +990,36 @@ export default function App() {
       cancelled = true
     }
     // Intentionally only on open: the alternatives belong to the title /
-    // episode that was showing when the drawer opened.
+    // episode that was showing when the drawer/picker opened.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [drawerOpen])
+  }, [drawerOpen, pickerOpen])
+
+  // While a torrent starts, poll its live status twice a second and
+  // tick elapsed seconds — the overlay numbers always move.
+  useEffect(() => {
+    if (!torrentStarting) return
+    setTorrentStartElapsed(0)
+    setTorrentStartStatus(null)
+    const startedAt = Date.now()
+    const poll = () =>
+      getTorrentStreamStatus().then(setTorrentStartStatus).catch(() => {})
+    poll()
+    const statusTimer = setInterval(poll, 500)
+    const tickTimer = setInterval(
+      () => setTorrentStartElapsed(Math.floor((Date.now() - startedAt) / 1000)),
+      250,
+    )
+    return () => {
+      clearInterval(statusTimer)
+      clearInterval(tickTimer)
+    }
+  }, [torrentStarting])
+
+  const cancelTorrentStart = () => {
+    torrentStartCancelledRef.current = true
+    setTorrentStarting(false)
+    void stopTorrentStream().catch(() => {})
+  }
 
   // Per-title pin ("Always use X for this title", design §5).
   const handleTogglePin = async (candidate: SwitchCandidate) => {
@@ -856,7 +1066,19 @@ export default function App() {
             setPlayerPolling(false)
             void stopTorrentIfActive()
             handlePlayPrevEpisodeRef.current?.()
-          } else if (st.ended) {
+          } else if (st.closed) {
+            // Player backed out (or finished and closed): stop polling
+            // and stop the torrent — it must not keep downloading unseen.
+            setPlayerPolling(false)
+            void stopTorrentIfActive()
+            if (!isAndroid) {
+              getHistory().then(setHistoryItems).catch(() => {})
+            }
+          } else if (st.ended && !st.auto_next_pending) {
+            // Ended with no "Up next" countdown: terminal. While the
+            // countdown runs (auto_next_pending) we keep polling — the
+            // old code stopped here, so the countdown's next request
+            // had no listener and auto-next never fired.
             setPlayerPolling(false)
             void stopTorrentIfActive()
             if (!isAndroid) {
@@ -1151,6 +1373,7 @@ export default function App() {
     streamSeqRef.current += 1
     setDetailsLoading(false)
     setStreamsLoading(false)
+    setPickerOpen(null)
     setSelectedCatalog(null)
   }
 
@@ -1313,6 +1536,7 @@ export default function App() {
     setSelectedSubtitle(null)
     setStreamsLoading(false)
     setDrawerOpen(false)
+    setPickerOpen(null)
     setCmdOpen(false)
     setServedBy(item.id.provider)
     setServedId(item.id.value)
@@ -1480,6 +1704,17 @@ export default function App() {
     return undefined
   }
 
+  // Open an external link, saying plainly when it can't open. The old
+  // `void openExternalUrl(...)` call sites swallowed the rejection, so a
+  // broken link (Settings → GitHub) looked like a dead button.
+  const openLink = async (url: string) => {
+    try {
+      await openExternalUrl(url)
+    } catch {
+      showToast('Could not open that link — no app on this device can open it')
+    }
+  }
+
   // Bug 4: open a magnet in a torrent app; when none is installed, show
   // the install dialog (one-tap free LibreTorrent) instead of a bare toast.
   const handleOpenMagnet = async (magnet: string) => {
@@ -1506,27 +1741,49 @@ export default function App() {
   }
 
   // Start a magnet as an in-app stream and return its local stream URL,
-  // or null when it fell back to the external torrent app. Wi-Fi only:
-  // a torrent can eat a mobile-data plan in minutes, so on mobile data
-  // (or when the in-app stream can't start) the magnet opens in a
-  // torrent app instead — the old behaviour, never a dead end.
-  const startInAppTorrent = async (magnet: string) => {
+  // or null when it fell back to the external torrent app. Size gate: a
+  // torrent can eat a mobile-data plan in minutes, so huge files are
+  // Wi-Fi-only — but a mobile-friendly file (2–5 GB) may stream over
+  // mobile data. Unknown size counts as huge (can't prove it's small).
+  // On mobile data with a big file, or when the in-app stream can't
+  // start, the magnet opens in a torrent app instead — the old
+  // behaviour, never a dead end.
+  const startInAppTorrent = async (magnet: string, sizeBytes: number | null) => {
     if (!inTauri) return null
+    const smallEnoughForMobileData =
+      sizeBytes !== null && sizeBytes <= MOBILE_FRIENDLY_MAX_BYTES
     try {
-      if (!(await isWifiConnected())) {
-        showToast('Torrent streaming needs Wi-Fi — opening in a torrent app instead')
+      if (!(await isWifiConnected()) && !smallEnoughForMobileData) {
+        showToast(
+          sizeBytes !== null
+            ? `This file is ${formatBytes(sizeBytes)} — big files need Wi-Fi. Opening in a torrent app instead`
+            : 'Torrent streaming needs Wi-Fi — opening in a torrent app instead',
+        )
         await handleOpenMagnet(magnet)
         return null
       }
     } catch {
-      showToast('Could not check Wi-Fi — opening in a torrent app instead')
-      await handleOpenMagnet(magnet)
-      return null
+      if (!smallEnoughForMobileData) {
+        showToast('Could not check Wi-Fi — opening in a torrent app instead')
+        await handleOpenMagnet(magnet)
+        return null
+      }
     }
+    torrentStartCancelledRef.current = false
+    setTorrentStarting(true)
     try {
       const info = await startTorrentStream(magnet)
+      if (torrentStartCancelledRef.current) {
+        setTorrentStarting(false)
+        void stopTorrentStream().catch(() => {})
+        return null
+      }
+      // Overlay stays up ("Almost ready…") until the caller launches
+      // the player and clears it — no silent gap.
       return info
     } catch (e) {
+      setTorrentStarting(false)
+      if (torrentStartCancelledRef.current) return null
       showToast(`Couldn't start the in-app stream (${e}) — opening in a torrent app instead`)
       await handleOpenMagnet(magnet)
       return null
@@ -1587,11 +1844,12 @@ export default function App() {
         return
       }
       // Torrent release: never send a magnet to the built-in player.
-      // Play it inside MovieBox over Wi-Fi (in-app torrent stream);
-      // on mobile data, or when the stream can't start, it opens in a
-      // torrent app instead (startInAppTorrent handles the fallback).
+      // Play it inside MovieBox (in-app torrent stream) — over Wi-Fi,
+      // or over mobile data when the file is mobile-friendly sized.
+      // Big files on mobile data, or a stream that can't start, open
+      // in a torrent app instead (startInAppTorrent handles it).
       if (isTorrentRelease(rel)) {
-        const info = await startInAppTorrent(rel.mirrors[0]?.resolver_url ?? '')
+        const info = await startInAppTorrent(rel.mirrors[0]?.resolver_url ?? '', rel.size_bytes)
         if (!info) return
         directUrl = info.stream_url
       }
@@ -1637,10 +1895,11 @@ export default function App() {
         auto_next: playerPrefs.auto_next,
         captions_enabled: playerPrefs.captions_enabled,
         caption_theme: playerPrefs.caption_theme,
+        caption_size: playerPrefs.caption_size,
         brightness: playerPrefs.brightness,
         volume: playerPrefs.volume,
         speed: playerPrefs.speed,
-        quality: rel.quality ?? playerPrefs.quality,
+        quality: cappedQuality(rel.quality, playerPrefs.quality),
         all_releases: allReleases,
       }
 
@@ -1678,12 +1937,19 @@ export default function App() {
       }
     } catch (e) {
       // If the player failed to launch after the torrent stream started,
-      // stop the stream so it doesn't keep downloading unseen.
-      if (directUrl) void stopTorrentIfActive()
+      // stop the stream so it doesn't keep downloading unseen. Direct
+      // stop (not stopTorrentIfActive): the active flag is only set
+      // after a successful launch, so it would no-op here.
+      if (directUrl) {
+        torrentActiveRef.current = false
+        setTorrentActive(false)
+        void stopTorrentStream().catch(() => {})
+      }
       if (detailSeq === detailSeqRef.current) showToast(String(e))
     } finally {
       launchingPlayerRef.current = false
       setLaunchingPlayer(false)
+      setTorrentStarting(false)
     }
   }
 
@@ -1727,12 +1993,16 @@ export default function App() {
         }
         return
       }
-      // A torrent-only next episode plays in-app over Wi-Fi, same as
-      // handlePlay — pickRelease only falls back to a magnet when nothing
-      // else exists, and startInAppTorrent falls back to the torrent app
+      // A torrent-only next episode plays in-app, same as handlePlay
+      // (Wi-Fi, or mobile data for a mobile-friendly size) —
+      // pickRelease only falls back to a magnet when nothing else
+      // exists, and startInAppTorrent falls back to the torrent app
       // when the in-app stream can't start.
       if (isTorrentRelease(nextRel)) {
-        const info = await startInAppTorrent(nextRel.mirrors[0]?.resolver_url ?? '')
+        const info = await startInAppTorrent(
+          nextRel.mirrors[0]?.resolver_url ?? '',
+          nextRel.size_bytes,
+        )
         if (!info) return
         nextDirectUrl = info.stream_url
       }
@@ -1766,10 +2036,11 @@ export default function App() {
         auto_next: playerPrefs.auto_next,
         captions_enabled: playerPrefs.captions_enabled,
         caption_theme: playerPrefs.caption_theme,
+        caption_size: playerPrefs.caption_size,
         brightness: playerPrefs.brightness,
         volume: playerPrefs.volume,
         speed: playerPrefs.speed,
-        quality: nextRel.quality ?? playerPrefs.quality,
+        quality: cappedQuality(nextRel.quality, playerPrefs.quality),
         all_releases: res.releases,
       }
       const msg = await playMedia({
@@ -1797,11 +2068,16 @@ export default function App() {
         setPlayerPolling(true)
       }
     } catch (e) {
-      if (nextDirectUrl) void stopTorrentIfActive()
+      if (nextDirectUrl) {
+        torrentActiveRef.current = false
+        setTorrentActive(false)
+        void stopTorrentStream().catch(() => {})
+      }
       if (detailSeq === detailSeqRef.current) showToast(String(e))
     } finally {
       launchingPlayerRef.current = false
       setLaunchingPlayer(false)
+      setTorrentStarting(false)
     }
   }
 
@@ -1823,20 +2099,40 @@ export default function App() {
       showToast('Select a stream source first')
       return
     }
-    try {
-      const isSeries = details.media_type === 'series' || details.seasons.length > 0
-      const item = await startDownload({
-        provider: servedBy,
-        title: details.title,
-        is_series: isSeries,
-        season: selectedSeason,
-        episode: selectedEpisode,
-        release: rel,
-      })
-      showToast(`Download started: ${item.title}`)
-    } catch (e) {
-      showToast(String(e))
+    // Torrent sources can't download here — say so now, not minutes
+    // later as a failed download.
+    if (isTorrentRelease(rel)) {
+      showToast('Torrent sources can’t be downloaded — pick a non-torrent source, or play it instead')
+      return
     }
+    const start = async () => {
+      try {
+        const isSeries = details.media_type === 'series' || details.seasons.length > 0
+        const item = await startDownload({
+          provider: servedBy,
+          title: details.title,
+          is_series: isSeries,
+          season: selectedSeason,
+          episode: selectedEpisode,
+          release: rel,
+        })
+        showToast(`Download started: ${item.title}`)
+      } catch (e) {
+        showToast(String(e))
+      }
+    }
+    // A preview copy is only 15 minutes — never file it as the full
+    // movie without the user knowing.
+    if (isPreviewRelease(rel)) {
+      setConfirmAction({
+        title: 'Only a 15-min preview',
+        body: 'This source is a 15-minute preview, not the full movie. Download the preview anyway?',
+        confirmLabel: 'Download preview',
+        onConfirm: () => void start(),
+      })
+      return
+    }
+    await start()
   }
 
   const handleToggleFavorite = async () => {
@@ -2250,7 +2546,14 @@ export default function App() {
       const info = await checkPreviewBuild(previewToken)
       setPreviewInfo(info)
       setDownloadedPreviewPath(null)
-      if (info.artifact_id) {
+      const installedRun = Number(
+        window.localStorage.getItem(INSTALLED_PREVIEW_KEY) ?? 0,
+      )
+      if (info.artifact_id && installedRun >= info.run_number && installedRun > 0) {
+        setPreviewStatus(
+          `Preview #${info.run_number} is already installed on this phone — no need to download it again.`,
+        )
+      } else if (info.artifact_id) {
         setPreviewStatus(
           `Preview #${info.run_number} found${info.artifact_size_bytes ? ` · ${formatBytes(info.artifact_size_bytes)}` : ''} — ready to download.`,
         )
@@ -2277,7 +2580,7 @@ export default function App() {
       setPreviewToken(previewTokenInput.trim())
       setPreviewTokenInput('')
       setShowTokenInput(false)
-      setPreviewStatus('Token saved on this phone.')
+      setPreviewStatus('Token saved — tap “Check for preview” to make sure GitHub accepts it.')
     } catch (e) {
       setPreviewError(String(e))
     } finally {
@@ -2344,6 +2647,17 @@ export default function App() {
       const res = await installAppUpdate(downloadedPreviewPath)
       if (res.status === 'needs_permission') {
         setNeedsInstallPermission(true)
+      } else if (previewInfo?.run_number) {
+        // Remember which preview was installed so Check doesn't keep
+        // offering to re-download the build already on the phone.
+        try {
+          window.localStorage.setItem(
+            INSTALLED_PREVIEW_KEY,
+            String(previewInfo.run_number),
+          )
+        } catch {
+          /* storage unavailable */
+        }
       }
       setPreviewStatus(res.message)
     } catch (e) {
@@ -2376,9 +2690,12 @@ export default function App() {
         return
       }
       if (e.key === 'Escape') {
-        if (drawerOpen) setDrawerOpen(false)
+        if (confirmAction) setConfirmAction(null)
+        else if (magnetNoApp) setMagnetNoApp(false)
+        else if (drawerOpen) setDrawerOpen(false)
         else if (selectedCatalog) closeDetail()
         else if (page === 'settings' && settingsView !== 'main') backFromSettingsView()
+        else if (page === 'history') setPage('settings')
         else if (
           page === 'home' &&
           (isAndroid || isMobileViewport) &&
@@ -2392,12 +2709,14 @@ export default function App() {
           browseInputRef.current?.blur()
           setBrowseSearchOpen(false)
           setBrowseQuery('')
+        } else if (page === 'browse' && browseFilter === 'history') {
+          setBrowseFilter('all')
         }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery, browseSearchOpen])
+  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery, browseSearchOpen, browseFilter, magnetNoApp, confirmAction])
 
   const filteredBrowseItems = useMemo(() => {
     // Browse search filters the already-loaded catalog locally — typing
@@ -2474,11 +2793,17 @@ export default function App() {
   // declared above.)
   useEffect(() => {
     const trapped =
+      magnetNoApp ||
+      !!confirmAction ||
       drawerOpen ||
       !!selectedCatalog ||
       mobileSearchActive ||
       browseSearchOpen ||
-      (page === 'settings' && settingsView !== 'main')
+      (page === 'settings' && settingsView !== 'main') ||
+      // History (Settings page or Browse filter): Back must return to
+      // Settings / Browse, not close the app.
+      page === 'history' ||
+      (page === 'browse' && browseFilter === 'history')
     if (trapped && !backTrapRef.current) {
       window.history.pushState({ movieboxTrap: true }, '')
       backTrapRef.current = true
@@ -2487,7 +2812,7 @@ export default function App() {
       programmaticBackRef.current = true
       window.history.back()
     }
-  }, [drawerOpen, selectedCatalog, mobileSearchActive, browseSearchOpen, page, settingsView])
+  }, [magnetNoApp, confirmAction, drawerOpen, selectedCatalog, mobileSearchActive, browseSearchOpen, page, settingsView, browseFilter])
 
   useEffect(() => {
     const onPopState = () => {
@@ -2500,9 +2825,12 @@ export default function App() {
       backTrapRef.current = false
       // Collapse the topmost layer; the effect above re-arms the trap if
       // another layer is still open after this one closes.
-      if (drawerOpen) setDrawerOpen(false)
+      if (confirmAction) setConfirmAction(null)
+      else if (magnetNoApp) setMagnetNoApp(false)
+      else if (drawerOpen) setDrawerOpen(false)
       else if (selectedCatalog) closeDetail()
       else if (page === 'settings' && settingsView !== 'main') backFromSettingsView()
+      else if (page === 'history') setPage('settings')
       else if (mobileSearchActive) {
         homeInputRef.current?.blur()
         setHomeFocused(false)
@@ -2511,14 +2839,72 @@ export default function App() {
         browseInputRef.current?.blur()
         setBrowseSearchOpen(false)
         setBrowseQuery('')
+      } else if (page === 'browse' && browseFilter === 'history') {
+        setBrowseFilter('all')
       }
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [drawerOpen, selectedCatalog, mobileSearchActive, browseSearchOpen, page, settingsView])
+  }, [magnetNoApp, confirmAction, drawerOpen, selectedCatalog, mobileSearchActive, browseSearchOpen, page, settingsView, browseFilter])
 
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
+
+  // Detail-page picker rows (provider / quality / audio / captions).
+  // Provider options: the serving provider plus every alternative found
+  // (switch-time + drawer-lazy), deduped, current one excluded.
+  const providerOptions = [...alternatives, ...drawerAlternatives].filter(
+    (c, i, arr) =>
+      c.provider !== servedBy &&
+      arr.findIndex(
+        (x) => x.provider === c.provider && x.details.id.value === c.details.id.value,
+      ) === i,
+  )
+  // Audio languages the current source actually offers (never invented);
+  // the row hides entirely when this is empty.
+  const detailAudios = sourceAudios(releases, details)
+  const currentAudio =
+    selectedRelease?.language ??
+    details?.dubs.find((d) => d.subject_id === servedId)?.language ??
+    null
+
+  // Pick an audio language: prefer a release already tagged with it
+  // (torrent / 4KHDHub), else a MovieBox dub subject (reload streams
+  // for that dub), else say plainly it isn't in the current sources.
+  const handlePickAudio = (language: string) => {
+    setPickerOpen(null)
+    const match = sortReleasesForDisplay(releases).find((r) => r.language === language)
+    if (match) {
+      setSelectedRelease(match)
+      return
+    }
+    const dub = details?.dubs.find((d) => d.language === language)
+    if (dub && details) {
+      const siblings = details.dubs.map((x) => x.subject_id)
+      void loadStreams('moviebox', dub.subject_id, selectedSeason, selectedEpisode, siblings, {
+        title: details.title,
+        year: details.year,
+        mediaType: details.media_type,
+        autoSwitch: false,
+      })
+      return
+    }
+    showToast(`No ${language} audio in the current sources`)
+  }
+
+  // Switch playback to an alternative provider (same path as the drawer).
+  const handlePickProvider = (cand: SwitchCandidate) => {
+    if (!details) return
+    setPickerOpen(null)
+    setDrawerOpen(false)
+    const siblings = details.dubs.map((x) => x.subject_id)
+    void loadStreams(cand.provider, cand.details.id.value, selectedSeason, selectedEpisode, siblings, {
+      title: details.title,
+      year: details.year,
+      mediaType: details.media_type,
+      autoSwitch: false,
+    })
+  }
 
   // The update notice is dismissed per version: only the version the user
   // tapped "Not now" on stays hidden. A newer latest_version reappears.
@@ -2530,7 +2916,7 @@ export default function App() {
   // currentVersion is also the version shown on the About sub-screen.
   const currentVersion = updateInfo?.current_version ?? '0.2.4'
   const updateCardProps = {
-    currentVersion: updateInfo?.current_version ?? '0.2.2',
+    currentVersion,
     info: updateInfo,
     autoUpdate,
     onToggleAutoUpdate: handleToggleAutoUpdate,
@@ -2549,6 +2935,7 @@ export default function App() {
     dismissed: updateDismissed,
     onDismissUpdate: handleDismissUpdate,
     onShowUpdate: handleShowUpdate,
+    isPreviewBuild: IS_PREVIEW_BUILD,
   }
 
   return (
@@ -2756,6 +3143,213 @@ export default function App() {
                       </div>
                     )}
 
+                    {/* Picker rows: provider / quality / audio / captions,
+                        all choosable in one place above Play. Current
+                        choice marked; audio row hides when the source
+                        offers no known languages (never invented). */}
+                    {details && !detailsLoading && (
+                      <div className="mt-6 rounded-[18px] border border-white/[0.1] bg-white/[0.03] px-3 py-1">
+                        <PickerRow
+                          label="Provider"
+                          value={`Playing from ${providerLabel(servedBy)}`}
+                          open={pickerOpen === 'provider'}
+                          onToggle={() =>
+                            setPickerOpen(pickerOpen === 'provider' ? null : 'provider')
+                          }
+                        >
+                          <div className="space-y-1.5">
+                            <div className="p-2.5 rounded-[14px] border bg-white/[0.06] border-white/[0.14] flex items-center justify-between gap-2">
+                              <span className="flex items-center gap-2 min-w-0">
+                                <span className="font-mono text-xs font-semibold text-white">
+                                  {providerLabel(servedBy)}
+                                </span>
+                                <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+                                  Playing
+                                </span>
+                              </span>
+                              <span className="text-[11px] text-[#8A8F98] truncate">
+                                {sourceMeta(releases, details)}
+                              </span>
+                            </div>
+                            {providerOptions.map((cand) => {
+                              const best = bestRelease(cand.releases)
+                              const candAudios = sourceAudios(cand.releases, cand.details)
+                              const isPinned = pinnedProvider === cand.provider
+                              return (
+                                <div
+                                  key={`${cand.provider}-${cand.details.id.value}`}
+                                  className="p-2.5 rounded-[14px] border bg-white/[0.02] border-white/[0.06] text-zinc-300"
+                                >
+                                  <button
+                                    onClick={() => handlePickProvider(cand)}
+                                    className="w-full text-left flex items-center justify-between gap-2"
+                                  >
+                                    <span className="flex items-center gap-2 min-w-0">
+                                      <span className="font-mono text-xs font-semibold text-white">
+                                        {providerLabel(cand.provider)}
+                                      </span>
+                                      <span className="text-[11px] text-[#8A8F98] truncate">
+                                        {best?.quality ?? 'Auto'}
+                                        {candAudios.length > 0 &&
+                                          ` · ${candAudios.join(', ')}`}
+                                      </span>
+                                      {best && (
+                                        <span
+                                          className={`text-[10px] shrink-0 ${
+                                            isPreviewRelease(best)
+                                              ? 'text-amber-300'
+                                              : 'text-emerald-300'
+                                          }`}
+                                        >
+                                          {isPreviewRelease(best) ? 'Preview only' : 'Full'}
+                                        </span>
+                                      )}
+                                    </span>
+                                    <ChevronRight className="w-3.5 h-3.5 text-[#8A8F98] shrink-0" />
+                                  </button>
+                                  <button
+                                    onClick={() => void handleTogglePin(cand)}
+                                    className="mt-1.5 text-[11px] text-[#8A8F98] hover:text-white transition-colors"
+                                  >
+                                    {isPinned
+                                      ? `Pinned to ${providerLabel(cand.provider)} — tap to remove`
+                                      : `Always use ${providerLabel(cand.provider)} for this title`}
+                                  </button>
+                                </div>
+                              )
+                            })}
+                            {drawerAltLoading && providerOptions.length === 0 && (
+                              <p className="text-xs text-[#8A8F98] px-0.5 py-1">
+                                Checking other providers…
+                              </p>
+                            )}
+                            {!drawerAltLoading && providerOptions.length === 0 && (
+                              <p className="text-xs text-[#8A8F98] px-0.5 py-1">
+                                No other providers found for this title.
+                              </p>
+                            )}
+                          </div>
+                        </PickerRow>
+
+                        <PickerRow
+                          label="Quality"
+                          value={
+                            streamsLoading
+                              ? 'Loading streams…'
+                              : selectedRelease
+                                ? `${selectedRelease.quality ?? 'Auto'} · ${formatBytes(selectedRelease.size_bytes)}`
+                                : 'No streams'
+                          }
+                          open={pickerOpen === 'quality'}
+                          onToggle={() =>
+                            setPickerOpen(pickerOpen === 'quality' ? null : 'quality')
+                          }
+                        >
+                          {releases.length > 0 ? (
+                            <div className="max-h-[50vh] overflow-y-auto pr-0.5">
+                              <ReleaseOptions
+                                releases={releases}
+                                selectedRelease={selectedRelease}
+                                onPick={(rel) => {
+                                  setSelectedRelease(rel)
+                                  setPickerOpen(null)
+                                }}
+                              />
+                            </div>
+                          ) : (
+                            <p className="text-xs text-[#8A8F98] px-0.5 py-1">
+                              {streamsLoading ? 'Loading streams…' : 'No streams found.'}
+                            </p>
+                          )}
+                        </PickerRow>
+
+                        {detailAudios.length > 0 && (
+                          <PickerRow
+                            label="Audio"
+                            value={currentAudio ?? 'Choose'}
+                            open={pickerOpen === 'audio'}
+                            onToggle={() =>
+                              setPickerOpen(pickerOpen === 'audio' ? null : 'audio')
+                            }
+                          >
+                            <div className="flex flex-wrap gap-1.5">
+                              {detailAudios.map((lang) => (
+                                <button
+                                  key={lang}
+                                  onClick={() => handlePickAudio(lang)}
+                                  className={`px-3 py-1.5 rounded-full text-xs transition-colors inline-flex items-center gap-1.5 ${
+                                    currentAudio === lang
+                                      ? 'bg-white text-[#08090A] font-medium'
+                                      : 'bg-white/[0.06] text-zinc-200 hover:bg-white/[0.1]'
+                                  }`}
+                                >
+                                  {currentAudio === lang && <Check className="w-3 h-3" />}
+                                  {lang}
+                                </button>
+                              ))}
+                            </div>
+                          </PickerRow>
+                        )}
+
+                        {!streamsLoading && (
+                          <PickerRow
+                            label="Captions"
+                            value={selectedSubtitle?.name ?? 'Off'}
+                            open={pickerOpen === 'captions'}
+                            onToggle={() =>
+                              setPickerOpen(pickerOpen === 'captions' ? null : 'captions')
+                            }
+                          >
+                            {subtitles.length > 0 ? (
+                              <div className="space-y-1 max-h-[40vh] overflow-y-auto pr-0.5">
+                                <button
+                                  onClick={() => {
+                                    setSelectedSubtitle(null)
+                                    setPickerOpen(null)
+                                  }}
+                                  className={`w-full text-left px-3 py-2 rounded-[12px] text-xs flex items-center justify-between transition-colors ${
+                                    selectedSubtitle === null
+                                      ? 'bg-white/[0.12] text-white'
+                                      : 'text-[#8A8F98] hover:bg-white/[0.05] hover:text-white'
+                                  }`}
+                                >
+                                  <span>Off</span>
+                                  {selectedSubtitle === null && (
+                                    <Check className="w-3.5 h-3.5 text-white" />
+                                  )}
+                                </button>
+                                {subtitles.map((sub) => (
+                                  <button
+                                    key={sub.url}
+                                    onClick={() => {
+                                      setSelectedSubtitle(sub)
+                                      setPickerOpen(null)
+                                    }}
+                                    className={`w-full text-left px-3 py-2 rounded-[12px] text-xs flex items-center justify-between transition-colors ${
+                                      selectedSubtitle?.url === sub.url
+                                        ? 'bg-white/[0.12] text-white'
+                                        : 'text-[#8A8F98] hover:bg-white/[0.05] hover:text-white'
+                                    }`}
+                                  >
+                                    <span className="truncate">{sub.name}</span>
+                                    {selectedSubtitle?.url === sub.url && (
+                                      <Check className="w-3.5 h-3.5 text-white shrink-0" />
+                                    )}
+                                  </button>
+                                ))}
+                              </div>
+                            ) : (
+                              <p className="text-xs text-[#8A8F98] px-0.5 py-1">
+                                {servedBy !== 'moviebox'
+                                  ? `No captions for this provider (${providerLabel(servedBy)}).`
+                                  : 'No captions for this title.'}
+                              </p>
+                            )}
+                          </PickerRow>
+                        )}
+                      </div>
+                    )}
+
                     <div className="flex flex-wrap items-center gap-2.5 mt-7">
                       <motion.button
                         autoFocus={!isAndroid}
@@ -2797,6 +3391,10 @@ export default function App() {
                         </motion.button>
                       )}
 
+                      {/* Labelled "Sources" first: a bare quality ("1080p")
+                          reads as a badge, not a provider switcher — the
+                          user never found it. The picker rows above carry
+                          the same choices; this opens the full drawer. */}
                       <motion.button
                         whileHover={{ scale: 1.02 }}
                         whileTap={{ scale: 0.97 }}
@@ -2804,8 +3402,10 @@ export default function App() {
                         onClick={() => setDrawerOpen(true)}
                         className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-2"
                       >
+                        <List className="w-3.5 h-3.5" />
                         <span>
-                          {selectedRelease?.quality ?? 'Sources'}
+                          Sources
+                          {selectedRelease?.quality ? ` · ${selectedRelease.quality}` : ''}
                           {selectedRelease && isPreviewRelease(selectedRelease) ? ' (Preview)' : ''}
                           {selectedRelease && isTorrentRelease(selectedRelease) ? ' (Torrent)' : ''}
                           {selectedSubtitle ? ` · ${selectedSubtitle.name}` : ''}
@@ -2885,10 +3485,11 @@ export default function App() {
                     {selectedRelease && isTorrentRelease(selectedRelease) && !streamsLoading && (
                       <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
-                          Torrent stream — it plays inside MovieBox over Wi-Fi. On
-                          mobile data it opens in a torrent app instead. With a
-                          debrid key for Torrentio in Settings → Stream Addons it
-                          also plays inside MovieBox.
+                          Torrent stream — it plays inside MovieBox. Small files
+                          (up to 5 GB) can stream over mobile data; big files
+                          need Wi-Fi, and on mobile data they open in a torrent
+                          app instead. With a debrid key for Torrentio in
+                          Settings → Stream Addons it also plays inside MovieBox.
                         </p>
                       </div>
                     )}
@@ -2910,6 +3511,9 @@ export default function App() {
                               : ''}
                           {torrentStatus && torrentStatus.download_speed_bps > 0
                             ? ` · ${formatBytes(torrentStatus.download_speed_bps)}/s`
+                            : ''}
+                          {torrentStatus && torrentStatus.peers_connected > 0
+                            ? ` · ${torrentStatus.peers_connected} peers`
                             : ''}
                         </p>
                         <button
@@ -3980,13 +4584,20 @@ export default function App() {
 
                               <button
                                 title="Delete"
+                                aria-label={`Delete ${dl.title}`}
                                 onClick={() =>
-                                  deleteDownload(dl.id, true)
-                                    .then(() => {
-                                      getDownloads().then(setDownloads)
-                                      getDownloadedLibrary().then(setLocalLibrary)
-                                    })
-                                    .catch((e) => showToast(String(e)))
+                                  setConfirmAction({
+                                    title: 'Delete this download?',
+                                    body: `“${dl.title}” and its file will be deleted from this device.`,
+                                    confirmLabel: 'Delete',
+                                    onConfirm: () =>
+                                      deleteDownload(dl.id, true)
+                                        .then(() => {
+                                          getDownloads().then(setDownloads)
+                                          getDownloadedLibrary().then(setLocalLibrary)
+                                        })
+                                        .catch((e) => showToast(String(e))),
+                                  })
                                 }
                                 className="w-8 h-8 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center"
                               >
@@ -4109,13 +4720,20 @@ export default function App() {
                               </button>
                               <button
                                 title="Delete file"
+                                aria-label={`Delete ${file.title}`}
                                 onClick={() =>
-                                  deleteLocalFile(file.path)
-                                    .then(() => {
-                                      showToast(`Deleted ${file.title}`)
-                                      getDownloadedLibrary().then(setLocalLibrary)
-                                    })
-                                    .catch((e) => showToast(String(e)))
+                                  setConfirmAction({
+                                    title: 'Delete this file?',
+                                    body: `“${file.title}” will be deleted from this device.`,
+                                    confirmLabel: 'Delete',
+                                    onConfirm: () =>
+                                      deleteLocalFile(file.path)
+                                        .then(() => {
+                                          showToast(`Deleted ${file.title}`)
+                                          getDownloadedLibrary().then(setLocalLibrary)
+                                        })
+                                        .catch((e) => showToast(String(e))),
+                                  })
                                 }
                                 className="w-8 h-8 rounded-full liquid-glass-pill text-[#8A8F98] hover:text-rose-400 flex items-center justify-center"
                               >
@@ -4149,6 +4767,23 @@ export default function App() {
               {settingsView === 'main' ? (
                 <>
                   <h2 className="text-lg font-medium tracking-tight text-white">Settings</h2>
+
+                  {/* Your Library first: Watch history is the most-used row
+                      and must be reachable without scrolling. */}
+                  <SettingsSection title="Your Library">
+                    <SettingsRow
+                      label="Watch history"
+                      value={`${historyItems.length} ${historyItems.length === 1 ? 'item' : 'items'}`}
+                      chevron
+                      onClick={() => setPage('history')}
+                    />
+                    <SettingsRow
+                      label="Favorites"
+                      value={`${favorites.length} saved`}
+                      chevron
+                      onClick={() => setSettingsView('favorites')}
+                    />
+                  </SettingsSection>
 
                   <SettingsSection title="Playback">
                     <SettingsRow
@@ -4241,21 +4876,6 @@ export default function App() {
                     />
                   </SettingsSection>
 
-                  <SettingsSection title="Your Library">
-                    <SettingsRow
-                      label="Watch history"
-                      value={`${historyItems.length} ${historyItems.length === 1 ? 'item' : 'items'}`}
-                      chevron
-                      onClick={() => setPage('history')}
-                    />
-                    <SettingsRow
-                      label="Favorites"
-                      value={`${favorites.length} saved`}
-                      chevron
-                      onClick={() => setSettingsView('favorites')}
-                    />
-                  </SettingsSection>
-
                   <SettingsSection title="Storage & Updates">
                     <SettingsRow label="Download location" value={downloadDir} />
                     <SettingsRow
@@ -4267,11 +4887,16 @@ export default function App() {
                     <SettingsRow
                       label="Check for updates"
                       value={
-                        updateInfo?.update_available && updateInfo.latest_version
-                          ? `v${updateInfo.latest_version} available`
-                          : updateInfo
-                            ? "You're up to date"
-                            : `v${currentVersion}`
+                        IS_PREVIEW_BUILD
+                          ? 'Preview build'
+                          : updateInfo?.update_available && updateInfo.latest_version
+                            ? `v${updateInfo.latest_version} available`
+                            : updateInfo?.latest_version &&
+                                updateInfo.latest_version !== currentVersion
+                              ? `v${updateInfo.latest_version} out`
+                              : updateInfo
+                                ? "You're up to date"
+                                : `v${currentVersion}`
                       }
                       chevron
                       onClick={() => setSettingsView('updates')}
@@ -4760,9 +5385,7 @@ export default function App() {
                               label="Create a token on GitHub"
                               chevron
                               onClick={() =>
-                                void openExternalUrl(
-                                  'https://github.com/settings/tokens?type=beta',
-                                )
+                                void openLink('https://github.com/settings/tokens?type=beta')
                               }
                             />
                           </>
@@ -4941,10 +5564,10 @@ export default function App() {
                       </SettingsSection>
                       <SettingsSection title="Torrents">
                         <SettingsNote>
-                          Torrents play inside MovieBox over Wi-Fi. On mobile data,
-                          or if the in-app stream can&apos;t start, magnets open in a
-                          torrent app instead. A debrid key also plays them inside
-                          MovieBox.
+                          Torrents play inside MovieBox. Small files (up to 5 GB)
+                          can stream over mobile data; big files need Wi-Fi and
+                          open in a torrent app on mobile data instead. A debrid
+                          key also plays them inside MovieBox.
                         </SettingsNote>
                       </SettingsSection>
                     </>
@@ -5002,17 +5625,13 @@ export default function App() {
                           label="Open source"
                           value="GitHub"
                           chevron
-                          onClick={() =>
-                            void openExternalUrl('https://github.com/AsifXdroid/MovieBox-Gui-')
-                          }
+                          onClick={() => void openLink('https://github.com/AsifXdroid/MovieBox-Gui-')}
                         />
                         <SettingsRow
                           label="Help & feedback"
                           chevron
                           onClick={() =>
-                            void openExternalUrl(
-                              'https://github.com/AsifXdroid/MovieBox-Gui-/issues',
-                            )
+                            void openLink('https://github.com/AsifXdroid/MovieBox-Gui-/issues')
                           }
                         />
                         <SettingsRow
@@ -5048,6 +5667,18 @@ export default function App() {
                           Katson, under the Apache License 2.0 (full text below).
                         </SettingsNote>
                       </SettingsSection>
+                      <SettingsSection title="Audio decoding">
+                        <SettingsNote>
+                          Sound formats many phones cannot decode in hardware (DTS,
+                          AC-3, E-AC-3, TrueHD) are decoded by the FFmpeg audio
+                          decoder for Media3, prebuilt by the Jellyfin project
+                          (org.jellyfin.media3:media3-ffmpeg-decoder). FFmpeg is
+                          licensed under the LGPL v2.1 or later; the Jellyfin
+                          Media3 decoder artifact is distributed under the GPL
+                          v3.0. Source: github.com/jellyfin/jellyfin-androidx-media3
+                          and ffmpeg.org.
+                        </SettingsNote>
+                      </SettingsSection>
                       <pre className="mt-2 max-h-[60vh] overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-white/[0.04] border border-white/[0.08] p-3 text-[10px] leading-relaxed text-[#8A8F98]">
                         {apacheLicenseText}
                       </pre>
@@ -5076,10 +5707,14 @@ export default function App() {
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 24, scale: 0.96 }}
               transition={SPRING_SOFT}
-              className="fixed inset-x-3 bottom-20 top-auto max-h-[70vh] sm:inset-y-4 sm:right-4 sm:left-auto sm:w-80 sm:max-h-none z-40"
+              // Definite height on mobile (h-[70vh], not max-h): with a
+              // content-driven height the flex/overflow chain below never
+              // gets a bound, the scroll area overshoots, and rows below
+              // the cut are unreachable (the "stuck" quality list).
+              className="fixed inset-x-3 bottom-20 top-auto h-[70vh] sm:inset-y-4 sm:right-4 sm:left-auto sm:w-80 sm:h-auto z-40"
             >
               <LiquidGlass radius={30} bezelWidth={18} className="h-full p-5 flex flex-col" refract>
-                <div className="flex flex-col h-full">
+                <div className="flex flex-col h-full min-h-0">
                   <div className="flex items-center justify-between pb-3 border-b border-white/[0.08]">
                     <span className="text-xs font-medium text-white">Sources & Subtitles</span>
                     <button
@@ -5099,7 +5734,7 @@ export default function App() {
                     </p>
                   )}
 
-                  <div className="flex-1 overflow-y-auto py-4 space-y-5">
+                  <div className="flex-1 min-h-0 overflow-y-auto py-4 space-y-5">
                     <div>
                       <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2">
                         Sources
@@ -5127,46 +5762,14 @@ export default function App() {
                             </span>
                           </span>
                         </div>
-                      <div className="space-y-1.5">
-                        {releases.map((rel, idx) => {
-                          const active = selectedRelease === rel
-                          const label = rel.mirrors[0]?.label ?? rel.provider
-                          return (
-                            <button
-                              key={`${rel.filename}-${idx}`}
-                              onClick={() => setSelectedRelease(rel)}
-                              className={`w-full text-left p-2.5 rounded-[14px] border transition-colors flex items-center justify-between ${
-                                active
-                                  ? 'bg-white/[0.12] border-white/[0.24] text-white'
-                                  : 'bg-white/[0.02] border-white/[0.06] text-zinc-300 hover:bg-white/[0.06]'
-                              }`}
-                            >
-                              <div className="min-w-0 pr-2">
-                                <div className="flex items-center gap-2">
-                                  <span className="font-mono text-xs font-semibold">
-                                    {rel.quality ?? 'Auto'}
-                                  </span>
-                                  {isPreviewRelease(rel) && (
-                                    <span className="text-[10px] text-amber-300 shrink-0">
-                                      Preview
-                                    </span>
-                                  )}
-                                  <span className="text-[11px] text-[#8A8F98] truncate">
-                                    {label}
-                                  </span>
-                                </div>
-                                <p className="font-mono text-[10px] text-[#8A8F98] mt-0.5 truncate">
-                                  {rel.codec ?? 'Stream'} · {formatBytes(rel.size_bytes)}
-                                </p>
-                              </div>
-                              {active && <Check className="w-3.5 h-3.5 text-white shrink-0" />}
-                            </button>
-                          )
-                        })}
-                        {!streamsLoading && releases.length === 0 && (
-                          <p className="text-xs text-[#8A8F98]">No streams found.</p>
-                        )}
-                      </div>
+                      <ReleaseOptions
+                        releases={releases}
+                        selectedRelease={selectedRelease}
+                        onPick={setSelectedRelease}
+                      />
+                      {!streamsLoading && releases.length === 0 && (
+                        <p className="text-xs text-[#8A8F98]">No streams found.</p>
+                      )}
                       </div>
 
                     {/* Other sources (§5): every provider where a match was
@@ -5188,24 +5791,7 @@ export default function App() {
                                   className="w-full p-2.5 rounded-[14px] border bg-white/[0.02] border-white/[0.06] text-zinc-300"
                                 >
                                   <button
-                                    onClick={() => {
-                                      if (!details) return
-                                      setDrawerOpen(false)
-                                      const siblings = details.dubs.map((x) => x.subject_id)
-                                      void loadStreams(
-                                        cand.provider,
-                                        cand.details.id.value,
-                                        selectedSeason,
-                                        selectedEpisode,
-                                        siblings,
-                                        {
-                                          title: details.title,
-                                          year: details.year,
-                                          mediaType: details.media_type,
-                                          autoSwitch: false,
-                                        },
-                                      )
-                                    }}
+                                    onClick={() => handlePickProvider(cand)}
                                     className="w-full text-left flex items-center justify-between gap-2"
                                   >
                                     <span className="min-w-0">
@@ -5401,6 +5987,79 @@ export default function App() {
         )}
       </AnimatePresence>
 
+      {/* Torrent start: live progress, never a frozen screen. Short
+          stage words only; peers/speed/buffered/elapsed move every
+          second. Transform/opacity animation only (cheap on weak
+          phones), no backdrop blur. */}
+      <AnimatePresence>
+        {torrentStarting && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-6"
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 14, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 10, scale: 0.97 }}
+              transition={SPRING_SNAPPY}
+              className="w-full max-w-xs rounded-[26px] bg-[#141518] border border-white/[0.1] p-6 shadow-2xl"
+            >
+              {(() => {
+                const st = torrentStartStatus
+                const downloaded = st?.downloaded_bytes ?? 0
+                const speed = st?.download_speed_bps ?? 0
+                const peers = st?.peers_connected ?? 0
+                const ready = !!st?.file_name
+                const stage = ready
+                  ? 'Almost ready…'
+                  : downloaded > 0 || speed > 0
+                    ? 'Downloading…'
+                    : 'Finding peers…'
+                // Fill toward a ~16 MB start buffer, capped below full
+                // until playback actually launches.
+                const fill = ready
+                  ? 1
+                  : Math.min(0.92, downloaded / (16 * 1024 * 1024))
+                return (
+                  <>
+                    <div className="flex items-center gap-2">
+                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
+                      <p className="text-sm font-medium text-white">{stage}</p>
+                      <span className="ml-auto font-mono text-[11px] text-[#8A8F98] tabular-nums">
+                        {torrentStartElapsed}s
+                      </span>
+                    </div>
+                    <p className="mt-4 font-mono text-3xl font-semibold text-white tabular-nums">
+                      {(downloaded / (1024 * 1024)).toFixed(1)}
+                      <span className="text-sm text-[#8A8F98]"> MB</span>
+                    </p>
+                    <div className="relative mt-3 h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
+                      <div
+                        className="absolute inset-0 origin-left rounded-full bg-white transition-transform duration-500 ease-linear"
+                        style={{ transform: `scaleX(${Math.max(fill, 0.03)})` }}
+                      />
+                      <div className="absolute inset-0 poster-shimmer" />
+                    </div>
+                    <p className="mt-3 font-mono text-[11px] text-[#8A8F98] tabular-nums">
+                      {peers} peers · {formatBytes(speed)}/s
+                    </p>
+                    <button
+                      onClick={cancelTorrentStart}
+                      className="mt-5 w-full h-10 rounded-full border border-white/[0.12] text-xs text-white hover:bg-white/[0.06] active:scale-[0.98] transition"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                )
+              })()}
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
       {/* Bug 4: no torrent app — one-tap install instead of a dead end. */}
       <AnimatePresence>
         {magnetNoApp && (
@@ -5457,6 +6116,50 @@ export default function App() {
                   className="h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
                 >
                   Not now
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Shared confirmation (delete / preview download). */}
+      <AnimatePresence>
+        {confirmAction && (
+          <motion.div
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.18 }}
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 px-4 pb-8"
+            onClick={() => setConfirmAction(null)}
+          >
+            <motion.div
+              initial={{ opacity: 0, y: 16, scale: 0.97 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 12, scale: 0.97 }}
+              transition={SPRING_SNAPPY}
+              className="w-full max-w-sm rounded-[22px] bg-[#141518] border border-white/[0.1] p-5 space-y-3 shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <p className="text-sm font-medium text-white">{confirmAction.title}</p>
+              <p className="text-xs text-[#8A8F98] leading-relaxed">{confirmAction.body}</p>
+              <div className="flex flex-col gap-2 pt-1">
+                <button
+                  onClick={() => {
+                    const action = confirmAction.onConfirm
+                    setConfirmAction(null)
+                    action()
+                  }}
+                  className="h-10 rounded-full bg-[#FF3B30] hover:bg-[#ff5147] text-white text-xs font-medium transition-colors"
+                >
+                  {confirmAction.confirmLabel}
+                </button>
+                <button
+                  onClick={() => setConfirmAction(null)}
+                  className="h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
+                >
+                  Cancel
                 </button>
               </div>
             </motion.div>
