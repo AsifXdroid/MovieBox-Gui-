@@ -77,6 +77,42 @@ pub fn resolve_media_target(
     }
 }
 
+/// Free bytes available to this app on the filesystem holding `path`
+/// (the path itself need not exist yet — its nearest existing ancestor
+/// is probed). None when it cannot be determined; callers then skip the
+/// free-space check instead of blocking the download on a guess.
+#[cfg(unix)]
+pub fn free_space_bytes(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut probe = path;
+    loop {
+        if probe.exists() {
+            break;
+        }
+        probe = probe.parent()?;
+    }
+    let c_path = std::ffi::CString::new(probe.as_os_str().as_bytes()).ok()?;
+    // SAFETY: statvfs writes into the zeroed struct; c_path is a valid
+    // NUL-terminated string for the duration of the call.
+    unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c_path.as_ptr(), &mut stat) != 0 {
+            return None;
+        }
+        let block = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        Some(block.saturating_mul(stat.f_bavail as u64))
+    }
+}
+
+#[cfg(not(unix))]
+pub fn free_space_bytes(_path: &Path) -> Option<u64> {
+    None
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadProgress {
     pub downloaded: u64,

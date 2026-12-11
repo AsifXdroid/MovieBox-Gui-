@@ -67,7 +67,7 @@ impl Default for Config {
             captions_enabled: true,
             caption_theme: "default".to_string(),
             caption_size: 100,
-            player_brightness: 1.0,
+            player_brightness: -1.0, // -1 = system brightness
             player_volume: 1.0,
             playback_speed: 1.0,
             auto_next: true,
