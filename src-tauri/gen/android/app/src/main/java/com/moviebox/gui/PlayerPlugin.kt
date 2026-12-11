@@ -3,6 +3,8 @@ package com.moviebox.gui
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
@@ -304,12 +306,12 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
   // --- Smooth scrolling: display refresh rate (Track 2) -----------------
   // A WebView renders at whatever rate the window asks for — there is no
   // manifest/WebView flag that unlocks 90/120Hz on its own. So this plugin
-  // requests the rate at the window level and the Chromium WebView follows,
-  // via WindowManager.LayoutParams.preferredDisplayModeId — the
-  // highest-refresh Display.Mode at the current resolution (from
-  // Display.getSupportedModes()). NOTE: Window has no setFrameRate() (that
-  // API lives on Surface, which a window does not expose), so do not call
-  // window.setFrameRate — it does not compile (broke preview build #9).
+  // requests the rate at the window level and the Chromium WebView follows:
+  //   WindowManager.LayoutParams.preferredDisplayModeId = the
+  //     highest-refresh Display.Mode at the current resolution (from
+  //     Display.getSupportedModes()). Window has no setFrameRate method —
+  //     that API lives on Surface, which a window does not expose — so the
+  //     display mode id is the way to request a rate here.
   // The system may still override (battery saver, thermal throttling, OEM
   // policy, or a user-forced 60Hz) — "max" is a request, never a guarantee.
   // Nothing here forces a constant 120Hz: "auto" (the default) clears the
@@ -397,10 +399,8 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun applyRate(window: android.view.Window, activity: Activity, rate: Float) {
-      // Window has no setFrameRate() — that API lives on Surface, which a
-      // window does not expose. preferredDisplayModeId (API 23+) is the
-      // window-level way to request a display mode, and it works on every
-      // API level this app supports (minSdk 24).
+      // Window has no setFrameRate API — the window-level way to request
+      // a refresh rate is the display mode id (API 23+).
       val modeId = modeIdForRate(activity, rate) ?: return
       val attrs = window.attributes
       attrs.preferredDisplayModeId = modeId
@@ -408,11 +408,31 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun clearRatePreference(window: android.view.Window) {
-      // 0 = no mode preference; the system / LTPO panel decides.
       val attrs = window.attributes
       attrs.preferredDisplayModeId = 0
       window.attributes = attrs
     }
+  }
+
+  // --- In-app torrent streaming -----------------------------------------
+  // Wi-Fi-only gate: the Rust side cannot see the network type, so the
+  // frontend asks here before starting a torrent stream. A torrent can
+  // eat a mobile-data plan in minutes, so in-app streaming only runs on
+  // Wi-Fi; on mobile data the app falls back to opening the magnet in a
+  // torrent app instead. Never rejects — unknown means "not Wi-Fi".
+  @Command
+  fun isWifiConnected(invoke: Invoke) {
+    val ret = JSObject()
+    var wifi = false
+    try {
+      val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+      val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+      wifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+    } catch (_: Exception) {
+      wifi = false
+    }
+    ret.put("wifi", wifi)
+    invoke.resolve(ret)
   }
 
   @Command
