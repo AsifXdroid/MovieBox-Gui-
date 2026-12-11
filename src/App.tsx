@@ -33,10 +33,13 @@ import {
   AppUpdateProgress,
   CatalogItem,
   checkAppUpdate,
+  checkPreviewBuild,
+  clearPreviewToken,
   clearProviderPin,
   deleteDownload,
   deleteLocalFile,
   downloadAppUpdate,
+  downloadPreviewBuild,
   FavoriteItem,
   findAlternatives,
   formatBytes,
@@ -51,43 +54,53 @@ import {
   getMediaDetails,
   getPlayerPrefs,
   getPlayerState,
+  getPreviewToken,
   getProviderBrowseCatalog,
   getProviderPin,
-  installAddonPreset,
-  openExternalUrl,
-  openMagnet,
-  removeAddon,
-  removeHistoryItem,
-  setAddonDebrid,
   getSettings,
+  getTorrentStreamStatus,
+  installAddonPreset,
   installAppUpdate,
+  IS_PREVIEW_BUILD,
   isTauriRuntime,
+  isWifiConnected,
   LiveChannelItem,
   LocalMediaFile,
   MediaDetails,
   NoProviderInfo,
+  openExternalUrl,
   openInFolder,
   openInstallSettings,
+  openMagnet,
   pauseDownload,
   playMedia,
   PlayerPrefs,
+  PreviewBuildInfo,
   ProviderKind,
   Release,
+  removeAddon,
+  removeHistoryItem,
   retryDownload,
   savePlayerPrefs,
+  savePreviewToken,
   saveSettings,
   saveUpdateSettings,
   saveWatchProgress,
   searchMedia,
+  setAddonDebrid,
   setProviderPin,
   startDownload,
+  startTorrentStream,
+  stopTorrentStream,
   SubtitleOption,
   SwitchCandidate,
   toggleFavorite,
+  TorrentStreamStatus,
   UiAddon,
   UiDownloadItem,
   UiHistoryItem,
 } from './api/moviebox'
+import apacheLicenseText from './assets/apache-2.0.txt?raw'
 import { getMaxRefreshRate, setRefreshRate, type RefreshRateMode } from './api/refreshRate'
 import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
@@ -294,6 +307,8 @@ type SettingsView =
   | 'advanced'
   | 'subtitles'
   | 'about'
+  | 'tester'
+  | 'licences'
 
 function formatPlayerName(id: string): string {
   switch (id.toLowerCase()) {
@@ -332,6 +347,8 @@ export default function App() {
   // opening it never fires a network request.
   const [browseSearchOpen, setBrowseSearchOpen] = useState(false)
   const [browseQuery, setBrowseQuery] = useState('')
+  const browseInputRef = useRef<HTMLInputElement>(null)
+  const [browseFocused, setBrowseFocused] = useState(false)
   // Browse filters are folded into one tap-to-expand control.
   const [browseFilterOpen, setBrowseFilterOpen] = useState(false)
   const browseTouchStartY = useRef<number | null>(null)
@@ -453,6 +470,13 @@ export default function App() {
   const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs>(DEFAULT_PLAYER_PREFS)
   const [playerPolling, setPlayerPolling] = useState(false)
 
+  // In-app torrent streaming: true while a torrent stream feeds the
+  // player. The ref mirrors the state for the polling interval, which
+  // must not restart every time the status updates.
+  const [torrentActive, setTorrentActive] = useState(false)
+  const [torrentStatus, setTorrentStatus] = useState<TorrentStreamStatus | null>(null)
+  const torrentActiveRef = useRef(false)
+
   // Chunk 3: installed Stremio addons (Settings → Stream Addons).
   const [addons, setAddons] = useState<UiAddon[]>([])
   const [addonsLoading, setAddonsLoading] = useState(false)
@@ -510,6 +534,23 @@ export default function App() {
   const [updateStatus, setUpdateStatus] = useState<string | null>(null)
   const [updateLastChecked, setUpdateLastChecked] = useState(0)
   const updateAutoCheckedRef = useRef(false)
+
+  // Tester-only preview channel (preview builds only — the section is
+  // hidden entirely unless IS_PREVIEW_BUILD). The token is the tester's
+  // GitHub token, saved on-device by the backend; the input below only
+  // holds a new token while it is typed.
+  const [previewToken, setPreviewToken] = useState<string | null>(null)
+  const [previewTokenInput, setPreviewTokenInput] = useState('')
+  const [previewTokenSaving, setPreviewTokenSaving] = useState(false)
+  const [showTokenInput, setShowTokenInput] = useState(false)
+  const [previewInfo, setPreviewInfo] = useState<PreviewBuildInfo | null>(null)
+  const [previewChecking, setPreviewChecking] = useState(false)
+  const [previewDownloading, setPreviewDownloading] = useState(false)
+  const [previewProgress, setPreviewProgress] = useState(0)
+  const [downloadedPreviewPath, setDownloadedPreviewPath] = useState<string | null>(null)
+  const [previewInstalling, setPreviewInstalling] = useState(false)
+  const [previewStatus, setPreviewStatus] = useState<string | null>(null)
+  const [previewError, setPreviewError] = useState<string | null>(null)
   // Version whose update notice the user dismissed ("Not now"). Read once
   // from localStorage so the dismissal survives app restarts.
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
@@ -669,15 +710,29 @@ export default function App() {
   // Bug 5a: on Android, pressing Back only hides the keyboard — the input
   // never blurs, so the Home search stayed stretched over an empty screen.
   // When the keyboard closes with an empty query, collapse the search.
+  // Same treatment for the Browse search bar (same bug, different input).
   useEffect(() => {
     if (prevKeyboardOpenRef.current && !keyboardOpen) {
       if (!homeQuery.trim() && homeFocused) {
         homeInputRef.current?.blur()
         setHomeFocused(false)
       }
+      if (!browseQuery.trim() && browseFocused) {
+        browseInputRef.current?.blur()
+        setBrowseSearchOpen(false)
+      }
     }
     prevKeyboardOpenRef.current = keyboardOpen
-  }, [keyboardOpen, homeQuery, homeFocused])
+  }, [keyboardOpen, homeQuery, homeFocused, browseQuery, browseFocused])
+
+  // Browse search: focus the input as soon as the bar expands (swipe-down
+  // or magnifier tap) so the keyboard opens right away — no extra tap.
+  // The 180ms wait lets the 0.16s open animation mount the input first.
+  useEffect(() => {
+    if (!browseSearchOpen) return
+    const t = window.setTimeout(() => browseInputRef.current?.focus(), 180)
+    return () => window.clearTimeout(t)
+  }, [browseSearchOpen])
 
   // Initial load of settings, favorites, history
   useEffect(() => {
@@ -792,15 +847,18 @@ export default function App() {
           if (cancelled) return
           if (st.next_requested) {
             setPlayerPolling(false)
+            void stopTorrentIfActive()
             if (!isAndroid) {
               getHistory().then(setHistoryItems).catch(() => {})
             }
             handlePlayNextEpisodeRef.current?.()
           } else if (st.prev_requested) {
             setPlayerPolling(false)
+            void stopTorrentIfActive()
             handlePlayPrevEpisodeRef.current?.()
           } else if (st.ended) {
             setPlayerPolling(false)
+            void stopTorrentIfActive()
             if (!isAndroid) {
               getHistory().then(setHistoryItems).catch(() => {})
             }
@@ -825,6 +883,13 @@ export default function App() {
         .finally(() => {
           inFlight = false
         })
+      // Torrent overlay: while a torrent stream feeds the player, poll
+      // its download progress for the status line on the detail page
+      // (the player itself is a separate Android activity, so the
+      // frontend can't overlay onto it).
+      if (torrentActiveRef.current) {
+        getTorrentStreamStatus().then(setTorrentStatus).catch(() => {})
+      }
     }, 2000)
     return () => {
       cancelled = true
@@ -833,8 +898,13 @@ export default function App() {
   }, [playerPolling, selectedCatalog, isAndroid])
 
   // Never leave player polling running after the detail view closes.
+  // Closing the detail also stops any torrent stream (its cache is
+  // deleted with it) so a stream never keeps running unseen.
   useEffect(() => {
-    if (!selectedCatalog) setPlayerPolling(false)
+    if (!selectedCatalog) {
+      setPlayerPolling(false)
+      if (torrentActiveRef.current) void stopTorrentIfActive()
+    }
   }, [selectedCatalog])
 
   // Auto-check for app updates once on open (when auto-update is on).
@@ -1010,6 +1080,15 @@ export default function App() {
       executeHomeSearch(q)
       return
     }
+    // Instant local matches from the already-loaded catalog, so the list
+    // never sits empty while the network search runs — and stale results
+    // from the last query are cleared at once. The network result
+    // replaces these when it arrives (same seq guard as executeHomeSearch).
+    setHomeResults(
+      browseItemsRef.current
+        .filter((i) => i.title.toLowerCase().includes(q.toLowerCase()))
+        .slice(0, 10),
+    )
     setHomeSearching(true)
     homeDebounceRef.current = window.setTimeout(() => {
       homeDebounceRef.current = null
@@ -1412,6 +1491,48 @@ export default function App() {
     }
   }
 
+  // Stop the active in-app torrent stream (if any) and delete everything
+  // it downloaded. Safe to call when nothing is streaming.
+  const stopTorrentIfActive = async () => {
+    if (!torrentActiveRef.current) return
+    torrentActiveRef.current = false
+    setTorrentActive(false)
+    setTorrentStatus(null)
+    try {
+      await stopTorrentStream()
+    } catch {
+      /* already stopped — nothing to clean up */
+    }
+  }
+
+  // Start a magnet as an in-app stream and return its local stream URL,
+  // or null when it fell back to the external torrent app. Wi-Fi only:
+  // a torrent can eat a mobile-data plan in minutes, so on mobile data
+  // (or when the in-app stream can't start) the magnet opens in a
+  // torrent app instead — the old behaviour, never a dead end.
+  const startInAppTorrent = async (magnet: string) => {
+    if (!inTauri) return null
+    try {
+      if (!(await isWifiConnected())) {
+        showToast('Torrent streaming needs Wi-Fi — opening in a torrent app instead')
+        await handleOpenMagnet(magnet)
+        return null
+      }
+    } catch {
+      showToast('Could not check Wi-Fi — opening in a torrent app instead')
+      await handleOpenMagnet(magnet)
+      return null
+    }
+    try {
+      const info = await startTorrentStream(magnet)
+      return info
+    } catch (e) {
+      showToast(`Couldn't start the in-app stream (${e}) — opening in a torrent app instead`)
+      await handleOpenMagnet(magnet)
+      return null
+    }
+  }
+
   const handlePlay = async (releaseOverride?: Release | null, allowPreview = false) => {
     if (launchingPlayerRef.current || detailsLoading) return
     let rel = releaseOverride ?? selectedRelease
@@ -1434,6 +1555,9 @@ export default function App() {
     const detailSeq = detailSeqRef.current
     launchingPlayerRef.current = true
     setLaunchingPlayer(true)
+    // Declared outside the try so the catch can stop the stream if the
+    // player fails to launch after it started.
+    let directUrl: string | null = null
     try {
       let activeSub = selectedSubtitle
       let allReleases = releases
@@ -1463,19 +1587,22 @@ export default function App() {
         return
       }
       // Torrent release: never send a magnet to the built-in player.
-      // Hand it to a torrent app instead; when none is installed the
-      // backend reports it and the toast tells the user the two options
-      // (install a torrent app, or add a debrid key in Settings).
+      // Play it inside MovieBox over Wi-Fi (in-app torrent stream);
+      // on mobile data, or when the stream can't start, it opens in a
+      // torrent app instead (startInAppTorrent handles the fallback).
       if (isTorrentRelease(rel)) {
-        await handleOpenMagnet(rel.mirrors[0]?.resolver_url ?? '')
-        return
+        const info = await startInAppTorrent(rel.mirrors[0]?.resolver_url ?? '')
+        if (!info) return
+        directUrl = info.stream_url
       }
       // Preview-only title: never silently auto-play the 15-min preview.
       // The user must tap "Play preview anyway" in the inline warning
       // first (allowPreview) or have already accepted it (previewAcked).
       // A deliberately chosen preview when a full-length release also
       // exists is fine — this guard only fires when *all* are previews.
+      // A torrent stream is always full-length, so it skips the guard.
       if (
+        !directUrl &&
         !allowPreview &&
         !previewAcked &&
         isPreviewRelease(rel) &&
@@ -1499,8 +1626,8 @@ export default function App() {
         year: item?.year ?? selectedCatalog?.year ?? null,
         season: selectedSeason,
         episode: selectedEpisode,
-        release: rel,
-        direct_url: null,
+        release: directUrl ? null : rel,
+        direct_url: directUrl,
         subtitle_url: activeSub?.url ?? null,
         resume_seconds: resumeSeconds ?? null,
         next_season: next?.se ?? null,
@@ -1521,6 +1648,13 @@ export default function App() {
         ...req,
         player,
       })
+      // Mark the stream active before the stale-detail check below, so
+      // the stop hooks always see it — otherwise a stream started here
+      // could keep running unseen if the detail changed mid-launch.
+      if (directUrl) {
+        torrentActiveRef.current = true
+        setTorrentActive(true)
+      }
       if (detailSeq !== detailSeqRef.current) return
       showToast(msg)
       if ((isAndroid && player === 'builtin') || !isAndroid) {
@@ -1543,6 +1677,9 @@ export default function App() {
         setPlayerPolling(true)
       }
     } catch (e) {
+      // If the player failed to launch after the torrent stream started,
+      // stop the stream so it doesn't keep downloading unseen.
+      if (directUrl) void stopTorrentIfActive()
       if (detailSeq === detailSeqRef.current) showToast(String(e))
     } finally {
       launchingPlayerRef.current = false
@@ -1563,6 +1700,9 @@ export default function App() {
     setSelectedEpisode(target.ep)
     setPreviewAcked(false)
     setLaunchingPlayer(true)
+    // Declared outside the try so the catch can stop the stream if the
+    // player fails to launch after it started.
+    let nextDirectUrl: string | null = null
     try {
       const siblings = item.dubs.map((x) => x.subject_id)
       // Next-episode auto-play re-runs the switch for the new episode
@@ -1587,18 +1727,14 @@ export default function App() {
         }
         return
       }
-      // A torrent-only next episode opens in a torrent app, never in the
-      // player (same rule as handlePlay — pickRelease only falls back to
-      // a magnet when nothing else exists).
+      // A torrent-only next episode plays in-app over Wi-Fi, same as
+      // handlePlay — pickRelease only falls back to a magnet when nothing
+      // else exists, and startInAppTorrent falls back to the torrent app
+      // when the in-app stream can't start.
       if (isTorrentRelease(nextRel)) {
-        try {
-          showToast(await openMagnet(nextRel.mirrors[0]?.resolver_url ?? ''))
-        } catch (e) {
-          if (detailSeq !== detailSeqRef.current) return
-          if (String(e).includes('No torrent app installed')) setMagnetNoApp(true)
-          else showToast(String(e))
-        }
-        return
+        const info = await startInAppTorrent(nextRel.mirrors[0]?.resolver_url ?? '')
+        if (!info) return
+        nextDirectUrl = info.stream_url
       }
       // Never silently auto-play a preview-only next episode — this path
       // is also the in-player auto-next. Leave the warning on the detail
@@ -1619,8 +1755,8 @@ export default function App() {
         year: item.year,
         season: target.se,
         episode: target.ep,
-        release: nextRel,
-        direct_url: null,
+        release: nextDirectUrl ? null : nextRel,
+        direct_url: nextDirectUrl,
         subtitle_url: nextSub?.url ?? null,
         resume_seconds: null,
         next_season: following?.se ?? null,
@@ -1640,6 +1776,12 @@ export default function App() {
         ...req,
         player,
       })
+      // Mark the stream active before the stale-detail check, same as
+      // handlePlay — the stop hooks must always see it.
+      if (nextDirectUrl) {
+        torrentActiveRef.current = true
+        setTorrentActive(true)
+      }
       if (detailSeq !== detailSeqRef.current || streamSeq !== streamSeqRef.current) return
       showToast(msg)
       if ((isAndroid && player === 'builtin') || !isAndroid) {
@@ -1655,6 +1797,7 @@ export default function App() {
         setPlayerPolling(true)
       }
     } catch (e) {
+      if (nextDirectUrl) void stopTorrentIfActive()
       if (detailSeq === detailSeqRef.current) showToast(String(e))
     } finally {
       launchingPlayerRef.current = false
@@ -1762,7 +1905,7 @@ export default function App() {
   // Back from a Settings sub-screen: 'subtitles' is a child of 'advanced',
   // everything else returns straight to the main list.
   const backFromSettingsView = () =>
-    setSettingsView((v) => (v === 'subtitles' ? 'advanced' : 'main'))
+    setSettingsView((v) => (v === 'subtitles' ? 'advanced' : v === 'licences' ? 'about' : 'main'))
 
   // Torrentio is the one addon with a top-level switch: the switch installs
   // it when missing and removes it when installed.
@@ -2078,6 +2221,138 @@ export default function App() {
     }
   }
 
+  // --- Tester-only preview channel (preview builds only) ----------------
+  // Load the saved GitHub token when the tester screen opens, so the
+  // screen can check for a preview without asking twice.
+  useEffect(() => {
+    if (settingsView !== 'tester' || !IS_PREVIEW_BUILD || !inTauri) return
+    getPreviewToken()
+      .then((t) => {
+        setPreviewToken(t)
+        setShowTokenInput(!t)
+      })
+      .catch(() => {})
+  }, [settingsView, inTauri])
+
+  const handleCheckPreview = async () => {
+    if (!inTauri) {
+      showToast('Preview mode: tester builds download in the Tauri app')
+      return
+    }
+    if (!previewToken) {
+      setPreviewError('Add your GitHub token first — preview downloads need one.')
+      return
+    }
+    setPreviewChecking(true)
+    setPreviewError(null)
+    setPreviewStatus(null)
+    try {
+      const info = await checkPreviewBuild(previewToken)
+      setPreviewInfo(info)
+      setDownloadedPreviewPath(null)
+      if (info.artifact_id) {
+        setPreviewStatus(
+          `Preview #${info.run_number} found${info.artifact_size_bytes ? ` · ${formatBytes(info.artifact_size_bytes)}` : ''} — ready to download.`,
+        )
+      } else if (info.needs_token) {
+        setPreviewError('Add your GitHub token first — preview downloads need one.')
+      }
+    } catch (e) {
+      setPreviewError(String(e))
+    } finally {
+      setPreviewChecking(false)
+    }
+  }
+
+  const handleSavePreviewToken = async () => {
+    if (!inTauri) return
+    if (!previewTokenInput.trim()) {
+      setPreviewError('Paste a token first.')
+      return
+    }
+    setPreviewTokenSaving(true)
+    setPreviewError(null)
+    try {
+      await savePreviewToken(previewTokenInput.trim())
+      setPreviewToken(previewTokenInput.trim())
+      setPreviewTokenInput('')
+      setShowTokenInput(false)
+      setPreviewStatus('Token saved on this phone.')
+    } catch (e) {
+      setPreviewError(String(e))
+    } finally {
+      setPreviewTokenSaving(false)
+    }
+  }
+
+  const handleRemovePreviewToken = async () => {
+    if (!inTauri) return
+    try {
+      await clearPreviewToken()
+      setPreviewToken(null)
+      setPreviewInfo(null)
+      setDownloadedPreviewPath(null)
+      setShowTokenInput(true)
+      setPreviewStatus('Token removed.')
+    } catch (e) {
+      setPreviewError(String(e))
+    }
+  }
+
+  const handleDownloadPreview = async () => {
+    if (!inTauri) {
+      showToast('Preview mode: tester builds download in the Tauri app')
+      return
+    }
+    if (!previewToken) {
+      setPreviewError('Add your GitHub token first — preview downloads need one.')
+      return
+    }
+    if (!previewInfo?.artifact_id) {
+      setPreviewError('Check for a preview first.')
+      return
+    }
+    setPreviewDownloading(true)
+    setPreviewProgress(0)
+    setPreviewError(null)
+    setPreviewStatus(null)
+    let unlisten: (() => void) | null = null
+    try {
+      unlisten = await listen<AppUpdateProgress>('preview-download-progress', (event) => {
+        const { downloaded, total } = event.payload
+        setPreviewProgress(total > 0 ? downloaded / total : -1)
+      })
+      const dl = await downloadPreviewBuild(previewToken, previewInfo.artifact_id)
+      setDownloadedPreviewPath(dl.path)
+      setPreviewStatus(`Downloaded ${dl.filename} — ready to install.`)
+    } catch (e) {
+      setPreviewError(String(e))
+    } finally {
+      setPreviewDownloading(false)
+      unlisten?.()
+    }
+  }
+
+  const handleInstallPreview = async () => {
+    if (!inTauri) {
+      showToast('Preview mode: install runs in the Tauri app')
+      return
+    }
+    if (!downloadedPreviewPath) return
+    setPreviewInstalling(true)
+    try {
+      const res = await installAppUpdate(downloadedPreviewPath)
+      if (res.status === 'needs_permission') {
+        setNeedsInstallPermission(true)
+      }
+      setPreviewStatus(res.message)
+    } catch (e) {
+      setPreviewError(String(e))
+    } finally {
+      setPreviewInstalling(false)
+    }
+  }
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -2113,12 +2388,16 @@ export default function App() {
           homeInputRef.current?.blur()
           setHomeFocused(false)
           setHomeQuery('')
+        } else if (page === 'browse' && browseSearchOpen) {
+          browseInputRef.current?.blur()
+          setBrowseSearchOpen(false)
+          setBrowseQuery('')
         }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery])
+  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery, browseSearchOpen])
 
   const filteredBrowseItems = useMemo(() => {
     // Browse search filters the already-loaded catalog locally — typing
@@ -2188,15 +2467,17 @@ export default function App() {
       : undefined
 
   // Bug 5b: Android system Back should collapse the topmost open layer
-  // (Home search / detail / drawer) instead of dropping out of the app.
-  // While a layer is open we park one dummy history entry; a back press
-  // pops it (popstate) and we collapse the layer instead of exiting.
-  // (Lives here because it reads mobileSearchActive, declared above.)
+  // (Home search / Browse search / detail / drawer) instead of dropping
+  // out of the app. While a layer is open we park one dummy history
+  // entry; a back press pops it (popstate) and we collapse the layer
+  // instead of exiting. (Lives here because it reads mobileSearchActive,
+  // declared above.)
   useEffect(() => {
     const trapped =
       drawerOpen ||
       !!selectedCatalog ||
       mobileSearchActive ||
+      browseSearchOpen ||
       (page === 'settings' && settingsView !== 'main')
     if (trapped && !backTrapRef.current) {
       window.history.pushState({ movieboxTrap: true }, '')
@@ -2206,7 +2487,7 @@ export default function App() {
       programmaticBackRef.current = true
       window.history.back()
     }
-  }, [drawerOpen, selectedCatalog, mobileSearchActive, page, settingsView])
+  }, [drawerOpen, selectedCatalog, mobileSearchActive, browseSearchOpen, page, settingsView])
 
   useEffect(() => {
     const onPopState = () => {
@@ -2226,11 +2507,15 @@ export default function App() {
         homeInputRef.current?.blur()
         setHomeFocused(false)
         setHomeQuery('')
+      } else if (browseSearchOpen) {
+        browseInputRef.current?.blur()
+        setBrowseSearchOpen(false)
+        setBrowseQuery('')
       }
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [drawerOpen, selectedCatalog, mobileSearchActive, page, settingsView])
+  }, [drawerOpen, selectedCatalog, mobileSearchActive, browseSearchOpen, page, settingsView])
 
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
@@ -2600,10 +2885,39 @@ export default function App() {
                     {selectedRelease && isTorrentRelease(selectedRelease) && !streamsLoading && (
                       <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
-                          Torrent stream — it opens in a torrent app on this device. To play it
-                          inside MovieBox instead, add a debrid key for Torrentio in Settings →
-                          Stream Addons.
+                          Torrent stream — it plays inside MovieBox over Wi-Fi. On
+                          mobile data it opens in a torrent app instead. With a
+                          debrid key for Torrentio in Settings → Stream Addons it
+                          also plays inside MovieBox.
                         </p>
+                      </div>
+                    )}
+
+                    {/* In-app torrent stream status: download progress while
+                        it feeds the player, with a Stop button — the stream
+                        keeps running (and downloading) until it is stopped,
+                        playback ends, or this title is closed. */}
+                    {torrentActive && (
+                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
+                        <Loader2 className="w-4 h-4 text-[#8A8F98] animate-spin shrink-0" />
+                        <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
+                          Torrent stream active
+                          {torrentStatus?.file_name ? ` — ${torrentStatus.file_name}` : ''}
+                          {torrentStatus?.file_size_bytes
+                            ? ` · ${formatBytes(torrentStatus.downloaded_bytes)} of ${formatBytes(torrentStatus.file_size_bytes)}`
+                            : torrentStatus
+                              ? ` · ${formatBytes(torrentStatus.downloaded_bytes)} downloaded`
+                              : ''}
+                          {torrentStatus && torrentStatus.download_speed_bps > 0
+                            ? ` · ${formatBytes(torrentStatus.download_speed_bps)}/s`
+                            : ''}
+                        </p>
+                        <button
+                          onClick={() => void stopTorrentIfActive()}
+                          className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                        >
+                          Stop torrent
+                        </button>
                       </div>
                     )}
 
@@ -2921,6 +3235,23 @@ export default function App() {
                               </div>
                             </button>
                           ))}
+                          {homeSearching && homeResults.length === 0 && (
+                            <div className="py-1">
+                              <p className="text-xs text-[#8A8F98] px-3 py-2">Searching…</p>
+                              {Array.from({ length: 4 }).map((_, i) => (
+                                <div
+                                  key={i}
+                                  className="px-3 py-2.5 flex items-center gap-3"
+                                >
+                                  <div className="w-7 h-10 rounded-md bg-white/[0.08] animate-pulse shrink-0" />
+                                  <div className="flex-1 min-w-0 space-y-2">
+                                    <div className="h-2.5 w-3/4 rounded bg-white/[0.08] animate-pulse" />
+                                    <div className="h-2 w-1/3 rounded bg-white/[0.06] animate-pulse" />
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                           {!homeSearching && homeResults.length === 0 && (
                             <p className="text-xs text-[#8A8F98] text-center py-5">
                               No results for “{homeQuery}”
@@ -3070,7 +3401,10 @@ export default function App() {
                       <div className="px-4 h-12 flex items-center gap-3">
                         <Search className="w-4 h-4 text-[#8A8F98] shrink-0" />
                         <input
+                          ref={browseInputRef}
                           value={browseQuery}
+                          onFocus={() => setBrowseFocused(true)}
+                          onBlur={() => setBrowseFocused(false)}
                           onChange={(e) => {
                             const v = e.target.value
                             setBrowseQuery(v)
@@ -3944,6 +4278,26 @@ export default function App() {
                     />
                   </SettingsSection>
 
+                  {/* Tester previews: preview builds ONLY (build-time gate
+                      — IS_PREVIEW_BUILD). Release installs never see this
+                      section. The disclaimer is part of the row, not fine
+                      print: these builds are unfinished and can break. */}
+                  {IS_PREVIEW_BUILD && (
+                    <SettingsSection title="Tester previews">
+                      <SettingsRow
+                        label="Tester previews"
+                        value={previewInfo ? `#${previewInfo.run_number}` : 'Check for builds'}
+                        hint="Test only features — unstable preview builds, for testing only"
+                        chevron
+                        onClick={() => setSettingsView('tester')}
+                      />
+                      <SettingsNote>
+                        Test only features — preview builds from the muse branch are
+                        unfinished and can break. Only install them on this test phone.
+                      </SettingsNote>
+                    </SettingsSection>
+                  )}
+
                   <SettingsSection title="Advanced">
                     <SettingsRow
                       label="Advanced"
@@ -4323,6 +4677,202 @@ export default function App() {
                     </>
                   )}
 
+                  {settingsView === 'tester' && IS_PREVIEW_BUILD && (
+                    <>
+                      <SettingsSubHeader title="Tester previews" onBack={backFromSettingsView} />
+                      <SettingsSection title="Test only">
+                        <SettingsNote>
+                          Test only features — unstable preview builds, for testing
+                          only. These builds come from the muse branch: unfinished,
+                          untested, and they can break. Never share this screen —
+                          regular users don&apos;t have it.
+                        </SettingsNote>
+                      </SettingsSection>
+                      <SettingsSection title="GitHub token">
+                        {previewToken && !showTokenInput ? (
+                          <>
+                            <SettingsRow
+                              label="Token saved"
+                              value="On this phone only"
+                              hint="GitHub needs a token to download preview builds, even though the repo is public"
+                            />
+                            <div className="flex gap-2 px-1 pt-2">
+                              <button
+                                onClick={() => setShowTokenInput(true)}
+                                className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100"
+                              >
+                                Replace token
+                              </button>
+                              <button
+                                onClick={() => void handleRemovePreviewToken()}
+                                className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100"
+                              >
+                                Remove token
+                              </button>
+                            </div>
+                          </>
+                        ) : (
+                          <>
+                            <div className="px-1 pt-1">
+                              <input
+                                type="password"
+                                value={previewTokenInput}
+                                onChange={(e) => setPreviewTokenInput(e.target.value)}
+                                placeholder="Paste your GitHub token here"
+                                autoCapitalize="off"
+                                autoCorrect="off"
+                                className="w-full h-11 px-3.5 rounded-[14px] bg-white/[0.06] border border-white/[0.1] text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
+                              />
+                            </div>
+                            <div className="flex gap-2 px-1 pt-2">
+                              <button
+                                onClick={() => void handleSavePreviewToken()}
+                                disabled={previewTokenSaving || !previewTokenInput.trim()}
+                                className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium disabled:opacity-60"
+                              >
+                                {previewTokenSaving ? (
+                                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                ) : (
+                                  'Save token'
+                                )}
+                              </button>
+                              {previewToken && (
+                                <button
+                                  onClick={() => {
+                                    setShowTokenInput(false)
+                                    setPreviewTokenInput('')
+                                  }}
+                                  className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100"
+                                >
+                                  Cancel
+                                </button>
+                              )}
+                            </div>
+                            <SettingsNote>
+                              Create one at github.com → Settings → Developer
+                              settings → Personal access tokens → Fine-grained
+                              tokens. Pick only this repo
+                              (AsifXdroid/MovieBox-Gui-) and allow Actions:
+                              Read. The token stays on this phone only — it is
+                              never shared or sent anywhere except GitHub.
+                            </SettingsNote>
+                            <SettingsRow
+                              label="Create a token on GitHub"
+                              chevron
+                              onClick={() =>
+                                void openExternalUrl(
+                                  'https://github.com/settings/tokens?type=beta',
+                                )
+                              }
+                            />
+                          </>
+                        )}
+                      </SettingsSection>
+                      <SettingsSection title="Latest preview">
+                        <SettingsRow
+                          label="Check for preview"
+                          value={
+                            previewInfo
+                              ? `#${previewInfo.run_number} · ${previewInfo.head_sha}`
+                              : 'Not checked yet'
+                          }
+                          chevron
+                          onClick={() => void handleCheckPreview()}
+                        />
+                        {previewChecking && (
+                          <div className="flex items-center gap-2 px-1 pt-2 text-xs text-[#8A8F98]">
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            Checking GitHub…
+                          </div>
+                        )}
+                        {previewInfo && (
+                          <div className="rounded-[16px] bg-white/[0.06] border border-white/[0.1] p-3.5 space-y-2.5 mt-2">
+                            <p className="text-xs font-medium text-white min-w-0">
+                              Preview #{previewInfo.run_number} · {previewInfo.head_sha}
+                              {previewInfo.artifact_size_bytes
+                                ? ` · ${formatBytes(previewInfo.artifact_size_bytes)}`
+                                : ''}
+                            </p>
+                            <p className="text-[11px] text-[#8A8F98]">
+                              Built{' '}
+                              {previewInfo.created_at
+                                ? new Date(previewInfo.created_at).toLocaleString()
+                                : 'recently'}
+                            </p>
+                            {previewDownloading && (
+                              <div>
+                                <div className="flex justify-between font-mono text-[10px] text-[#8A8F98] mb-1">
+                                  <span>Downloading…</span>
+                                  <span>
+                                    {previewProgress >= 0
+                                      ? `${Math.round(previewProgress * 100)}%`
+                                      : ''}
+                                  </span>
+                                </div>
+                                <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                                  <div
+                                    className="h-full bg-white rounded-full transition-all duration-300"
+                                    style={{
+                                      width: `${Math.max(0, Math.min(1, previewProgress)) * 100}%`,
+                                    }}
+                                  />
+                                </div>
+                              </div>
+                            )}
+                            <div className="flex flex-wrap gap-2">
+                              {!downloadedPreviewPath ? (
+                                <button
+                                  onClick={() => void handleDownloadPreview()}
+                                  disabled={previewDownloading || !previewInfo.artifact_id}
+                                  className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                                >
+                                  {previewDownloading ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Download className="w-3.5 h-3.5" />
+                                  )}
+                                  Download preview
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => void handleInstallPreview()}
+                                  disabled={previewInstalling}
+                                  className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
+                                >
+                                  {previewInstalling ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <Download className="w-3.5 h-3.5" />
+                                  )}
+                                  Install preview
+                                </button>
+                              )}
+                              {needsInstallPermission && (
+                                <button
+                                  onClick={() => void handleOpenInstallSettings()}
+                                  className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-1.5"
+                                >
+                                  Allow installs from MovieBox
+                                </button>
+                              )}
+                            </div>
+                            <p className="text-[10px] text-[#8A8F98] leading-relaxed">
+                              Android opens the system installer — tap Install
+                              there. The preview installs over this app and
+                              keeps your data.
+                            </p>
+                          </div>
+                        )}
+                        {previewError && (
+                          <p className="text-[11px] text-amber-300 px-1 pt-2">{previewError}</p>
+                        )}
+                        {previewStatus && !previewError && (
+                          <p className="text-[11px] text-zinc-300 px-1 pt-2">{previewStatus}</p>
+                        )}
+                      </SettingsSection>
+                    </>
+                  )}
+
                   {settingsView === 'advanced' && (
                     <>
                       <SettingsSubHeader title="Advanced" onBack={backFromSettingsView} />
@@ -4391,9 +4941,10 @@ export default function App() {
                       </SettingsSection>
                       <SettingsSection title="Torrents">
                         <SettingsNote>
-                          Magnets open in a torrent app on this phone. With a debrid
-                          key they play inside MovieBox instead. In-app torrent
-                          streaming isn&apos;t built yet.
+                          Torrents play inside MovieBox over Wi-Fi. On mobile data,
+                          or if the in-app stream can&apos;t start, magnets open in a
+                          torrent app instead. A debrid key also plays them inside
+                          MovieBox.
                         </SettingsNote>
                       </SettingsSection>
                     </>
@@ -4464,6 +5015,12 @@ export default function App() {
                             )
                           }
                         />
+                        <SettingsRow
+                          label="Licences"
+                          value="Open source"
+                          chevron
+                          onClick={() => setSettingsView('licences')}
+                        />
                       </SettingsSection>
                       <SettingsSection title="Privacy">
                         <SettingsNote>
@@ -4479,6 +5036,21 @@ export default function App() {
                           them; on providers other than MovieBox they may be unavailable.
                         </SettingsNote>
                       </SettingsSection>
+                    </>
+                  )}
+
+                  {settingsView === 'licences' && (
+                    <>
+                      <SettingsSubHeader title="Licences" onBack={backFromSettingsView} />
+                      <SettingsSection title="Torrent streaming">
+                        <SettingsNote>
+                          In-app torrent streaming uses rqbit (librqbit 9.1.0) by Igor
+                          Katson, under the Apache License 2.0 (full text below).
+                        </SettingsNote>
+                      </SettingsSection>
+                      <pre className="mt-2 max-h-[60vh] overflow-y-auto whitespace-pre-wrap break-words rounded-xl bg-white/[0.04] border border-white/[0.08] p-3 text-[10px] leading-relaxed text-[#8A8F98]">
+                        {apacheLicenseText}
+                      </pre>
                     </>
                   )}
                 </>
