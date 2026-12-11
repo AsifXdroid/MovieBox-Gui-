@@ -11,11 +11,24 @@
 
     <!-- Torrent magnets (Chunk 3): lets resolveActivity() see apps that
          handle magnet: links on Android 11+, so openMagnet can tell "no
-         torrent app installed" from "app found". -->
+         torrent app installed" from "app found". The https/http entries
+         do the same for openUrl (Settings links, Play Store): without
+         them resolveActivity() returns null on Android 11+ even when a
+         browser exists, and the link tap silently did nothing. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="magnet" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="http" />
         </intent>
     </queries>
 
