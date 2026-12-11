@@ -593,3 +593,96 @@ export function formatBytes(bytes: number | null | undefined): string {
   }
   return `${val.toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`
 }
+
+// --- Tester-only preview channel (muse branch) ---------------------------
+// Build-time gate: true only in muse preview builds, where the preview
+// workflow sets VITE_MOVIEBOX_PREVIEW=1 before `npm run build`. The
+// release workflow never sets it, so release installs never see the
+// tester section. Do not gate on version strings.
+export const IS_PREVIEW_BUILD: boolean =
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+    ?.VITE_MOVIEBOX_PREVIEW === '1'
+
+export interface PreviewBuildInfo {
+  run_number: number
+  run_id: number
+  head_sha: string
+  created_at: string
+  artifact_id: number | null
+  artifact_name: string | null
+  artifact_size_bytes: number | null
+  needs_token: boolean
+  run_url: string | null
+}
+
+/** Latest successful muse preview build. Token is optional for the check
+ * (the run list is public) but required to download the artifact. */
+export async function checkPreviewBuild(token?: string | null): Promise<PreviewBuildInfo> {
+  return invoke<PreviewBuildInfo>('check_preview_build', { token: token ?? null })
+}
+
+/** Download a preview artifact zip and extract the APK inside. Returns the
+ * APK path — install it with installAppUpdate. Emits
+ * `preview-download-progress` events while downloading. */
+export async function downloadPreviewBuild(
+  token: string,
+  artifactId: number,
+): Promise<DownloadedUpdate> {
+  return invoke<DownloadedUpdate>('download_preview_build', {
+    token,
+    artifactId,
+  })
+}
+
+export async function getPreviewToken(): Promise<string | null> {
+  return invoke<string | null>('get_preview_token')
+}
+
+export async function savePreviewToken(token: string): Promise<void> {
+  return invoke<void>('save_preview_token', { token })
+}
+
+export async function clearPreviewToken(): Promise<void> {
+  return invoke<void>('clear_preview_token')
+}
+
+// --- In-app torrent streaming (librqbit engine, Spike A) -----------------
+export interface TorrentStreamInfo {
+  stream_url: string
+  file_name: string
+  file_size_bytes: number
+  info_hash: string
+}
+
+export interface TorrentStreamStatus {
+  active: boolean
+  file_name: string | null
+  file_size_bytes: number | null
+  downloaded_bytes: number
+  download_speed_bps: number
+  upload_speed_bps: number
+  /** "initializing" | "live" | "paused" | "error" | "idle" */
+  state: string
+}
+
+/** Start streaming a magnet in-app. One stream at a time; starting a new
+ * one stops (and deletes) any active stream. Check isWifiConnected first —
+ * in-app torrent streaming is Wi-Fi only. */
+export async function startTorrentStream(magnet: string): Promise<TorrentStreamInfo> {
+  return invoke<TorrentStreamInfo>('start_torrent_stream', { magnet })
+}
+
+/** Stop the active in-app stream and delete everything it downloaded. */
+export async function stopTorrentStream(): Promise<void> {
+  return invoke<void>('stop_torrent_stream')
+}
+
+export async function getTorrentStreamStatus(): Promise<TorrentStreamStatus> {
+  return invoke<TorrentStreamStatus>('get_torrent_stream_status')
+}
+
+/** True when the device is on Wi-Fi (Android, via the PlayerPlugin).
+ * Desktop always returns true. */
+export async function isWifiConnected(): Promise<boolean> {
+  return invoke<boolean>('is_wifi_connected')
+}
