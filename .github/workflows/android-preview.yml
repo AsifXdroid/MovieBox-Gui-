@@ -111,6 +111,10 @@ jobs:
       - name: Build Android APK (Tauri)
         env:
           TOOLCHAIN: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin
+          # Build-time tester gate: the frontend shows the "Tester
+          # previews" Settings section ONLY when this is set. The release
+          # workflow never sets it, so regular users never see it.
+          VITE_MOVIEBOX_PREVIEW: '1'
         run: |
           export PATH="$TOOLCHAIN:$PATH"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
