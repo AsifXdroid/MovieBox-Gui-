@@ -7,12 +7,10 @@ import {
   Compass,
   Download,
   Film,
-  Folder,
   FolderOpen,
   Heart,
   Home,
   Loader2,
-  MonitorPlay,
   Pause,
   Play,
   Plus,
@@ -90,11 +88,20 @@ import {
   UiDownloadItem,
   UiHistoryItem,
 } from './api/moviebox'
+import { getMaxRefreshRate, setRefreshRate, type RefreshRateMode } from './api/refreshRate'
 import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
 import { AppUpdateCard } from './components/AppUpdate'
 import { HistoryItemRow } from './components/HistoryItemRow'
+import {
+  SettingsNote,
+  SettingsOptionRow,
+  SettingsRow,
+  SettingsSection,
+  SettingsSubHeader,
+  SettingsSwitch,
+} from './components/SettingsList'
 import { ContinueWatchingRow } from './components/ContinueWatchingRow'
 import { DiscoveryRow } from './components/DiscoveryRow'
 
@@ -159,6 +166,69 @@ const pickRelease = (rels: Release[]): Release | null =>
   rels[0] ??
   null
 
+// Rank a quality label ("1080p", "720p", "4K", "480p") so a source row can
+// show its best picture quality. Unknown labels rank 0, missing ranks -1.
+const qualityRank = (q: string | null | undefined): number => {
+  if (!q) return -1
+  const s = q.toLowerCase()
+  if (s.includes('2160') || s.includes('4k') || s.includes('uhd')) return 2160
+  const m = s.match(/(\d{3,4})\s*p/)
+  return m ? parseInt(m[1], 10) : 0
+}
+
+// Best release of a source for display: the highest-quality full-length
+// one, else the highest-quality release overall.
+const bestRelease = (rels: Release[]): Release | null => {
+  let best: Release | null = null
+  for (const r of rels) {
+    if (!best) {
+      best = r
+      continue
+    }
+    const full = isPreviewRelease(r) ? 0 : 1
+    const bestFull = isPreviewRelease(best) ? 0 : 1
+    if (
+      full > bestFull ||
+      (full === bestFull && qualityRank(r.quality) > qualityRank(best.quality))
+    ) {
+      best = r
+    }
+  }
+  return best
+}
+
+// Audio languages a source actually offers, in order of trust: the
+// releases' own language tags, then the title's dub options on that
+// provider, then the provider's free-form "Audios:" metadata (short
+// lists only). Never invented — empty when nothing is known.
+const sourceAudios = (rels: Release[], d: MediaDetails | null): string[] => {
+  const langs: string[] = []
+  for (const r of rels) {
+    if (r.language && !langs.includes(r.language)) langs.push(r.language)
+  }
+  if (langs.length === 0 && d) {
+    for (const dub of d.dubs) {
+      if (dub.language && !langs.includes(dub.language)) langs.push(dub.language)
+    }
+  }
+  if (langs.length === 0 && d?.audios && d.audios.length <= 40) {
+    for (const part of d.audios.split(',')) {
+      const t = part.trim()
+      if (t && t.length <= 20 && !langs.includes(t)) langs.push(t)
+    }
+  }
+  return langs
+}
+
+// One grey meta line for a source row: "1080p · Hindi, English".
+// Empty when the source has no streams at all.
+const sourceMeta = (rels: Release[], d: MediaDetails | null): string => {
+  const best = bestRelease(rels)
+  if (!best) return ''
+  const audios = sourceAudios(rels, d)
+  return [best.quality ?? 'Auto', audios.join(', ')].filter(Boolean).join(' · ')
+}
+
 // Chunk 3: one-tap Stremio addon presets. Torrentio is free with no key;
 // MediaFusion and Comet need setup / a debrid key — the UI labels them so.
 // Manifest URLs match the backend presets in
@@ -200,6 +270,30 @@ const DEBRID_PROVIDERS: { id: string; label: string }[] = [
 // A dismissal only hides that one version: a later check that finds a newer
 // latest_version no longer matches, so the notice comes back on its own.
 const DISMISSED_UPDATE_KEY = 'moviebox.dismissed_update_version'
+
+// localStorage key for the smooth-scrolling mode (Track 1, Advanced).
+// Persisted locally because the native set_refresh_rate command (Kotlin
+// track) may not exist yet — a failed apply falls back to 'auto'.
+const REFRESH_RATE_KEY = 'moviebox.refresh_rate'
+
+// Track 1 Settings redesign: sub-screens inside the Settings view. Local
+// state only — the Page type and bottom nav are untouched, except Watch
+// History which navigates to the existing 'history' page. 'subtitles' is
+// a child of 'advanced', so Back from it returns to 'advanced'.
+type SettingsView =
+  | 'main'
+  | 'player'
+  | 'provider'
+  | 'speed'
+  | 'quality'
+  | 'debrid'
+  | 'addons'
+  | 'favorites'
+  | 'storage'
+  | 'updates'
+  | 'advanced'
+  | 'subtitles'
+  | 'about'
 
 function formatPlayerName(id: string): string {
   switch (id.toLowerCase()) {
@@ -305,6 +399,10 @@ export default function App() {
   // Provider the switch moved away from (null when not switched) — drives
   // the persistent provenance chip ("Full movie · 4KHDHub").
   const [switchedFrom, setSwitchedFrom] = useState<ProviderKind | null>(null)
+  // Why the switch happened ("preview_only" | "no_streams" |
+  // "preferred_unreachable") — returned by the backend with every
+  // StreamsResponse; drives the plain-words switched banner.
+  const [switchReason, setSwitchReason] = useState<string | null>(null)
   // Inline status line in the stream area ("Checking Dramachi…"). Set by
   // the backend's switch-progress events; cleared once streams land.
   const [switchNote, setSwitchNote] = useState<string | null>(null)
@@ -362,9 +460,27 @@ export default function App() {
   // The key is held only in this input while the user types it; it is sent
   // once to set_addon_debrid and never stored, logged or toasted.
   const [debridKey, setDebridKey] = useState('')
-  // Bug 3: the debrid form stays collapsed until the user asks for it —
-  // the key is optional and paid, so it never pops open on its own.
-  const [debridOpen, setDebridOpen] = useState(false)
+  // Track 1: Settings sub-screen state + debrid key-screen validation.
+  const [settingsView, setSettingsView] = useState<SettingsView>('main')
+  const [debridError, setDebridError] = useState<string | null>(null)
+  // Downloaded-library totals for the "Storage used" row (loaded when
+  // Settings opens; no backend cache command exists, so there is no
+  // clear-cache action to wire — see the Storage sub-screen).
+  const [storageInfo, setStorageInfo] = useState<{ bytes: number; files: number } | null>(null)
+  // Smooth scrolling (Advanced): 'auto' | '60' | 'max'. Applied through
+  // the native refresh-rate plugin (PlayerPlugin.kt); on builds without
+  // it (desktop) the row hides and Auto stays selected.
+  const [refreshRate, setRefreshRateState] = useState<RefreshRateMode>(() => {
+    try {
+      const v = window.localStorage.getItem(REFRESH_RATE_KEY)
+      return v === '60' || v === 'max' ? v : 'auto'
+    } catch {
+      return 'auto'
+    }
+  })
+  // False on builds without the Android refresh-rate plugin — hides the
+  // Smooth scrolling row (desktop has no plugin to call).
+  const [refreshRateSupported, setRefreshRateSupported] = useState(true)
   // Bug 4: shown when a magnet has nowhere to go (no torrent app).
   const [magnetNoApp, setMagnetNoApp] = useState(false)
   // Episode currently playing, for progress saves on Android.
@@ -605,7 +721,7 @@ export default function App() {
       .catch(() => {})
   }, [inTauri])
 
-  // Sources drawer: lazily fetch "Also available on" alternatives + the
+  // Sources drawer: lazily fetch per-source alternatives + the
   // per-title pin when it opens (not on every stream load — the drawer is
   // where the "better 1080p elsewhere" upgrade lives, as a choice).
   useEffect(() => {
@@ -978,8 +1094,9 @@ export default function App() {
     setPendingCandidate(res.pending_candidate ?? null)
     setNoProvider(res.no_provider ?? null)
     setSwitchedFrom((res.switched_from as ProviderKind | null) ?? null)
-    // A landed switch clears the transient status line — the provenance
-    // chip on the Sources pill carries it from here.
+    setSwitchReason((res.switch_reason as string | null) ?? null)
+    // A landed switch clears the transient status line — the plain-words
+    // banner below the action row carries it from here.
     if (res.switched_from) setSwitchNote(null)
   }
 
@@ -1046,6 +1163,7 @@ export default function App() {
     setServedBy(prov as ProviderKind)
     setServedId(id)
     setSwitchedFrom(null)
+    setSwitchReason(null)
     setSwitchNote(null)
     setAlternatives([])
     setPendingCandidate(null)
@@ -1096,7 +1214,7 @@ export default function App() {
       if (seq === streamSeqRef.current) {
         setStreamsLoading(false)
         // The transient status line ends with the load — a landed switch
-        // is carried by the provenance chip, a pending match by the
+        // is carried by the plain-words banner, a pending match by the
         // confirm box, a failure by the §6 state.
         setSwitchNote(null)
       }
@@ -1120,6 +1238,7 @@ export default function App() {
     setServedBy(item.id.provider)
     setServedId(item.id.value)
     setSwitchedFrom(null)
+    setSwitchReason(null)
     setSwitchNote(null)
     setAlternatives([])
     setPendingCandidate(null)
@@ -1639,6 +1758,103 @@ export default function App() {
     }
   }
 
+  // --- Track 1: Settings redesign helpers --------------------------------
+  // Back from a Settings sub-screen: 'subtitles' is a child of 'advanced',
+  // everything else returns straight to the main list.
+  const backFromSettingsView = () =>
+    setSettingsView((v) => (v === 'subtitles' ? 'advanced' : 'main'))
+
+  // Torrentio is the one addon with a top-level switch: the switch installs
+  // it when missing and removes it when installed.
+  const torrentioAddon = addons.find((a) =>
+    a.manifest_url.toLowerCase().includes('torrentio'),
+  ) ?? null
+  const torrentioInstalled = torrentioAddon !== null
+  const debridStatus = torrentioAddon?.debrid_provider ? 'Connected' : 'Not connected'
+
+  const handleToggleTorrentio = async () => {
+    if (!inTauri) {
+      showToast('Preview mode: install addons in the Tauri app')
+      return
+    }
+    try {
+      if (torrentioAddon) {
+        setAddons(await removeAddon(torrentioAddon.manifest_url))
+        showToast('Torrentio removed')
+      } else {
+        setAddons(await installAddonPreset('torrentio'))
+        showToast('Torrentio installed')
+      }
+    } catch (e) {
+      showToast(String(e))
+    }
+  }
+
+  // Smooth scrolling (Advanced): apply the mode through the native
+  // refresh-rate plugin; a failure (plugin absent) stays silent and Auto
+  // remains selected — the user never sees the missing plugin.
+  const handleSetRefreshRate = async (mode: RefreshRateMode) => {
+    if (!inTauri) {
+      setRefreshRateState('auto')
+      return
+    }
+    try {
+      await setRefreshRate(mode)
+      setRefreshRateState(mode)
+      try {
+        window.localStorage.setItem(REFRESH_RATE_KEY, mode)
+      } catch {
+        /* storage unavailable — the mode still applies for this session */
+      }
+    } catch {
+      setRefreshRateState('auto')
+      try {
+        window.localStorage.removeItem(REFRESH_RATE_KEY)
+      } catch {
+        /* nothing to clear */
+      }
+    }
+  }
+
+  // Favorites list screen: a FavoriteItem has no full MediaDetails, but
+  // toggle_favorite only matches on provider + subject id, so a minimal
+  // details object built from the item is enough to remove it.
+  const favoriteToCatalog = (f: FavoriteItem): CatalogItem => ({
+    id: { provider: (f.provider as ProviderKind) || 'moviebox', value: f.subject_id },
+    title: f.title,
+    media_type: f.stype === 2 ? 'series' : 'movie',
+    year: f.release_year || null,
+    poster_url: f.cover_url,
+    season_count: null,
+  })
+
+  const handleRemoveFavorite = async (f: FavoriteItem) => {
+    if (!inTauri) return
+    try {
+      await toggleFavorite(f.provider, {
+        id: { provider: (f.provider as ProviderKind) || 'moviebox', value: f.subject_id },
+        title: f.title,
+        media_type: f.stype === 2 ? 'series' : 'movie',
+        year: f.release_year || null,
+        description: null,
+        tagline: null,
+        imdb_rating: null,
+        director: null,
+        stars: null,
+        prints: null,
+        audios: null,
+        poster_url: f.cover_url,
+        duration: null,
+        genres: [],
+        seasons: [],
+        dubs: [],
+      })
+      setFavorites(await getFavorites())
+    } catch (e) {
+      showToast(String(e))
+    }
+  }
+
   // --- Stream addons (Chunk 3) ---------------------------------------------
   const refreshAddons = async () => {
     if (!inTauri) return
@@ -1652,11 +1868,55 @@ export default function App() {
     }
   }
 
-  // Load the installed addons whenever Settings opens.
+  // Load the installed addons + downloaded-library totals whenever
+  // Settings opens (the totals drive the "Storage used" row).
   useEffect(() => {
-    if (page === 'settings') void refreshAddons()
+    if (page === 'settings') {
+      void refreshAddons()
+      if (inTauri) {
+        getDownloadedLibrary()
+          .then((lib) => {
+            setLocalLibrary(lib)
+            setStorageInfo({
+              bytes: lib.reduce((s, f) => s + (f.size_bytes || 0), 0),
+              files: lib.length,
+            })
+          })
+          .catch(() => setStorageInfo(null))
+      }
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [page])
+
+  // Leaving Settings always returns to the main list, never a sub-screen.
+  useEffect(() => {
+    if (page !== 'settings') setSettingsView('main')
+  }, [page])
+
+  // Re-apply the saved smooth-scrolling mode on launch. On builds
+  // without the Android refresh-rate plugin the row hides instead.
+  useEffect(() => {
+    if (!inTauri) return
+    void getMaxRefreshRate().then((info) => {
+      if (!info) setRefreshRateSupported(false)
+    })
+    let saved: string | null = null
+    try {
+      saved = window.localStorage.getItem(REFRESH_RATE_KEY)
+    } catch {
+      /* storage unavailable — stay on Auto */
+    }
+    if (saved !== '60' && saved !== 'max') return
+    setRefreshRate(saved).catch(() => {
+      setRefreshRateState('auto')
+      try {
+        window.localStorage.removeItem(REFRESH_RATE_KEY)
+      } catch {
+        /* nothing to clear */
+      }
+    })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [inTauri])
 
   const handleInstallPreset = async (presetId: string, presetName: string) => {
     if (!inTauri) {
@@ -1843,6 +2103,7 @@ export default function App() {
       if (e.key === 'Escape') {
         if (drawerOpen) setDrawerOpen(false)
         else if (selectedCatalog) closeDetail()
+        else if (page === 'settings' && settingsView !== 'main') backFromSettingsView()
         else if (
           page === 'home' &&
           (isAndroid || isMobileViewport) &&
@@ -1857,7 +2118,7 @@ export default function App() {
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, page, isMobileViewport, homeFocused, keyboardOpen, homeQuery])
+  }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery])
 
   const filteredBrowseItems = useMemo(() => {
     // Browse search filters the already-loaded catalog locally — typing
@@ -1932,7 +2193,11 @@ export default function App() {
   // pops it (popstate) and we collapse the layer instead of exiting.
   // (Lives here because it reads mobileSearchActive, declared above.)
   useEffect(() => {
-    const trapped = drawerOpen || !!selectedCatalog || mobileSearchActive
+    const trapped =
+      drawerOpen ||
+      !!selectedCatalog ||
+      mobileSearchActive ||
+      (page === 'settings' && settingsView !== 'main')
     if (trapped && !backTrapRef.current) {
       window.history.pushState({ movieboxTrap: true }, '')
       backTrapRef.current = true
@@ -1941,7 +2206,7 @@ export default function App() {
       programmaticBackRef.current = true
       window.history.back()
     }
-  }, [drawerOpen, selectedCatalog, mobileSearchActive])
+  }, [drawerOpen, selectedCatalog, mobileSearchActive, page, settingsView])
 
   useEffect(() => {
     const onPopState = () => {
@@ -1956,6 +2221,7 @@ export default function App() {
       // another layer is still open after this one closes.
       if (drawerOpen) setDrawerOpen(false)
       else if (selectedCatalog) closeDetail()
+      else if (page === 'settings' && settingsView !== 'main') backFromSettingsView()
       else if (mobileSearchActive) {
         homeInputRef.current?.blur()
         setHomeFocused(false)
@@ -1964,7 +2230,7 @@ export default function App() {
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
-  }, [drawerOpen, selectedCatalog, mobileSearchActive])
+  }, [drawerOpen, selectedCatalog, mobileSearchActive, page, settingsView])
 
   const activeSeasons = details?.seasons ?? []
   const currentSeasonObj = activeSeasons.find((s) => s.number === selectedSeason) ?? activeSeasons[0]
@@ -1976,6 +2242,8 @@ export default function App() {
 
   // Shared props for the update card (Settings section only — the old Home
   // banner was removed: updates live in Settings and nowhere else).
+  // currentVersion is also the version shown on the About sub-screen.
+  const currentVersion = updateInfo?.current_version ?? '0.2.4'
   const updateCardProps = {
     currentVersion: updateInfo?.current_version ?? '0.2.2',
     info: updateInfo,
@@ -2040,7 +2308,7 @@ export default function App() {
         <div className="pointer-events-auto flex items-center gap-2">
           <nav
             aria-label="Main navigation"
-            className="liquid-glass-pill backdrop-blur-2xl bg-white/[0.08] border border-white/[0.16] shadow-[0_14px_40px_rgba(0,0,0,0.55)] rounded-full p-1.5 flex items-center gap-1 max-w-full overflow-x-auto"
+            className="liquid-glass-pill bg-white/[0.08] border border-white/[0.16] shadow-[0_14px_40px_rgba(0,0,0,0.55)] rounded-full p-1.5 flex items-center gap-1 max-w-full overflow-x-auto"
           >
             {navLinks.map((item) => {
               const active = page === item.id && !selectedCatalog
@@ -2097,7 +2365,7 @@ export default function App() {
                 ← Back
               </button>
 
-              <LiquidGlass radius={34} bezelWidth={22} className="p-5 sm:p-8" refract>
+              <LiquidGlass radius={34} bezelWidth={22} className="p-5 sm:p-8" refract={false}>
                 <div className="flex flex-col md:flex-row gap-6 sm:gap-8 items-center md:items-start">
                   <motion.div
                     initial={{ opacity: 0, scale: 0.94 }}
@@ -2304,6 +2572,31 @@ export default function App() {
                       </motion.button>
                     </div>
 
+                    {/* Landed switch, in plain words (§4 visibility): the
+                        transient "Checking Dramachi…" line is gone by now,
+                        so this banner is the persistent proof a switch
+                        happened. The provenance chip stays next to it. */}
+                    {switchedFrom && !streamsLoading && (
+                      <div className="mt-4 rounded-[14px] border border-emerald-400/30 bg-emerald-400/[0.08] px-4 py-3 flex flex-wrap items-center gap-3">
+                        <Check className="w-4 h-4 text-emerald-300 shrink-0" />
+                        <p className="flex-1 min-w-[200px] text-xs text-emerald-100/90">
+                          Switched to {providerLabel(servedBy)} — full{' '}
+                          {details?.media_type === 'series' ? 'episode' : 'movie'} found
+                          {switchReason === 'preview_only'
+                            ? ` (was only a 15-min preview on ${providerLabel(switchedFrom)})`
+                            : switchReason === 'preferred_unreachable'
+                              ? ` (${providerLabel(switchedFrom)} couldn't be reached)`
+                              : ` (no streams on ${providerLabel(switchedFrom)} for this title)`}
+                        </p>
+                        <button
+                          onClick={() => setDrawerOpen(true)}
+                          className="h-8 px-4 rounded-full bg-emerald-300 text-[#08090A] hover:bg-emerald-200 text-xs font-medium transition-colors"
+                        >
+                          See other sources
+                        </button>
+                      </div>
+                    )}
+
                     {selectedRelease && isTorrentRelease(selectedRelease) && !streamsLoading && (
                       <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
@@ -2488,7 +2781,6 @@ export default function App() {
               </motion.div>
 
               <motion.div
-                layout
                 initial={{ opacity: 0, y: 14, scale: 0.97 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
                 transition={{ ...SPRING_SOFT, delay: mobileSearchActive ? 0 : 0.05 }}
@@ -2496,7 +2788,7 @@ export default function App() {
                   mobileSearchActive ? 'flex-1 min-h-0 flex flex-col' : ''
                 }`}
               >
-                <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} className="shrink-0">
+                <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract={false} className="shrink-0">
                   <div className="px-4 h-14 flex items-center gap-3">
                     {homeSearching ? (
                       <Loader2 className="w-4 h-4 text-[#8A8F98] animate-spin shrink-0" />
@@ -2580,6 +2872,7 @@ export default function App() {
                       <LiquidGlass
                         radius={22}
                         bezelWidth={16}
+                        refract={false}
                         className="p-2 bg-[#0B0C0F]/95 max-h-full overflow-hidden"
                       >
                         <div
@@ -2611,6 +2904,7 @@ export default function App() {
                                     src={item.poster_url}
                                     alt=""
                                     loading="lazy"
+                                    decoding="async"
                                     className="w-7 h-10 rounded-md object-cover shrink-0"
                                   />
                                 ) : null}
@@ -2772,7 +3066,7 @@ export default function App() {
                     exit={{ opacity: 0, y: -6 }}
                     transition={{ duration: 0.16, ease: 'easeOut' }}
                   >
-                    <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} className="shrink-0">
+                    <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract={false} className="shrink-0">
                       <div className="px-4 h-12 flex items-center gap-3">
                         <Search className="w-4 h-4 text-[#8A8F98] shrink-0" />
                         <input
@@ -2896,7 +3190,7 @@ export default function App() {
                 <div className="space-y-4">
                   <form onSubmit={handleAddM3u} className="flex gap-2">
                     <div className="flex-1">
-                      <LiquidGlass radius={22} bezelWidth={14} refract>
+                      <LiquidGlass radius={22} bezelWidth={14} refract={false}>
                         <input
                           value={m3uInput}
                           onChange={(e) => setM3uInput(e.target.value)}
@@ -3025,17 +3319,17 @@ export default function App() {
                     />
 
                     <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between pointer-events-none">
-                      <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-black/50 backdrop-blur-md text-zinc-200 border border-white/[0.1]">
+                      <span className="font-mono text-[10px] uppercase px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/[0.1]">
                         {item.media_type}
                       </span>
                       {item.year && (
-                        <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-black/50 backdrop-blur-md text-zinc-200 border border-white/[0.08]">
+                        <span className="font-mono text-[10px] px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/[0.08]">
                           {item.year}
                         </span>
                       )}
                     </div>
 
-                    <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-all duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl">
+                    <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-[transform,opacity] duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl">
                       <Play className="w-4 h-4 fill-current ml-0.5" />
                     </div>
                   </motion.button>
@@ -3167,7 +3461,7 @@ export default function App() {
 
               <form onSubmit={handleAddM3u} className="flex gap-2">
                 <div className="flex-1">
-                  <LiquidGlass radius={22} bezelWidth={14} refract>
+                  <LiquidGlass radius={22} bezelWidth={14} refract={false}>
                     <input
                       value={m3uInput}
                       onChange={(e) => setM3uInput(e.target.value)}
@@ -3288,8 +3582,8 @@ export default function App() {
                               </div>
                               <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
                                 <div
-                                  className="h-full bg-white rounded-full transition-all duration-300"
-                                  style={{ width: `${Math.max(0, Math.min(100, dl.percent))}%` }}
+                                  className="h-full w-full origin-left rounded-full bg-white transition-transform duration-300"
+                                  style={{ transform: `scaleX(${Math.max(0, Math.min(100, dl.percent)) / 100})` }}
                                 />
                               </div>
                             </div>
@@ -3508,275 +3802,316 @@ export default function App() {
               </section>
             </motion.div>
           ) : (
-            /* Settings Page */
+            /* Settings Page — flat Material 3 list (Track 1 redesign).
+               Top level: 16 rows in 6 sections. Details live one tap away
+               in sub-screens driven by settingsView (local state — the Page
+               type and bottom nav are untouched), except Watch History,
+               which navigates to the existing 'history' page. */
             <motion.div
               key="settings"
               {...PAGE_TRANSITION}
               className="max-w-2xl mx-auto pt-8 space-y-6"
             >
-              <h2 className="text-lg font-medium tracking-tight text-white">Settings</h2>
+              {settingsView === 'main' ? (
+                <>
+                  <h2 className="text-lg font-medium tracking-tight text-white">Settings</h2>
 
-              {/* 1. Playback & Sources */}
-              <div className="space-y-2.5">
-                <h3 className="text-xs font-medium uppercase tracking-wider text-[#8A8F98] px-1">
-                  Playback & Sources
-                </h3>
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="divide-y divide-white/[0.06]">
-                    <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div className="flex items-center gap-3">
-                        <MonitorPlay className="w-4 h-4 text-[#8A8F98] shrink-0" />
-                        <div>
-                          <p className="text-xs font-medium text-white">Media Player</p>
-                          <p className="text-[11px] text-[#8A8F98]">
-                            {isAndroid
-                              ? 'Built-in Android Media3 player'
-                              : detectedPlayers.length > 0
-                                ? `External desktop player (Detected: ${detectedPlayers.map(formatPlayerName).join(', ')})`
-                                : 'External desktop player (Install MPV or VLC)'}
-                          </p>
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap gap-1 bg-black/30 p-1 rounded-2xl sm:rounded-full border border-white/[0.08] self-start sm:self-auto max-w-full">
-                        {(isAndroid
-                          ? (['builtin'] as const)
-                          : (['mpv', 'vlc'] as const)
-                        ).map((p) => (
-                          <button
-                            key={p}
-                            onClick={() => persistSettings(p, provider, downloadDir)}
-                            className={`relative px-2.5 sm:px-3 py-1.5 sm:py-1 rounded-full text-[11px] sm:text-xs font-mono transition-colors z-10 ${
-                              player === p ? 'text-white' : 'text-[#8A8F98] hover:text-white'
-                            }`}
-                          >
-                            {player === p && (
-                              <motion.span
-                                layoutId="settings-player-pill"
-                                transition={SPRING_SNAPPY}
-                                className="absolute inset-0 rounded-full liquid-active-indicator -z-10"
-                              />
-                            )}
-                            {formatPlayerName(p)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <p className="text-xs font-medium text-white">Active Provider</p>
-                        <p className="text-[11px] text-[#8A8F98]">
-                          Default search & stream source · Also used for automatic switching
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap gap-1 bg-black/30 p-1 rounded-full border border-white/[0.08] self-start sm:self-auto">
-                        {PROVIDERS.map((prov) => (
-                          <button
-                            key={prov.id}
-                            onClick={() => persistSettings(player, prov.id, downloadDir)}
-                            className={`relative px-3 py-1 rounded-full text-xs transition-colors z-10 ${
-                              provider === prov.id
-                                ? 'text-white'
-                                : 'text-[#8A8F98] hover:text-white'
-                            }`}
-                          >
-                            {provider === prov.id && (
-                              <motion.span
-                                layoutId="settings-provider-pill"
-                                transition={SPRING_SNAPPY}
-                                className="absolute inset-0 rounded-full liquid-active-indicator -z-10"
-                              />
-                            )}
-                            {prov.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <p className="text-xs font-medium text-white">
-                          Switch provider automatically
-                        </p>
-                        <p className="text-[11px] text-[#8A8F98]">
-                          When the current provider only has a 15-min preview — or nothing at
-                          all — try Dramachi / 4KHDHub for the same title instead
-                        </p>
-                      </div>
-                      <button
-                        onClick={() =>
-                          persistSettings(player, provider, downloadDir, !autoSwitch)
-                        }
-                        className={`px-3 py-1 rounded-full text-xs border transition-colors ${
-                          autoSwitch
-                            ? 'bg-white text-[#08090A] border-white font-medium'
-                            : 'bg-black/30 text-[#8A8F98] border-white/[0.08] hover:text-white'
-                        }`}
-                      >
-                        Auto-switch: {autoSwitch ? 'On' : 'Off'}
-                      </button>
-                    </div>
-
-                    <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <p className="text-xs font-medium text-white">Playback Preferences</p>
-                        <p className="text-[11px] text-[#8A8F98]">
-                          Saved defaults for speed, captions, and auto-next
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <button
-                          onClick={() =>
+                  <SettingsSection title="Playback">
+                    <SettingsRow
+                      label="Player"
+                      value={formatPlayerName(player)}
+                      chevron
+                      onClick={() => setSettingsView('player')}
+                    />
+                    <SettingsRow
+                      label="Provider"
+                      value={providerLabel(provider)}
+                      chevron
+                      onClick={() => setSettingsView('provider')}
+                    />
+                    <SettingsRow
+                      label="Auto-play next episode"
+                      right={
+                        <SettingsSwitch
+                          checked={playerPrefs.auto_next}
+                          onToggle={() =>
                             updatePlayerPrefs({ auto_next: !playerPrefs.auto_next })
                           }
-                          className={`px-3 py-1 rounded-full text-xs border transition-colors ${
-                            playerPrefs.auto_next
-                              ? 'bg-white text-[#08090A] border-white font-medium'
-                              : 'bg-black/30 text-[#8A8F98] border-white/[0.08] hover:text-white'
-                          }`}
-                        >
-                          Auto-Next: {playerPrefs.auto_next ? 'On' : 'Off'}
-                        </button>
-                        <button
-                          onClick={() =>
+                          label="Auto-play next episode"
+                        />
+                      }
+                    />
+                    <SettingsRow
+                      label="Captions"
+                      right={
+                        <SettingsSwitch
+                          checked={playerPrefs.captions_enabled}
+                          onToggle={() =>
                             updatePlayerPrefs({
                               captions_enabled: !playerPrefs.captions_enabled,
                             })
                           }
-                          className={`px-3 py-1 rounded-full text-xs border transition-colors ${
-                            playerPrefs.captions_enabled
-                              ? 'bg-white text-[#08090A] border-white font-medium'
-                              : 'bg-black/30 text-[#8A8F98] border-white/[0.08] hover:text-white'
-                          }`}
-                        >
-                          Captions: {playerPrefs.captions_enabled ? 'On' : 'Off'}
-                        </button>
-                        <div className="flex items-center gap-1 bg-black/30 p-1 rounded-full border border-white/[0.08]">
-                          {[0.75, 1, 1.25, 1.5, 2].map((sp) => (
-                            <button
-                              key={sp}
-                              onClick={() => updatePlayerPrefs({ speed: sp })}
-                              className={`px-2 py-0.5 rounded-full text-[11px] font-mono transition-colors ${
-                                Math.abs(playerPrefs.speed - sp) < 0.05
-                                  ? 'bg-white/15 text-white'
-                                  : 'text-[#8A8F98] hover:text-white'
-                              }`}
-                            >
-                              {sp}×
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
+                          label="Captions"
+                        />
+                      }
+                    />
+                    <SettingsRow
+                      label="Playback speed"
+                      value={`${playerPrefs.speed}×`}
+                      chevron
+                      onClick={() => setSettingsView('speed')}
+                    />
+                    <SettingsRow
+                      label="Video quality"
+                      value={
+                        playerPrefs.quality === 'auto'
+                          ? 'Auto'
+                          : playerPrefs.quality === '480p'
+                            ? 'Data saver'
+                            : playerPrefs.quality
+                      }
+                      hint="Data saver streams at 480p"
+                      chevron
+                      onClick={() => setSettingsView('quality')}
+                    />
+                  </SettingsSection>
 
-                    {/* Bug 7: the download path lives here only — never on
-                        the Downloads page, where nobody needs to see it. */}
-                    <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                      <div>
-                        <p className="text-xs font-medium text-white">Download location</p>
-                        <p className="text-[11px] text-[#8A8F98]">
-                          Where downloaded movies and series are saved on this device
-                        </p>
-                      </div>
-                      <p className="font-mono text-[11px] text-[#8A8F98] break-all">
-                        {downloadDir}
-                      </p>
-                    </div>
-                  </div>
-                </LiquidGlass>
-              </div>
+                  <SettingsSection title="Stream Addons">
+                    <SettingsRow
+                      label="Torrentio"
+                      value={torrentioInstalled ? 'Installed' : 'Not installed'}
+                      hint="Free, no key. Full-length torrent streams."
+                      right={
+                        <SettingsSwitch
+                          checked={torrentioInstalled}
+                          onToggle={() => void handleToggleTorrentio()}
+                          label="Torrentio"
+                        />
+                      }
+                    />
+                    <SettingsRow
+                      label="RealDebrid"
+                      value={debridStatus}
+                      hint="Optional, paid — you don't need it"
+                      chevron
+                      onClick={() => {
+                        setDebridError(null)
+                        setSettingsView('debrid')
+                      }}
+                    />
+                    <SettingsRow
+                      label="More addons"
+                      value={`${addons.length} installed`}
+                      chevron
+                      onClick={() => setSettingsView('addons')}
+                    />
+                  </SettingsSection>
 
-              {/* 1b. Stream Addons (Chunk 3) — one-tap Stremio presets. */}
-              <div className="space-y-2.5">
-                <h3 className="text-xs font-medium uppercase tracking-wider text-[#8A8F98] px-1">
-                  Stream Addons
-                </h3>
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="divide-y divide-white/[0.06]">
-                    <div className="p-4 space-y-3">
-                      <div>
-                        <p className="text-xs font-medium text-white">Installed addons</p>
-                        <p className="text-[11px] text-[#8A8F98]">
-                          Torrentio streams are torrents: they open in a torrent app, or play
-                          inside MovieBox once a debrid key is added below.
-                        </p>
-                      </div>
-                      {addonsLoading && (
-                        <p className="text-xs text-[#8A8F98]">Loading addons…</p>
+                  <SettingsSection title="Your Library">
+                    <SettingsRow
+                      label="Watch history"
+                      value={`${historyItems.length} ${historyItems.length === 1 ? 'item' : 'items'}`}
+                      chevron
+                      onClick={() => setPage('history')}
+                    />
+                    <SettingsRow
+                      label="Favorites"
+                      value={`${favorites.length} saved`}
+                      chevron
+                      onClick={() => setSettingsView('favorites')}
+                    />
+                  </SettingsSection>
+
+                  <SettingsSection title="Storage & Updates">
+                    <SettingsRow label="Download location" value={downloadDir} />
+                    <SettingsRow
+                      label="Storage used"
+                      value={storageInfo ? formatBytes(storageInfo.bytes) : '…'}
+                      chevron
+                      onClick={() => setSettingsView('storage')}
+                    />
+                    <SettingsRow
+                      label="Check for updates"
+                      value={
+                        updateInfo?.update_available && updateInfo.latest_version
+                          ? `v${updateInfo.latest_version} available`
+                          : updateInfo
+                            ? "You're up to date"
+                            : `v${currentVersion}`
+                      }
+                      chevron
+                      onClick={() => setSettingsView('updates')}
+                    />
+                  </SettingsSection>
+
+                  <SettingsSection title="Advanced">
+                    <SettingsRow
+                      label="Advanced"
+                      hint="Auto-switch, subtitles, smooth scrolling"
+                      chevron
+                      onClick={() => setSettingsView('advanced')}
+                    />
+                  </SettingsSection>
+
+                  <SettingsSection title="About">
+                    <SettingsRow
+                      label="About MovieBox"
+                      value={`v${currentVersion}`}
+                      chevron
+                      onClick={() => setSettingsView('about')}
+                    />
+                  </SettingsSection>
+                </>
+              ) : (
+                <>
+                  {settingsView === 'player' && (
+                    <>
+                      <SettingsSubHeader title="Player" onBack={backFromSettingsView} />
+                      <SettingsSection title="Player">
+                        {(isAndroid ? (['builtin'] as const) : (['mpv', 'vlc'] as const)).map(
+                          (p) => (
+                            <SettingsOptionRow
+                              key={p}
+                              label={formatPlayerName(p)}
+                              hint={
+                                isAndroid
+                                  ? 'Built-in Android Media3 player'
+                                  : 'External desktop player'
+                              }
+                              selected={player === p}
+                              onSelect={() => persistSettings(p, provider, downloadDir)}
+                            />
+                          ),
+                        )}
+                      </SettingsSection>
+                      {!isAndroid && (
+                        <SettingsNote>
+                          Detected:{' '}
+                          {detectedPlayers.length > 0
+                            ? detectedPlayers.map(formatPlayerName).join(', ')
+                            : 'none — install MPV or VLC'}
+                          .
+                        </SettingsNote>
                       )}
-                      {!addonsLoading && addons.length === 0 && (
-                        <p className="text-xs text-[#8A8F98]">
-                          No addons installed yet — install Torrentio below.
-                        </p>
-                      )}
-                      {addons.map((addon) => (
-                        <div
-                          key={addon.manifest_url}
-                          className="flex items-center justify-between gap-3 rounded-[14px] bg-white/[0.03] border border-white/[0.06] px-3 py-2.5"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-medium text-white truncate">
-                              {addon.name}
-                              {addon.provides_stream ? '' : ' · no streams'}
-                              {addon.debrid_provider
-                                ? ` · ${addon.debrid_provider} key saved`
-                                : ''}
-                            </p>
-                            <p className="font-mono text-[10px] text-[#8A8F98] truncate">
-                              {addon.manifest_url}
-                            </p>
-                          </div>
-                          {!addon.is_core && (
+                    </>
+                  )}
+
+                  {settingsView === 'provider' && (
+                    <>
+                      <SettingsSubHeader title="Provider" onBack={backFromSettingsView} />
+                      <SettingsSection title="Provider">
+                        {PROVIDERS.map((prov) => (
+                          <SettingsOptionRow
+                            key={prov.id}
+                            label={prov.label}
+                            hint={
+                              prov.id === 'addons'
+                                ? 'Stremio addons (Torrentio)'
+                                : 'Default search & stream source'
+                            }
+                            selected={provider === prov.id}
+                            onSelect={() => persistSettings(player, prov.id, downloadDir)}
+                          />
+                        ))}
+                      </SettingsSection>
+                    </>
+                  )}
+
+                  {settingsView === 'speed' && (
+                    <>
+                      <SettingsSubHeader title="Playback speed" onBack={backFromSettingsView} />
+                      <SettingsSection title="Playback speed">
+                        {[0.75, 1, 1.25, 1.5, 2].map((sp) => (
+                          <SettingsOptionRow
+                            key={sp}
+                            label={`${sp}×`}
+                            selected={Math.abs(playerPrefs.speed - sp) < 0.05}
+                            onSelect={() => updatePlayerPrefs({ speed: sp })}
+                          />
+                        ))}
+                      </SettingsSection>
+                    </>
+                  )}
+
+                  {settingsView === 'quality' && (
+                    <>
+                      <SettingsSubHeader title="Video quality" onBack={backFromSettingsView} />
+                      <SettingsSection title="Video quality">
+                        {(
+                          [
+                            { value: 'auto', label: 'Auto', hint: 'Best available quality' },
+                            { value: '1080p', label: '1080p' },
+                            { value: '720p', label: '720p' },
+                            {
+                              value: '480p',
+                              label: 'Data saver',
+                              hint: 'Streams at 480p — uses the least data',
+                            },
+                          ] as { value: string; label: string; hint?: string }[]
+                        ).map((opt) => (
+                          <SettingsOptionRow
+                            key={opt.value}
+                            label={opt.label}
+                            hint={opt.hint}
+                            selected={playerPrefs.quality === opt.value}
+                            onSelect={() => updatePlayerPrefs({ quality: opt.value })}
+                          />
+                        ))}
+                      </SettingsSection>
+                      <SettingsNote>
+                        Preferred quality for new streams. A title only plays at the
+                        qualities its source actually has.
+                      </SettingsNote>
+                    </>
+                  )}
+
+                  {settingsView === 'debrid' && (
+                    <>
+                      <SettingsSubHeader title="RealDebrid" onBack={backFromSettingsView} />
+                      {!torrentioAddon ? (
+                        <>
+                          <SettingsNote>
+                            RealDebrid attaches to Torrentio — install Torrentio first,
+                            then add the key here.
+                          </SettingsNote>
+                          <button
+                            type="button"
+                            onClick={() => void handleInstallPreset('torrentio', 'Torrentio')}
+                            className="h-10 px-5 rounded-full bg-white text-[#08090A] text-xs font-medium self-start"
+                          >
+                            Install Torrentio
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <SettingsSection title="Debrid key">
+                            <SettingsRow label="Status" value={debridStatus} />
+                            {torrentioAddon.debrid_provider && (
+                              <SettingsRow
+                                label="Connected as"
+                                value={
+                                  DEBRID_PROVIDERS.find(
+                                    (p) => p.id === torrentioAddon.debrid_provider,
+                                  )?.label ?? torrentioAddon.debrid_provider
+                                }
+                              />
+                            )}
+                          </SettingsSection>
+                          {torrentioAddon.debrid_provider ? (
                             <button
-                              onClick={() => void handleRemoveAddon(addon)}
-                              className="text-[11px] text-[#8A8F98] hover:text-rose-300 transition-colors shrink-0"
+                              type="button"
+                              onClick={() => void handleClearDebrid(torrentioAddon)}
+                              className="h-10 px-5 rounded-full border border-white/[0.12] text-xs text-white self-start"
                             >
-                              Remove
+                              Remove key
                             </button>
-                          )}
-                        </div>
-                      ))}
-                      {/* Debrid key — Torrentio only, collapsed by default.
-                          The key is optional and paid, so the form never pops
-                          open on its own (bug 3 — and installing Torrentio no
-                          longer makes the page jump, bug 2). A saved key still
-                          shows as a compact status line. */}
-                      {addons
-                        .filter((a) => a.manifest_url.toLowerCase().includes('torrentio'))
-                        .map((addon) =>
-                          addon.debrid_provider ? (
-                            <div
-                              key={`debrid-${addon.manifest_url}`}
-                              className="flex items-center justify-between gap-3 pt-1"
-                            >
-                              <p className="text-xs text-white">
-                                {addon.debrid_provider} key saved
-                              </p>
-                              <button
-                                onClick={() => void handleClearDebrid(addon)}
-                                className="h-8 px-3 rounded-full border border-white/[0.08] text-xs text-[#8A8F98] hover:text-white transition-colors shrink-0"
-                              >
-                                Remove key
-                              </button>
-                            </div>
-                          ) : debridOpen ? (
-                            <div key={`debrid-${addon.manifest_url}`} className="space-y-2 pt-1">
-                              <div className="flex items-center justify-between gap-3">
-                                <p className="text-xs font-medium text-white">
-                                  Debrid key for {addon.name} (optional)
-                                </p>
-                                <button
-                                  onClick={() => setDebridOpen(false)}
-                                  className="text-[11px] text-[#8A8F98] hover:text-white transition-colors"
-                                >
-                                  Hide
-                                </button>
-                              </div>
+                          ) : (
+                            <div className="space-y-3 px-1">
                               <div className="flex flex-wrap items-center gap-2">
                                 <select
                                   value={debridProvider}
                                   onChange={(e) => setDebridProvider(e.target.value)}
-                                  className="h-8 px-2 rounded-full bg-black/30 border border-white/[0.08] text-xs text-white"
+                                  className="h-10 px-3 rounded-full bg-black/30 border border-white/[0.08] text-sm text-white"
                                 >
                                   {DEBRID_PROVIDERS.map((p) => (
                                     <option key={p.id} value={p.id}>
@@ -3790,182 +4125,364 @@ export default function App() {
                                   onChange={(e) => setDebridKey(e.target.value)}
                                   placeholder="Paste your debrid API key"
                                   autoComplete="off"
-                                  className="h-8 flex-1 min-w-[160px] px-3 rounded-full bg-black/30 border border-white/[0.08] text-xs text-white placeholder:text-[#8A8F98] outline-none"
+                                  className="h-10 flex-1 min-w-[160px] px-4 rounded-full bg-black/30 border border-white/[0.08] text-sm text-white placeholder:text-[#8A8F98] outline-none"
                                 />
-                                <button
-                                  onClick={() => void handleSaveDebrid(addon)}
-                                  disabled={debridKey.trim().length === 0}
-                                  className="h-8 px-4 rounded-full bg-white text-[#08090A] text-xs font-medium disabled:opacity-40 transition-colors"
-                                >
-                                  Save key
-                                </button>
                               </div>
-                              <p className="text-[11px] text-[#8A8F98]">
-                                RealDebrid is a paid service — you don&apos;t need it.
-                                The key is stored on this device only, inside the
-                                addon&apos;s manifest URL. Free, keyless Torrentio keeps
-                                working without it.
-                              </p>
-                            </div>
-                          ) : (
-                            <div
-                              key={`debrid-${addon.manifest_url}`}
-                              className="flex items-center justify-between gap-3 pt-1"
-                            >
-                              <p className="text-[11px] text-[#8A8F98]">
-                                Debrid key (optional) — paid, you don&apos;t need it.
-                              </p>
+                              {debridError && (
+                                <p className="text-xs text-rose-300">{debridError}</p>
+                              )}
                               <button
-                                onClick={() => setDebridOpen(true)}
-                                className="h-8 px-3 rounded-full border border-white/[0.08] text-xs text-[#8A8F98] hover:text-white transition-colors shrink-0"
+                                type="button"
+                                onClick={() => {
+                                  if (!debridKey.trim()) {
+                                    setDebridError('Paste a key first.')
+                                    return
+                                  }
+                                  setDebridError(null)
+                                  void handleSaveDebrid(torrentioAddon)
+                                }}
+                                className="h-10 px-5 rounded-full bg-white text-[#08090A] text-xs font-medium"
                               >
-                                Add key
+                                Save key
                               </button>
+                              <SettingsNote>
+                                RealDebrid is a paid service — you don&apos;t need it. The
+                                key is stored on-device only, inside the addon&apos;s
+                                manifest URL. Free, keyless Torrentio keeps working
+                                without it.
+                              </SettingsNote>
                             </div>
-                          ),
+                          )}
+                        </>
+                      )}
+                    </>
+                  )}
+
+                  {settingsView === 'addons' && (
+                    <>
+                      <SettingsSubHeader title="Stream addons" onBack={backFromSettingsView} />
+                      <SettingsSection title="Installed addons">
+                        {addonsLoading && <SettingsNote>Loading addons…</SettingsNote>}
+                        {!addonsLoading && addons.length === 0 && (
+                          <SettingsNote>
+                            No addons installed yet — install Torrentio from the main
+                            Settings list.
+                          </SettingsNote>
                         )}
-                    </div>
-                    <div className="p-4 space-y-2.5">
-                      <p className="text-xs font-medium text-white">Add a stream addon</p>
-                      {ADDON_PRESETS.map((preset) => {
-                        const installed = addons.some(
-                          (a) =>
-                            a.manifest_url.toLowerCase().includes(preset.id) ||
-                            a.name.toLowerCase().includes(preset.id),
-                        )
-                        return (
+                        {addons.map((addon) => (
                           <div
-                            key={preset.id}
-                            className="flex items-center justify-between gap-3"
+                            key={addon.manifest_url}
+                            className="min-h-[56px] px-1 py-3 flex items-center justify-between gap-3"
                           >
-                            <div className="min-w-0">
-                              <p className="text-xs font-medium text-white">
-                                {preset.name}
-                                {preset.needsSetup && (
-                                  <span className="ml-2 rounded-full bg-amber-400/15 text-amber-200 px-2 py-0.5 text-[10px] font-medium">
-                                    Needs setup / debrid
+                            <span className="min-w-0">
+                              <span className="block text-sm text-white truncate">
+                                {addon.name}
+                                {addon.provides_stream ? '' : ' · no streams'}
+                              </span>
+                              <span className="block font-mono text-[11px] text-[#8A8F98] truncate">
+                                {addon.manifest_url}
+                              </span>
+                            </span>
+                            {!addon.is_core && (
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveAddon(addon)}
+                                className="text-xs text-[#8A8F98] hover:text-rose-300 transition-colors shrink-0"
+                              >
+                                Remove
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </SettingsSection>
+                      <SettingsSection title="Add a stream addon">
+                        {ADDON_PRESETS.filter((preset) => preset.id !== 'torrentio').map(
+                          (preset) => {
+                            const installed = addons.some(
+                              (a) =>
+                                a.manifest_url.toLowerCase().includes(preset.id) ||
+                                a.name.toLowerCase().includes(preset.id),
+                            )
+                            return (
+                              <SettingsRow
+                                key={preset.id}
+                                label={preset.name}
+                                hint={preset.blurb}
+                                value={installed ? 'Installed' : undefined}
+                                right={
+                                  !installed ? (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        void handleInstallPreset(preset.id, preset.name)
+                                      }
+                                      className="h-8 px-4 rounded-full bg-white text-[#08090A] text-xs font-medium shrink-0"
+                                    >
+                                      Install
+                                    </button>
+                                  ) : undefined
+                                }
+                              />
+                            )
+                          },
+                        )}
+                      </SettingsSection>
+                    </>
+                  )}
+
+                  {settingsView === 'favorites' && (
+                    <>
+                      <SettingsSubHeader title="Favorites" onBack={backFromSettingsView} />
+                      {favorites.length === 0 ? (
+                        <SettingsNote>
+                          No favorites yet — tap the heart on any title to save it here.
+                        </SettingsNote>
+                      ) : (
+                        <div className="space-y-1">
+                          {favorites.map((f) => (
+                            <div
+                              key={`${f.provider}:${f.subject_id}`}
+                              className="min-h-[56px] px-1 py-2 flex items-center gap-3 rounded-xl hover:bg-white/[0.04] transition-colors"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => void openDetail(favoriteToCatalog(f))}
+                                className="flex items-center gap-3 min-w-0 flex-1 text-left"
+                              >
+                                {f.cover_url ? (
+                                  <img
+                                    src={f.cover_url}
+                                    alt=""
+                                    className="w-8 h-12 rounded-md object-cover shrink-0"
+                                  />
+                                ) : (
+                                  <span className="w-8 h-12 rounded-md bg-white/[0.06] flex items-center justify-center shrink-0">
+                                    <Heart className="w-3.5 h-3.5 text-[#8A8F98]" />
                                   </span>
                                 )}
-                              </p>
-                              <p className="text-[11px] text-[#8A8F98]">{preset.blurb}</p>
+                                <span className="min-w-0">
+                                  <span className="block text-sm text-white truncate">
+                                    {f.title}
+                                  </span>
+                                  <span className="block text-xs text-[#8A8F98]">
+                                    {f.stype === 2 ? 'Series' : 'Movie'}
+                                    {f.release_year ? ` · ${f.release_year}` : ''}
+                                  </span>
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => void handleRemoveFavorite(f)}
+                                aria-label={`Remove ${f.title} from favorites`}
+                                title="Remove from favorites"
+                                className="p-2 text-white shrink-0"
+                              >
+                                <Heart className="w-4 h-4 fill-current" />
+                              </button>
                             </div>
-                            <button
-                              onClick={() => void handleInstallPreset(preset.id, preset.name)}
-                              disabled={installed}
-                              className="h-8 px-4 rounded-full bg-white text-[#08090A] text-xs font-medium disabled:opacity-40 shrink-0 transition-colors"
-                            >
-                              {installed ? 'Installed' : 'Install'}
-                            </button>
-                          </div>
-                        )
-                      })}
-                    </div>
-                  </div>
-                </LiquidGlass>
-              </div>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
 
-              {/* 2. Watch History (folded to last 3; hold to select & delete) */}
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between px-1">
-                  <div className="flex items-center gap-2">
-                    <h3 className="text-xs font-medium uppercase tracking-wider text-[#8A8F98]">
-                      Watch History
-                    </h3>
-                    <span className="font-mono text-[11px] text-[#8A8F98]">
-                      ({historyItems.length})
-                    </span>
-                  </div>
-                  <div className="flex items-center gap-3">
-                    {selectedHistoryKeys.length > 0 ? (
-                      <>
-                        <span className="font-mono text-[11px] text-white">
-                          {selectedHistoryKeys.length} selected
-                        </span>
-                        <button
-                          onClick={deleteSelectedHistory}
-                          title="Delete selected history"
-                          aria-label="Delete selected history"
-                          className="w-7 h-7 rounded-full liquid-glass-pill text-white hover:text-rose-300 flex items-center justify-center transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          onClick={() => setSelectedHistoryKeys([])}
-                          className="text-xs text-[#8A8F98] hover:text-white transition-colors"
-                        >
-                          Cancel
-                        </button>
-                      </>
-                    ) : (
-                      historyItems.length > 0 && (
-                        <button
-                          onClick={() => setPage('history')}
-                          className="flex items-center gap-1 text-xs font-medium text-[#8A8F98] hover:text-white transition-colors"
-                        >
-                          <span>
-                            {historyItems.length > 3 ? `More (${historyItems.length - 3})` : 'All'}
-                          </span>
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </button>
-                      )
-                    )}
-                  </div>
-                </div>
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="divide-y divide-white/[0.06]">
-                    {historyItems.slice(0, 3).map((item) => {
-                      const k = historyKeyOf(item)
-                      return (
-                        <HistoryItemRow
-                          key={`settings-${k}`}
-                          item={item}
-                          selectionMode={selectedHistoryKeys.length > 0}
-                          selected={selectedHistoryKeys.includes(k)}
-                          compact
-                          onOpen={() => openHistoryEntry(item)}
-                          onLongPress={() => startHistorySelection(item)}
-                          onToggleSelect={() => toggleHistorySelection(item)}
+                  {settingsView === 'storage' && (
+                    <>
+                      <SettingsSubHeader title="Storage" onBack={backFromSettingsView} />
+                      <SettingsSection title="Storage">
+                        <SettingsRow
+                          label="Storage used"
+                          value={storageInfo ? formatBytes(storageInfo.bytes) : 'Unknown'}
                         />
-                      )
-                    })}
-                    {historyItems.length > 3 && (
-                      <button
-                        onClick={() => setPage('history')}
-                        className="w-full px-4 py-3 flex items-center justify-between text-xs text-[#8A8F98] hover:text-white hover:bg-white/[0.04] transition-colors"
-                      >
-                        <span>More watch history ({historyItems.length - 3} more)</span>
-                        <ChevronRight className="w-4 h-4" />
-                      </button>
-                    )}
-                    {historyItems.length === 0 && (
-                      <p className="text-xs text-[#8A8F98] text-center py-6">
-                        No watch history recorded yet.
-                      </p>
-                    )}
-                  </div>
-                </LiquidGlass>
-              </div>
+                        <SettingsRow
+                          label="Downloaded files"
+                          value={
+                            storageInfo
+                              ? `${storageInfo.files} ${storageInfo.files === 1 ? 'file' : 'files'}`
+                              : 'Unknown'
+                          }
+                        />
+                        <SettingsRow label="Download location" value={downloadDir} />
+                        <SettingsRow
+                          label="Clear cache"
+                          value="Not available yet"
+                          disabled
+                        />
+                      </SettingsSection>
+                      <SettingsNote>
+                        There is no cache-clearing command yet — downloaded movies and
+                        series in the folder above are the only storage MovieBox uses.
+                      </SettingsNote>
+                    </>
+                  )}
 
-              {/* 3. Storage & Updates */}
-              <div className="space-y-2.5">
-                <h3 className="text-xs font-medium uppercase tracking-wider text-[#8A8F98] px-1">
-                  Storage & Updates
-                </h3>
-                <LiquidGlass radius={26} bezelWidth={18} refract>
-                  <div className="p-4 flex items-center justify-between">
-                    <div className="flex items-center gap-3 min-w-0 pr-4">
-                      <Folder className="w-4 h-4 text-[#8A8F98] shrink-0" />
-                      <div className="min-w-0">
-                        <p className="text-xs font-medium text-white">Downloads Directory</p>
-                        <p className="font-mono text-[11px] text-[#8A8F98] truncate">
-                          {downloadDir}
-                        </p>
-                      </div>
-                    </div>
-                  </div>
-                </LiquidGlass>
-                <AppUpdateCard {...updateCardProps} />
-              </div>
+                  {settingsView === 'updates' && (
+                    <>
+                      <SettingsSubHeader title="Updates" onBack={backFromSettingsView} />
+                      <AppUpdateCard {...updateCardProps} />
+                    </>
+                  )}
+
+                  {settingsView === 'advanced' && (
+                    <>
+                      <SettingsSubHeader title="Advanced" onBack={backFromSettingsView} />
+                      <SettingsSection title="Providers">
+                        <SettingsRow
+                          label="Switch provider automatically"
+                          hint="When the current provider only has a 15-min preview — or nothing at all — try another provider for the same title"
+                          right={
+                            <SettingsSwitch
+                              checked={autoSwitch}
+                              onToggle={() =>
+                                persistSettings(player, provider, downloadDir, !autoSwitch)
+                              }
+                              label="Switch provider automatically"
+                            />
+                          }
+                        />
+                      </SettingsSection>
+                      <SettingsSection title="Subtitles">
+                        <SettingsRow
+                          label="Subtitle language & appearance"
+                          value={
+                            playerPrefs.caption_theme === 'yellow'
+                              ? 'Yellow'
+                              : playerPrefs.caption_theme === 'large'
+                                ? 'Large'
+                                : 'Default'
+                          }
+                          chevron
+                          onClick={() => setSettingsView('subtitles')}
+                        />
+                      </SettingsSection>
+                      {refreshRateSupported && (
+                        <>
+                          <SettingsSection title="Smooth scrolling">
+                            {(
+                              [
+                                { value: 'auto', label: 'Auto', hint: 'Let the system decide' },
+                                { value: '60', label: '60 Hz', hint: 'Cap at 60 Hz' },
+                                { value: 'max', label: 'Max', hint: 'Highest the phone allows' },
+                              ] as { value: RefreshRateMode; label: string; hint: string }[]
+                            ).map((opt) => (
+                              <SettingsOptionRow
+                                key={opt.value}
+                                label={opt.label}
+                                hint={opt.hint}
+                                selected={refreshRate === opt.value}
+                                onSelect={() => void handleSetRefreshRate(opt.value)}
+                              />
+                            ))}
+                          </SettingsSection>
+                          <SettingsNote>
+                            If this phone can&apos;t do a higher refresh rate, Auto stays
+                            selected.
+                          </SettingsNote>
+                        </>
+                      )}
+                      <SettingsSection title="Updates">
+                        <SettingsRow
+                          label="Update channel"
+                          value="Stable"
+                          onClick={() =>
+                            showToast('Only the stable channel is available for now')
+                          }
+                        />
+                      </SettingsSection>
+                      <SettingsSection title="Torrents">
+                        <SettingsNote>
+                          Magnets open in a torrent app on this phone. With a debrid
+                          key they play inside MovieBox instead. In-app torrent
+                          streaming isn&apos;t built yet.
+                        </SettingsNote>
+                      </SettingsSection>
+                    </>
+                  )}
+
+                  {settingsView === 'subtitles' && (
+                    <>
+                      <SettingsSubHeader title="Subtitles" onBack={backFromSettingsView} />
+                      <SettingsSection title="Caption style">
+                        {(
+                          [
+                            { value: 'default', label: 'Default' },
+                            { value: 'yellow', label: 'Yellow' },
+                            { value: 'large', label: 'Large' },
+                          ] as const
+                        ).map((opt) => (
+                          <SettingsOptionRow
+                            key={opt.value}
+                            label={opt.label}
+                            selected={playerPrefs.caption_theme === opt.value}
+                            onSelect={() => updatePlayerPrefs({ caption_theme: opt.value })}
+                          />
+                        ))}
+                      </SettingsSection>
+                      <SettingsSection title="Caption size">
+                        {(
+                          [
+                            { value: 75, label: 'Small' },
+                            { value: 100, label: 'Default' },
+                            { value: 150, label: 'Large' },
+                          ] as const
+                        ).map((opt) => (
+                          <SettingsOptionRow
+                            key={opt.value}
+                            label={opt.label}
+                            selected={playerPrefs.caption_size === opt.value}
+                            onSelect={() => updatePlayerPrefs({ caption_size: opt.value })}
+                          />
+                        ))}
+                      </SettingsSection>
+                      <SettingsNote>
+                        Subtitle language comes with each stream — pick it in the player
+                        when a title has more than one. Applies to the next stream you
+                        play.
+                      </SettingsNote>
+                    </>
+                  )}
+
+                  {settingsView === 'about' && (
+                    <>
+                      <SettingsSubHeader title="About" onBack={backFromSettingsView} />
+                      <SettingsSection title="About">
+                        <SettingsRow label="Version" value={`v${currentVersion}`} />
+                        <SettingsRow
+                          label="Open source"
+                          value="GitHub"
+                          chevron
+                          onClick={() =>
+                            void openExternalUrl('https://github.com/AsifXdroid/MovieBox-Gui-')
+                          }
+                        />
+                        <SettingsRow
+                          label="Help & feedback"
+                          chevron
+                          onClick={() =>
+                            void openExternalUrl(
+                              'https://github.com/AsifXdroid/MovieBox-Gui-/issues',
+                            )
+                          }
+                        />
+                      </SettingsSection>
+                      <SettingsSection title="Privacy">
+                        <SettingsNote>
+                          No account, no tracking. Settings, history and favorites stay
+                          on this device.
+                        </SettingsNote>
+                      </SettingsSection>
+                      <SettingsSection title="Sources & subtitles">
+                        <SettingsNote>
+                          Sources: MovieBox, 4KHDHub, Dramachi and Stremio addons such as
+                          Torrentio. Streams marked Preview play the first ~15 minutes
+                          only. Subtitles come with each stream when the provider has
+                          them; on providers other than MovieBox they may be unavailable.
+                        </SettingsNote>
+                      </SettingsSection>
+                    </>
+                  )}
+                </>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
@@ -4001,11 +4518,43 @@ export default function App() {
                     </button>
                   </div>
 
+                  {/* Landed switch, in plain words — the drawer states
+                      where playback moved from, not just where it is. */}
+                  {switchedFrom && (
+                    <p className="pt-3 text-xs text-[#8A8F98]">
+                      Switched from {providerLabel(switchedFrom)} — playing from{' '}
+                      {providerLabel(servedBy)} instead.
+                    </p>
+                  )}
+
                   <div className="flex-1 overflow-y-auto py-4 space-y-5">
                     <div>
                       <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2">
-                        Stream Quality ({releases.length})
+                        Sources
                       </p>
+                      {/* Current source first, marked Playing, with its
+                          quality options inline — tap one to pick it. */}
+                      <div className="p-2.5 rounded-[14px] border bg-white/[0.06] border-white/[0.14] mb-1.5">
+                        <div className="flex items-center justify-between gap-2 px-0.5 pb-2">
+                          <span className="flex items-center gap-2 min-w-0">
+                            <span className="font-mono text-xs font-semibold text-white">
+                              {providerLabel(servedBy)}
+                            </span>
+                            <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+                              Playing
+                            </span>
+                          </span>
+                          <span className="flex items-center gap-2 min-w-0">
+                            {previewOnly && (
+                              <span className="text-[10px] text-amber-300 shrink-0">
+                                Preview only
+                              </span>
+                            )}
+                            <span className="text-[11px] text-[#8A8F98] truncate">
+                              {sourceMeta(releases, details)}
+                            </span>
+                          </span>
+                        </div>
                       <div className="space-y-1.5">
                         {releases.map((rel, idx) => {
                           const active = selectedRelease === rel
@@ -4014,7 +4563,7 @@ export default function App() {
                             <button
                               key={`${rel.filename}-${idx}`}
                               onClick={() => setSelectedRelease(rel)}
-                              className={`w-full text-left p-2.5 rounded-[14px] border transition-all flex items-center justify-between ${
+                              className={`w-full text-left p-2.5 rounded-[14px] border transition-colors flex items-center justify-between ${
                                 active
                                   ? 'bg-white/[0.12] border-white/[0.24] text-white'
                                   : 'bg-white/[0.02] border-white/[0.06] text-zinc-300 hover:bg-white/[0.06]'
@@ -4046,24 +4595,20 @@ export default function App() {
                           <p className="text-xs text-[#8A8F98]">No streams found.</p>
                         )}
                       </div>
-                    </div>
+                      </div>
 
-                    {/* Also available on (§5): every provider where a match
-                        was found. Tapping one switches playback to it. Only
-                        rendered when something was found — never empty. */}
+                    {/* Other sources (§5): every provider where a match was
+                        found. One row per source — tap to switch playback.
+                        Only rendered when something was found. */}
                     {(drawerAltLoading || drawerAlternatives.length > 0) && (
-                      <div>
-                        <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2">
-                          Also available on
-                        </p>
+                      <div className="space-y-1.5">
                         {drawerAltLoading && drawerAlternatives.length === 0 ? (
                           <p className="text-xs text-[#8A8F98]">Checking other providers…</p>
                         ) : (
                           <div className="space-y-1.5">
                             {drawerAlternatives.map((cand) => {
-                              const best =
-                                cand.releases.find((r) => !isPreviewRelease(r)) ??
-                                cand.releases[0]
+                              const best = bestRelease(cand.releases)
+                              const candAudios = sourceAudios(cand.releases, cand.details)
                               const isPinned = pinnedProvider === cand.provider
                               return (
                                 <div
@@ -4096,8 +4641,10 @@ export default function App() {
                                         <span className="font-mono text-xs font-semibold text-white">
                                           {providerLabel(cand.provider)}
                                         </span>
-                                        <span className="text-[11px] text-[#8A8F98]">
+                                        <span className="text-[11px] text-[#8A8F98] truncate">
                                           {best?.quality ?? 'Auto'}
+                                          {candAudios.length > 0 &&
+                                            ` · ${candAudios.join(', ')}`}
                                         </span>
                                         {best && (
                                           <span
@@ -4107,18 +4654,9 @@ export default function App() {
                                                 : 'text-emerald-300'
                                             }`}
                                           >
-                                            {isPreviewRelease(best) ? 'Preview' : 'Full'}
+                                            {isPreviewRelease(best) ? 'Preview only' : 'Full'}
                                           </span>
                                         )}
-                                        {best?.language && (
-                                          <span className="text-[11px] text-[#8A8F98] truncate">
-                                            {best.language}
-                                          </span>
-                                        )}
-                                      </span>
-                                      <span className="block font-mono text-[10px] text-[#8A8F98] mt-0.5 truncate">
-                                        {cand.details.title}
-                                        {cand.details.year ? ` (${cand.details.year})` : ''}
                                       </span>
                                     </span>
                                     <ChevronRight className="w-3.5 h-3.5 text-[#8A8F98] shrink-0" />
@@ -4138,6 +4676,7 @@ export default function App() {
                         )}
                       </div>
                     )}
+                    </div>
 
                     <div>
                       <p className="font-mono text-[10px] uppercase tracking-wider text-[#8A8F98] mb-2 flex items-center gap-1.5">
@@ -4199,9 +4738,9 @@ export default function App() {
             onClick={() => setCmdOpen(false)}
           >
             <motion.div
-              initial={{ opacity: 0, y: -14, scale: 0.96, filter: 'blur(8px)' }}
-              animate={{ opacity: 1, y: 0, scale: 1, filter: 'blur(0px)' }}
-              exit={{ opacity: 0, y: -10, scale: 0.97, filter: 'blur(6px)' }}
+              initial={{ opacity: 0, y: -14, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -10, scale: 0.97 }}
               transition={SPRING_SNAPPY}
               className="w-full max-w-xl"
               onClick={(e) => e.stopPropagation()}
@@ -4240,6 +4779,8 @@ export default function App() {
                           <img
                             src={item.poster_url}
                             alt=""
+                            loading="lazy"
+                            decoding="async"
                             className="w-7 h-10 rounded-md object-cover shrink-0"
                           />
                         ) : null}
@@ -4333,6 +4874,7 @@ export default function App() {
                   onClick={() => {
                     setMagnetNoApp(false)
                     setPage('settings')
+                    setSettingsView('debrid')
                   }}
                   className="h-10 rounded-full border border-white/[0.12] text-xs text-white"
                 >
