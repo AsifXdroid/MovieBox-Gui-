@@ -361,6 +361,10 @@ export interface PlayerState {
   next_requested: boolean
   prev_requested: boolean
   ended: boolean
+  /** Android player closed (backed out / next / prev). Desktop: false. */
+  closed: boolean
+  /** "Up next" countdown running — keep polling for next_requested. */
+  auto_next_pending: boolean
 }
 
 export async function getPlayerState(): Promise<PlayerState> {
@@ -408,6 +412,7 @@ export async function playMedia(req: {
   auto_next?: boolean
   captions_enabled?: boolean
   caption_theme?: string
+  caption_size?: number
   brightness?: number
   volume?: number
   speed?: number
@@ -661,6 +666,8 @@ export interface TorrentStreamStatus {
   downloaded_bytes: number
   download_speed_bps: number
   upload_speed_bps: number
+  peers_connected: number
+  peers_seen: number
   /** "initializing" | "live" | "paused" | "error" | "idle" */
   state: string
 }
