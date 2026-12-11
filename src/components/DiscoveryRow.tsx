@@ -34,7 +34,7 @@ export function DiscoveryRow({ title, items, onOpen, onSeeAll }: DiscoveryRowPro
         </button>
       </div>
 
-      <div className="flex gap-3 overflow-x-auto pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <div className="scroll-row flex gap-3 overflow-x-auto pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {items.map((item, idx) => (
           <motion.button
             key={`${item.id.provider}-${item.id.value}`}
@@ -44,7 +44,7 @@ export function DiscoveryRow({ title, items, onOpen, onSeeAll }: DiscoveryRowPro
             whileHover={{ y: -5, scale: 1.02 }}
             whileTap={{ scale: 0.98 }}
             onClick={() => onOpen(item)}
-            className="group w-32 sm:w-36 shrink-0 text-left"
+            className="group row-card w-32 sm:w-36 shrink-0 text-left"
           >
             <div className="poster-specular-frame relative aspect-[2/3] rounded-[18px] overflow-hidden shadow-2xl">
               <PosterArt
@@ -54,7 +54,7 @@ export function DiscoveryRow({ title, items, onOpen, onSeeAll }: DiscoveryRowPro
                 posterUrl={item.poster_url}
               />
 
-              <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-all duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl pointer-events-none">
+              <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-[transform,opacity] duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl pointer-events-none">
                 <Play className="w-4 h-4 fill-current ml-0.5" />
               </div>
             </div>

@@ -75,7 +75,8 @@
     0 6px 20px -4px rgba(0, 0, 0, 0.45),
     inset 0 1px 1px 0 rgba(255, 255, 255, 0.26),
     inset 0 -1px 2px 0 rgba(0, 0, 0, 0.45);
-  transform: translateZ(0);
+  /* Track 2: no blanket translateZ(0) — one GPU layer per glass surface
+     is pure memory cost when nothing is animating. */
 }
 
 /* Directional specular bezel border (1px stroke only via mask-composite) */
@@ -111,24 +112,28 @@
   z-index: 1;
 }
 
-/* Floating Pill & Quick-Button Specular Glass */
+/* Floating Pill & Quick-Button Specular Glass.
+ * Track 2: NO backdrop-filter here — the pill floats over scrolling
+ * content, so a live blur would be re-rasterized every frame while the
+ * page scrolls underneath. Semi-opaque solid base instead (the
+ * background-color below); the gradients on top keep the sheen. The
+ * background-color is declared after the `background` shorthand on
+ * purpose — the shorthand resets background-color to transparent. */
 .liquid-glass-pill {
   position: relative;
   background:
-    radial-gradient(circle at 20% 0%, rgba(255, 255, 255, 0.1), transparent 60%),
+    radial-gradient(circle at 20% 0%, rgba(255, 255, 255, 0.12), transparent 60%),
     linear-gradient(
       150deg,
-      rgba(255, 255, 255, 0.09) 0%,
-      rgba(255, 255, 255, 0.025) 60%,
-      rgba(255, 255, 255, 0.045) 100%
+      rgba(255, 255, 255, 0.1) 0%,
+      rgba(255, 255, 255, 0.03) 60%,
+      rgba(255, 255, 255, 0.05) 100%
     );
-  backdrop-filter: blur(10px) saturate(145%);
-  -webkit-backdrop-filter: blur(10px) saturate(145%);
+  background-color: rgba(18, 19, 22, 0.88);
   box-shadow:
     0 14px 36px -8px rgba(0, 0, 0, 0.68),
     inset 0 1px 0 0 rgba(255, 255, 255, 0.28),
     inset 0 -1px 1px 0 rgba(0, 0, 0, 0.35);
-  transform: translateZ(0);
   transition:
     background 0.25s ease,
     box-shadow 0.25s ease;
@@ -162,10 +167,13 @@
   z-index: 4;
 }
 
-/* Poster Card Specular Rim Border */
+/* Poster Card Specular Rim Border.
+ * Track 2: no blanket translateZ(0) — this class is on EVERY poster card,
+ * so it used to force one GPU compositor layer per card (the OOM trap in
+ * the scroll-jank research). Layers belong only on the element actively
+ * animating. */
 .poster-specular-frame {
   position: relative;
-  transform: translateZ(0);
 }
 
 .poster-specular-frame::before {
@@ -246,4 +254,27 @@
     transparent 80%
   );
   animation: posterShimmer 1.6s ease-in-out infinite;
+}
+
+/* Track 2 — smooth scrolling helpers ------------------------------------ */
+
+/* Scroll containers (rows, lists): keep overscroll chained inside the
+   list instead of rubber-banding the whole page. */
+.scroll-row {
+  overscroll-behavior: contain;
+}
+
+/* Poster/grid cards in scrolling rows: skip layout + paint while the card
+   is off-screen. The intrinsic-size estimate avoids scrollbar jumps; the
+   `auto` keyword lets the browser reuse the real measured size once seen.
+   This is the content-visibility step for long lists — no virtualization
+   dependency added, because no list here is long enough to need it (rows
+   are capped/paginated upstream; revisit TanStack Virtual only if a list
+   grows past a few hundred rows).
+   Deliberately NOT will-change / translateZ(0): one GPU layer per card is
+   the OOM trap from the scroll-jank research — layers are only for the
+   element actively animating. */
+.row-card {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 250px;
 }

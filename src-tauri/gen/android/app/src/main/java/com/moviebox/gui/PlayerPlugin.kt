@@ -1,10 +1,13 @@
 package com.moviebox.gui
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import android.view.Display
+import android.view.Surface
 import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -50,6 +53,11 @@ class OpenMagnetArgs {
 @InvokeArg
 class OpenUrlArgs {
   var url: String = ""
+}
+
+@InvokeArg
+class SetRefreshRateArgs {
+  var mode: String = "auto"
 }
 
 @TauriPlugin
@@ -292,5 +300,174 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     } catch (e: Exception) {
       invoke.reject("Failed to open link: ${e.message}")
     }
+  }
+
+  // --- Smooth scrolling: display refresh rate (Track 2) -----------------
+  // A WebView renders at whatever rate the window asks for — there is no
+  // manifest/WebView flag that unlocks 90/120Hz on its own. So this plugin
+  // requests the rate at the window level and the Chromium WebView follows:
+  //   API 30+: window.setFrameRate(rate, ...) — the preferred modern API.
+  //   API 24-29 (fallback): WindowManager.LayoutParams
+  //     .preferredDisplayModeId = the highest-refresh Display.Mode at the
+  //     current resolution (from Display.getSupportedModes()).
+  // The system may still override (battery saver, thermal throttling, OEM
+  // policy, or a user-forced 60Hz) — "max" is a request, never a guarantee.
+  // Nothing here forces a constant 120Hz: "auto" (the default) clears the
+  // preference and lets the OS/LTPO panel decide, which is also the
+  // battery-friendly choice.
+  // The chosen mode is persisted in SharedPreferences and re-applied from
+  // MainActivity.onResume / onWindowFocusChanged, because the OS and
+  // Chromium reset the window preference when the window loses focus.
+  companion object {
+    private const val REFRESH_PREFS = "moviebox_refresh_rate"
+    private const val REFRESH_MODE_KEY = "mode"
+    const val REFRESH_MODE_AUTO = "auto"
+    const val REFRESH_MODE_60 = "60"
+    const val REFRESH_MODE_MAX = "max"
+
+    fun savedRefreshRateMode(activity: Activity): String {
+      return activity.getSharedPreferences(REFRESH_PREFS, Context.MODE_PRIVATE)
+        .getString(REFRESH_MODE_KEY, REFRESH_MODE_AUTO) ?: REFRESH_MODE_AUTO
+    }
+
+    fun applySavedRefreshRate(activity: Activity) {
+      applyRefreshRateMode(activity, savedRefreshRateMode(activity))
+    }
+
+    fun maxSupportedRefreshRate(activity: Activity): Float {
+      val display = activityDisplay(activity) ?: return 60f
+      var max = 0f
+      for (mode in display.supportedModes) {
+        if (mode.refreshRate > max) max = mode.refreshRate
+      }
+      return if (max > 0f) max else display.refreshRate
+    }
+
+    fun currentRefreshRate(activity: Activity): Float {
+      return activityDisplay(activity)?.refreshRate ?: 60f
+    }
+
+    fun supportedRefreshRates(activity: Activity): List<Float> {
+      val display = activityDisplay(activity) ?: return listOf(60f)
+      return display.supportedModes.map { it.refreshRate }.distinct().sorted()
+    }
+
+    private fun activityDisplay(activity: Activity): Display? {
+      return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        activity.display
+      } else {
+        @Suppress("DEPRECATION")
+        activity.windowManager.defaultDisplay
+      }
+    }
+
+    /** Display.Mode id with the target refresh rate at the current
+     *  resolution — a mode with a different width/height is ignored by the
+     *  system. Null when no such mode exists. */
+    private fun modeIdForRate(activity: Activity, targetRate: Float): Int? {
+      val display = activityDisplay(activity) ?: return null
+      val current = display.mode
+      val best = display.supportedModes
+        .filter {
+          it.physicalWidth == current.physicalWidth &&
+            it.physicalHeight == current.physicalHeight
+        }
+        .filter { kotlin.math.abs(it.refreshRate - targetRate) < 0.5f }
+        .maxByOrNull { it.refreshRate }
+        ?: return null
+      return best.modeId
+    }
+
+    fun applyRefreshRateMode(activity: Activity, mode: String) {
+      if (android.os.Looper.myLooper() != android.os.Looper.getMainLooper()) {
+        activity.runOnUiThread { applyRefreshRateMode(activity, mode) }
+        return
+      }
+      try {
+        val window = activity.window ?: return
+        when (mode) {
+          REFRESH_MODE_60 -> applyRate(window, activity, 60f)
+          REFRESH_MODE_MAX -> applyRate(window, activity, maxSupportedRefreshRate(activity))
+          else -> clearRatePreference(window)
+        }
+      } catch (_: Exception) {
+        // A failed refresh-rate request must never break playback or
+        // startup; the display simply stays at whatever the system chose.
+      }
+    }
+
+    private fun applyRate(window: android.view.Window, activity: Activity, rate: Float) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        // FIXED_SOURCE: the app is actively producing frames (scrolling UI).
+        // ONLY_IF_SEAMLESS: never flicker the screen for a mode switch.
+        window.setFrameRate(
+          rate,
+          Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+          Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+        )
+      } else {
+        val modeId = modeIdForRate(activity, rate) ?: return
+        val attrs = window.attributes
+        attrs.preferredDisplayModeId = modeId
+        window.attributes = attrs
+      }
+    }
+
+    private fun clearRatePreference(window: android.view.Window) {
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        // 0 = no frame-rate preference; the system / LTPO panel decides.
+        window.setFrameRate(
+          0f,
+          Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+          Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+        )
+      }
+      val attrs = window.attributes
+      attrs.preferredDisplayModeId = 0
+      window.attributes = attrs
+    }
+  }
+
+  @Command
+  fun getMaxRefreshRate(invoke: Invoke) {
+    val ret = JSObject()
+    ret.put("maxRefreshRate", maxSupportedRefreshRate(activity).toDouble())
+    ret.put("currentRefreshRate", currentRefreshRate(activity).toDouble())
+    ret.put(
+      "supportedRates",
+      org.json.JSONArray(supportedRefreshRates(activity).map { it.toDouble() }),
+    )
+    invoke.resolve(ret)
+  }
+
+  @Command
+  fun getRefreshRateMode(invoke: Invoke) {
+    val ret = JSObject()
+    ret.put("mode", savedRefreshRateMode(activity))
+    invoke.resolve(ret)
+  }
+
+  @Command
+  fun setRefreshRate(invoke: Invoke) {
+    val args = invoke.parseArgs(SetRefreshRateArgs::class.java)
+    val mode = args.mode.trim().lowercase()
+    if (mode != REFRESH_MODE_AUTO && mode != REFRESH_MODE_60 && mode != REFRESH_MODE_MAX) {
+      invoke.reject("Unknown refresh-rate mode: $mode (expected auto, 60 or max)")
+      return
+    }
+    activity.getSharedPreferences(REFRESH_PREFS, Context.MODE_PRIVATE)
+      .edit().putString(REFRESH_MODE_KEY, mode).apply()
+    applyRefreshRateMode(activity, mode)
+    val ret = JSObject()
+    ret.put("mode", mode)
+    ret.put(
+      "appliedRate",
+      when (mode) {
+        REFRESH_MODE_60 -> 60.0
+        REFRESH_MODE_MAX -> maxSupportedRefreshRate(activity).toDouble()
+        else -> currentRefreshRate(activity).toDouble()
+      },
+    )
+    invoke.resolve(ret)
   }
 }

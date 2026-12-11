@@ -93,6 +93,7 @@ export function PosterArt({
           src={posterUrl!}
           alt={title}
           loading="lazy"
+          decoding="async"
           referrerPolicy="no-referrer"
           onLoad={() => setLoaded(true)}
           onError={() => setImgError(true)}

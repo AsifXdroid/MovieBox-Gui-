@@ -39,7 +39,7 @@ export function ContinueWatchingRow({ items, onOpen, onSeeAll }: ContinueWatchin
         </button>
       </div>
 
-      <div className="flex gap-3 overflow-x-auto pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <div className="scroll-row flex gap-3 overflow-x-auto pb-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         {items.map((item, idx) => {
           const remaining = formatRemaining(item)
           return (
@@ -51,7 +51,7 @@ export function ContinueWatchingRow({ items, onOpen, onSeeAll }: ContinueWatchin
               whileHover={{ y: -5, scale: 1.02 }}
               whileTap={{ scale: 0.98 }}
               onClick={() => onOpen(item)}
-              className="group w-32 sm:w-36 shrink-0 text-left"
+              className="group row-card w-32 sm:w-36 shrink-0 text-left"
             >
               <div className="poster-specular-frame relative aspect-[2/3] rounded-[18px] overflow-hidden shadow-2xl">
                 <PosterArt
@@ -61,14 +61,17 @@ export function ContinueWatchingRow({ items, onOpen, onSeeAll }: ContinueWatchin
                   posterUrl={item.cover_url}
                 />
 
+                {/* Track 2: no backdrop-blur on a scrolling card — a
+                    semi-opaque solid badge instead; blur here would be
+                    re-rasterized every frame while the row scrolls. */}
                 {item.stype === 2 && item.season > 0 && (
-                  <span className="absolute top-2.5 left-2.5 font-mono text-[10px] px-2 py-0.5 rounded-full bg-black/50 backdrop-blur-md text-zinc-200 border border-white/[0.1] pointer-events-none">
+                  <span className="absolute top-2.5 left-2.5 font-mono text-[10px] px-2 py-0.5 rounded-full bg-black/70 text-zinc-200 border border-white/[0.1] pointer-events-none">
                     S{String(item.season).padStart(2, '0')}E
                     {String(item.episode).padStart(2, '0')}
                   </span>
                 )}
 
-                <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-all duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl pointer-events-none">
+                <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-[transform,opacity] duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl pointer-events-none">
                   <Play className="w-4 h-4 fill-current ml-0.5" />
                 </div>
 
