@@ -7,7 +7,6 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.view.Display
-import android.view.Surface
 import androidx.core.content.FileProvider
 import app.tauri.annotation.Command
 import app.tauri.annotation.InvokeArg
@@ -305,11 +304,12 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
   // --- Smooth scrolling: display refresh rate (Track 2) -----------------
   // A WebView renders at whatever rate the window asks for — there is no
   // manifest/WebView flag that unlocks 90/120Hz on its own. So this plugin
-  // requests the rate at the window level and the Chromium WebView follows:
-  //   API 30+: window.setFrameRate(rate, ...) — the preferred modern API.
-  //   API 24-29 (fallback): WindowManager.LayoutParams
-  //     .preferredDisplayModeId = the highest-refresh Display.Mode at the
-  //     current resolution (from Display.getSupportedModes()).
+  // requests the rate at the window level and the Chromium WebView follows,
+  // via WindowManager.LayoutParams.preferredDisplayModeId — the
+  // highest-refresh Display.Mode at the current resolution (from
+  // Display.getSupportedModes()). NOTE: Window has no setFrameRate() (that
+  // API lives on Surface, which a window does not expose), so do not call
+  // window.setFrameRate — it does not compile (broke preview build #9).
   // The system may still override (battery saver, thermal throttling, OEM
   // policy, or a user-forced 60Hz) — "max" is a request, never a guarantee.
   // Nothing here forces a constant 120Hz: "auto" (the default) clears the
@@ -397,31 +397,18 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun applyRate(window: android.view.Window, activity: Activity, rate: Float) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        // FIXED_SOURCE: the app is actively producing frames (scrolling UI).
-        // ONLY_IF_SEAMLESS: never flicker the screen for a mode switch.
-        window.setFrameRate(
-          rate,
-          Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
-          Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
-        )
-      } else {
-        val modeId = modeIdForRate(activity, rate) ?: return
-        val attrs = window.attributes
-        attrs.preferredDisplayModeId = modeId
-        window.attributes = attrs
-      }
+      // Window has no setFrameRate() — that API lives on Surface, which a
+      // window does not expose. preferredDisplayModeId (API 23+) is the
+      // window-level way to request a display mode, and it works on every
+      // API level this app supports (minSdk 24).
+      val modeId = modeIdForRate(activity, rate) ?: return
+      val attrs = window.attributes
+      attrs.preferredDisplayModeId = modeId
+      window.attributes = attrs
     }
 
     private fun clearRatePreference(window: android.view.Window) {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        // 0 = no frame-rate preference; the system / LTPO panel decides.
-        window.setFrameRate(
-          0f,
-          Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
-          Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
-        )
-      }
+      // 0 = no mode preference; the system / LTPO panel decides.
       val attrs = window.attributes
       attrs.preferredDisplayModeId = 0
       window.attributes = attrs
