@@ -147,7 +147,7 @@ pub fn save_update_settings(auto_update: bool) -> Result<UpdateSettings, String>
     })
 }
 
-fn github_client() -> Result<reqwest::Client, String> {
+pub(crate) fn github_client() -> Result<reqwest::Client, String> {
     moviebox_tui::net::http_client_builder_base()
         .user_agent("MovieBox-GUI")
         .timeout(std::time::Duration::from_secs(30))

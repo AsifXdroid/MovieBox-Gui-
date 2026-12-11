@@ -1,4 +1,5 @@
 mod app_update;
+mod preview_channel;
 mod stream_proxy;
 mod torrent_stream;
 
@@ -2280,6 +2281,32 @@ fn save_player_prefs(prefs: PlayerPrefs) -> Result<(), String> {
     Ok(())
 }
 
+/// Wi-Fi-only gate for in-app torrent streaming (the backend cannot see
+/// the network type — only Kotlin can). Android asks the PlayerPlugin;
+/// desktop has no metered-mobile concept here, so it is always Wi-Fi.
+/// Returns Result (every async Tauri command must — see AGENTS.md).
+#[tauri::command]
+async fn is_wifi_connected(app: tauri::AppHandle) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+        let res: Result<serde_json::Value, _> =
+            handle.0.run_mobile_plugin("isWifiConnected", ());
+        match res {
+            Ok(v) => Ok(v
+                .get("wifi")
+                .and_then(|x: &serde_json::Value| x.as_bool())
+                .unwrap_or(false)),
+            Err(e) => Err(format!("Could not check Wi-Fi: {e}")),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok(true)
+    }
+}
+
 #[derive(Serialize)]
 pub struct PlayerState {
     pub position_seconds: u64,
@@ -2467,6 +2494,12 @@ pub fn run() {
             torrent_stream::start_torrent_stream,
             torrent_stream::stop_torrent_stream,
             torrent_stream::get_torrent_stream_status,
+            preview_channel::get_preview_token,
+            preview_channel::save_preview_token,
+            preview_channel::clear_preview_token,
+            preview_channel::check_preview_build,
+            preview_channel::download_preview_build,
+            is_wifi_connected,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
