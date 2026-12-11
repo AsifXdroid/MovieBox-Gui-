@@ -519,9 +519,12 @@ export async function removeHistoryItem(
   season: number,
   episode: number,
 ): Promise<void> {
+  // Tauri v2 command args are camelCase on the JS side by default —
+  // `subject_id` here made every delete reject (missing `subjectId`),
+  // so the entry came straight back. Keep this camelCase.
   return invoke<void>('remove_history_item', {
     provider,
-    subject_id: subjectId,
+    subjectId,
     season,
     episode,
   })
