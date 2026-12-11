@@ -626,9 +626,9 @@ pub async fn stop_torrent_stream(state: State<'_, AppState>) -> Result<(), Strin
 #[tauri::command]
 pub async fn get_torrent_stream_status(
     state: State<'_, AppState>,
-) -> TorrentStreamStatus {
+) -> Result<TorrentStreamStatus, String> {
     let guard = state.torrent_stream.lock().await;
-    match guard.as_ref() {
+    Ok(match guard.as_ref() {
         Some(sess) => sess.status(),
         None => TorrentStreamStatus {
             active: false,
@@ -639,7 +639,7 @@ pub async fn get_torrent_stream_status(
             upload_speed_bps: 0,
             state: "idle".to_string(),
         },
-    }
+    })
 }
 
 #[cfg(test)]
