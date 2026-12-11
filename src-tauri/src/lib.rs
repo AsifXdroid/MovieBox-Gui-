@@ -1,5 +1,6 @@
 mod app_update;
 mod stream_proxy;
+mod torrent_stream;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -96,6 +97,8 @@ pub struct AppState {
     pub downloads: Arc<Mutex<Vec<UiDownloadItem>>>,
     pub download_controls: Arc<Mutex<HashMap<String, DownloadControl>>>,
     pub proxy: Arc<Mutex<Option<LocalStreamProxy>>>,
+    /// Active in-app stream (Spike A, librqbit) — at most one at a time.
+    pub torrent_stream: Arc<Mutex<Option<torrent_stream::TorrentStreamSession>>>,
     #[cfg(not(target_os = "android"))]
     pub desktop_player: Arc<std::sync::Mutex<Option<DesktopPlaybackState>>>,
 }
@@ -2375,6 +2378,7 @@ pub fn run() {
         downloads: Arc::new(Mutex::new(Vec::new())),
         download_controls: Arc::new(Mutex::new(HashMap::new())),
         proxy: Arc::new(Mutex::new(None)),
+        torrent_stream: Arc::new(Mutex::new(None)),
         #[cfg(not(target_os = "android"))]
         desktop_player: Arc::new(std::sync::Mutex::new(None)),
     };
@@ -2460,6 +2464,9 @@ pub fn run() {
             app_update::open_install_settings,
             app_update::get_update_settings,
             app_update::save_update_settings,
+            torrent_stream::start_torrent_stream,
+            torrent_stream::stop_torrent_stream,
+            torrent_stream::get_torrent_stream_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

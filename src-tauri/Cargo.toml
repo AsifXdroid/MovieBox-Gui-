@@ -21,3 +21,11 @@ futures = "0.3"
 url = "2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
 moviebox-tui = { path = "../moviebox-core" }
+# Spike A (in-app streaming, librqbit 9.1.0, Apache-2.0 — see
+# src-tauri/src/torrent_stream.rs for the licence note).
+# rust-tls (not default-tls): pure-Rust TLS, no OpenSSL on Android.
+# disable-upload: no seeding by default (compile-time feature).
+# http-api NOT enabled: we serve librqbit's FileStream through our own
+# tiny Range-capable 127.0.0.1 server (mirrors stream_proxy.rs) instead
+# of rqbit's axum server — fewer deps, ephemeral port, tokenised URL.
+librqbit = { version = "=9.1.0", default-features = false, features = ["rust-tls", "disable-upload"] }
