@@ -71,7 +71,9 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.92.0'
-          targets: aarch64-linux-android, armv7-linux-androideabi, x86_64-linux-android
+          # arm64 only: dropping armv7/x86_64 copies shrinks the APK a lot;
+          # every phone that matters for this app is arm64.
+          targets: aarch64-linux-android
 
       - name: Setup Android NDK
         id: setup-ndk
@@ -120,10 +122,12 @@ jobs:
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
           export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          # --target aarch64: build ONLY the arm64 native library (no
+          # armv7/x86 copies in the APK). --apk: skip the AAB we never use.
           if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            npm run tauri android build
+            npm run tauri android build -- --target aarch64 --apk
           else
-            npm run tauri android build -- --debug
+            npm run tauri android build -- --target aarch64 --apk --debug
           fi
 
       - name: Locate built APK
