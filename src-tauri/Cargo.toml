@@ -38,3 +38,11 @@ zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate
 # but CI pins Rust 1.92.0 — a fresh resolution would fail the CI build.
 # Keep the 1.1.0 pin from the torrent spike (411c017).
 leaky-bucket = "=1.1.0"
+
+# Size: LTO + one codegen unit + stripped symbols shrink the native
+# library a lot. (panic stays unwind — abort would take the whole app
+# down on any Rust panic.)
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
