@@ -1,6 +1,78 @@
-import { Download, ExternalLink, Loader2, RefreshCw } from 'lucide-react'
+import { useId } from 'react'
+import { Download, ExternalLink, RefreshCw } from 'lucide-react'
 import { AppUpdateInfo, formatBytes } from '../api/moviebox'
 import { LiquidGlass } from './LiquidGlass'
+
+// Mini version of App.tsx's PopcornLoading artwork (duplicated small
+// here to avoid a circular import — App.tsx imports this card).
+// Same red/white bucket, cream kernels popping out, CSS animation
+// from index.css (.popcorn-kernel / .popcorn-bucket).
+function MiniPopcorn() {
+  const clipId = useId().replace(/:/g, '')
+  const kernel = (cx: number, cy: number, r: number, key?: string) => (
+    <g key={key}>
+      <circle cx={cx} cy={cy + r * 0.28} r={r * 0.92} fill="#F7DFA7" />
+      <circle cx={cx - r * 0.42} cy={cy - r * 0.18} r={r * 0.66} fill="#FFF6DE" />
+      <circle cx={cx + r * 0.42} cy={cy - r * 0.18} r={r * 0.66} fill="#FFF6DE" />
+      <circle cx={cx} cy={cy - r * 0.48} r={r * 0.72} fill="#FFF6DE" />
+      <circle cx={cx} cy={cy + r * 0.1} r={r * 0.4} fill="#FFB52E" />
+    </g>
+  )
+  return (
+    <svg
+      width={24}
+      height={24}
+      viewBox="0 0 104 104"
+      aria-hidden="true"
+      className="block shrink-0 -my-1"
+    >
+      <defs>
+        <clipPath id={clipId}>
+          <path d="M20 46 L84 46 L76 96 L28 96 Z" />
+        </clipPath>
+      </defs>
+      {[
+        { cx: 40, dx: '-16px', delay: '0s' },
+        { cx: 52, dx: '0px', delay: '0.45s' },
+        { cx: 64, dx: '16px', delay: '0.9s' },
+      ].map((k, i) => (
+        <g
+          key={i}
+          className="popcorn-kernel"
+          style={
+            {
+              animationDelay: k.delay,
+              '--dx': k.dx,
+            } as React.CSSProperties
+          }
+        >
+          {kernel(k.cx, 42, 6)}
+        </g>
+      ))}
+      <g className="popcorn-bucket">
+        {kernel(36, 44, 9, 'm0')}
+        {kernel(52, 40, 10.5, 'm1')}
+        {kernel(68, 44, 9, 'm2')}
+        <g clipPath={`url(#${clipId})`}>
+          {[0, 1, 2, 3, 4, 5, 6].map((i) => (
+            <rect
+              key={i}
+              x={20 + i * (64 / 7)}
+              y={46}
+              width={64 / 7 + 1}
+              height={50}
+              fill={i % 2 === 0 ? '#E50914' : '#F5F5F5'}
+            />
+          ))}
+          <rect x={20} y={46} width={12} height={50} fill="#000000" opacity={0.2} />
+          <rect x={72} y={46} width={12} height={50} fill="#000000" opacity={0.2} />
+        </g>
+        <rect x={18.5} y={43.5} width={67} height={5} rx={2.5} fill="#F5F5F5" />
+        <path d="M46 63 L46 79 L60 71 Z" fill="#FFFFFF" />
+      </g>
+    </svg>
+  )
+}
 
 export interface AppUpdateCardProps {
   /** Current app version, e.g. "0.1.0" (from get_settings / update info). */
@@ -104,7 +176,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
             className="h-8 px-3.5 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-1.5 shrink-0 disabled:opacity-60"
           >
             {checking ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <MiniPopcorn />
             ) : (
               <RefreshCw className="w-3.5 h-3.5" />
             )}
@@ -172,7 +244,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                     className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
                   >
                     {downloading ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <MiniPopcorn />
                     ) : (
                       <Download className="w-3.5 h-3.5" />
                     )}
@@ -185,7 +257,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                     className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
                   >
                     {installing ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <MiniPopcorn />
                     ) : (
                       <Download className="w-3.5 h-3.5" />
                     )}
