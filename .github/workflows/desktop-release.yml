@@ -28,8 +28,9 @@ jobs:
             args: ''
           - platform: windows-latest
             args: ''
-          - platform: macos-latest
-            args: '--target aarch64-apple-darwin'
+          # No macOS: release page carries only APK + AppImage + exe.
+          # (macOS was dropped 2026-12-12 — its stage step only copies
+          # AppImage/exe, so the mac job staged nothing and failed the upload.)
 
     runs-on: ${{ matrix.platform }}
     steps:
