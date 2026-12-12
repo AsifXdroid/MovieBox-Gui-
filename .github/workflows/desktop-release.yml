@@ -157,14 +157,10 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/bundles"
+          # Release page carries only AppImage + exe (+ APK from Android job).
           find src-tauri/target -type f \( \
-            -path '*/bundle/appimage/*.AppImage' -o \
-            -path '*/bundle/deb/*.deb' -o \
-            -path '*/bundle/rpm/*.rpm' -o \
-            -path '*/bundle/nsis/*.exe' -o \
-            -path '*/bundle/msi/*.msi' -o \
-            -path '*/bundle/dmg/*.dmg' -o \
-            -path '*/bundle/macos/*.app.tar.gz' \
+            -path '*/bundle/appimage/MovieBox*.AppImage' -o \
+            -path '*/bundle/nsis/*.exe' \
           \) -exec cp -v {} "$RUNNER_TEMP/bundles/" \;
           ls -la "$RUNNER_TEMP/bundles/"
 
