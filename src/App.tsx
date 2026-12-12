@@ -90,7 +90,6 @@ import {
   saveUpdateSettings,
   saveWatchProgress,
   searchMedia,
-  setAddonDebrid,
   setProviderPin,
   startDownload,
   startTorrentStream,
@@ -1174,43 +1173,6 @@ function PickerRow({
   )
 }
 
-// Chunk 3: one-tap Stremio addon presets. Torrentio is free with no key;
-// MediaFusion and Comet need setup / a debrid key — the UI labels them so.
-// Manifest URLs match the backend presets in
-// moviebox-core/src/providers/addons/models.rs.
-const ADDON_PRESETS: { id: string; name: string; needsSetup: boolean; blurb: string }[] = [
-  {
-    id: 'torrentio',
-    name: 'Torrentio',
-    needsSetup: false,
-    blurb: 'Free, no key. Full-length torrent streams.',
-  },
-  {
-    id: 'mediafusion',
-    name: 'MediaFusion',
-    needsSetup: true,
-    blurb: 'Needs setup — no streams until configured.',
-  },
-  {
-    id: 'comet',
-    name: 'Comet',
-    needsSetup: true,
-    blurb: 'Needs setup / debrid — needs a key to serve streams.',
-  },
-]
-
-const DEBRID_PROVIDERS: { id: string; label: string }[] = [
-  { id: 'realdebrid', label: 'RealDebrid' },
-  { id: 'premiumize', label: 'Premiumize' },
-  { id: 'alldebrid', label: 'AllDebrid' },
-  { id: 'debridlink', label: 'DebridLink' },
-  { id: 'easydebrid', label: 'EasyDebrid' },
-  { id: 'offcloud', label: 'Offcloud' },
-  { id: 'torbox', label: 'TorBox' },
-  { id: 'putio', label: 'Put.io' },
-  { id: 'highway', label: 'HighWay' },
-]
-
 // localStorage key for the update version the user dismissed with "Not now".
 // A dismissal only hides that one version: a later check that finds a newer
 // latest_version no longer matches, so the notice comes back on its own.
@@ -1233,7 +1195,6 @@ type SettingsView =
   | 'provider'
   | 'speed'
   | 'quality'
-  | 'debrid'
   | 'addons'
   | 'favorites'
   | 'storage'
@@ -1594,13 +1555,8 @@ export default function App() {
   // Chunk 3: installed Stremio addons (Settings → Stream Addons).
   const [addons, setAddons] = useState<UiAddon[]>([])
   const [addonsLoading, setAddonsLoading] = useState(false)
-  const [debridProvider, setDebridProvider] = useState('realdebrid')
-  // The key is held only in this input while the user types it; it is sent
-  // once to set_addon_debrid and never stored, logged or toasted.
-  const [debridKey, setDebridKey] = useState('')
-  // Track 1: Settings sub-screen state + debrid key-screen validation.
+  // Track 1: Settings sub-screen state.
   const [settingsView, setSettingsView] = useState<SettingsView>('main')
-  const [debridError, setDebridError] = useState<string | null>(null)
   // Downloaded-library totals for the "Storage used" row (loaded when
   // Settings opens; no backend cache command exists, so there is no
   // clear-cache action to wire — see the Storage sub-screen).
@@ -3602,7 +3558,6 @@ export default function App() {
     a.manifest_url.toLowerCase().includes('torrentio'),
   ) ?? null
   const torrentioInstalled = torrentioAddon !== null
-  const debridStatus = torrentioAddon?.debrid_provider ? 'Connected' : 'Not connected'
 
   const handleToggleTorrentio = async () => {
     if (!inTauri) {
@@ -3749,43 +3704,6 @@ export default function App() {
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inTauri])
-
-  const handleInstallPreset = async (presetId: string, presetName: string) => {
-    if (!inTauri) {
-      showToast('Preview mode: install addons in the Tauri app')
-      return
-    }
-    try {
-      setAddons(await installAddonPreset(presetId))
-      showToast(`${presetName} installed`)
-    } catch (e) {
-      showToast(String(e))
-    }
-  }
-
-  const handleSaveDebrid = async (addon: UiAddon) => {
-    if (!inTauri) return
-    try {
-      // The key travels once to the backend, which stores it inside the
-      // manifest URL only. It is never shown, logged or toasted here.
-      setAddons(await setAddonDebrid(addon.manifest_url, debridProvider, debridKey))
-      setDebridKey('')
-      showToast(`Debrid key saved for ${addon.name} — streams will now play in-app`)
-    } catch (e) {
-      showToast(String(e))
-    }
-  }
-
-  const handleClearDebrid = async (addon: UiAddon) => {
-    if (!inTauri) return
-    try {
-      setAddons(await setAddonDebrid(addon.manifest_url, debridProvider, ''))
-      setDebridKey('')
-      showToast(`Debrid key removed for ${addon.name}`)
-    } catch (e) {
-      showToast(String(e))
-    }
-  }
 
   const handleRemoveAddon = async (addon: UiAddon) => {
     if (!inTauri) return
@@ -5027,8 +4945,7 @@ export default function App() {
                           Torrent stream — it plays inside MovieBox. Small files
                           (up to 5 GB) can stream over mobile data; big files
                           need Wi-Fi, and on mobile data they open in a torrent
-                          app instead. With a debrid key for Torrentio in
-                          Settings → Stream Addons it also plays inside MovieBox.
+                          app instead.
                         </p>
                       </div>
                     )}
@@ -6595,16 +6512,6 @@ export default function App() {
                       }
                     />
                     <SettingsRow
-                      label="RealDebrid"
-                      value={debridStatus}
-                      hint="Optional, paid — you don't need it"
-                      chevron
-                      onClick={() => {
-                        setDebridError(null)
-                        setSettingsView('debrid')
-                      }}
-                    />
-                    <SettingsRow
                       label="More addons"
                       value={`${addons.length} installed`}
                       chevron
@@ -6872,99 +6779,6 @@ export default function App() {
                     </>
                   )}
 
-                  {settingsView === 'debrid' && (
-                    <>
-                      <SettingsSubHeader title="RealDebrid" onBack={backFromSettingsView} />
-                      {!torrentioAddon ? (
-                        <>
-                          <SettingsNote>
-                            RealDebrid attaches to Torrentio — install Torrentio first,
-                            then add the key here.
-                          </SettingsNote>
-                          <button
-                            type="button"
-                            onClick={() => void handleInstallPreset('torrentio', 'Torrentio')}
-                            className="h-10 px-5 rounded-full bg-white text-[#08090A] text-xs font-medium self-start"
-                          >
-                            Install Torrentio
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <SettingsSection title="Debrid key">
-                            <SettingsRow label="Status" value={debridStatus} />
-                            {torrentioAddon.debrid_provider && (
-                              <SettingsRow
-                                label="Connected as"
-                                value={
-                                  DEBRID_PROVIDERS.find(
-                                    (p) => p.id === torrentioAddon.debrid_provider,
-                                  )?.label ?? torrentioAddon.debrid_provider
-                                }
-                              />
-                            )}
-                          </SettingsSection>
-                          {torrentioAddon.debrid_provider ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleClearDebrid(torrentioAddon)}
-                              className="h-10 px-5 rounded-full border border-white/[0.12] text-xs text-white self-start"
-                            >
-                              Remove key
-                            </button>
-                          ) : (
-                            <div className="space-y-3 px-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <select
-                                  value={debridProvider}
-                                  onChange={(e) => setDebridProvider(e.target.value)}
-                                  className="h-10 px-3 rounded-full bg-black/30 border border-white/[0.08] text-sm text-white"
-                                >
-                                  {DEBRID_PROVIDERS.map((p) => (
-                                    <option key={p.id} value={p.id}>
-                                      {p.label}
-                                    </option>
-                                  ))}
-                                </select>
-                                <input
-                                  type="password"
-                                  value={debridKey}
-                                  onChange={(e) => setDebridKey(e.target.value)}
-                                  placeholder="Paste your debrid API key"
-                                  autoComplete="off"
-                                  className="h-10 flex-1 min-w-[160px] px-4 rounded-full bg-black/30 border border-white/[0.08] text-sm text-white placeholder:text-[#8A8F98] outline-none"
-                                />
-                              </div>
-                              {debridError && (
-                                <p className="text-xs text-rose-300">{debridError}</p>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (!debridKey.trim()) {
-                                    setDebridError('Paste a key first.')
-                                    return
-                                  }
-                                  setDebridError(null)
-                                  void handleSaveDebrid(torrentioAddon)
-                                }}
-                                className="h-10 px-5 rounded-full bg-white text-[#08090A] text-xs font-medium"
-                              >
-                                Save key
-                              </button>
-                              <SettingsNote>
-                                RealDebrid is a paid service — you don&apos;t need it. The
-                                key is stored on-device only, inside the addon&apos;s
-                                manifest URL. Free, keyless Torrentio keeps working
-                                without it.
-                              </SettingsNote>
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </>
-                  )}
-
                   {settingsView === 'addons' && (
                     <>
                       <SettingsSubHeader title="Stream addons" onBack={backFromSettingsView} />
@@ -7005,38 +6819,6 @@ export default function App() {
                             )}
                           </div>
                         ))}
-                      </SettingsSection>
-                      <SettingsSection title="Add a stream addon">
-                        {ADDON_PRESETS.filter((preset) => preset.id !== 'torrentio').map(
-                          (preset) => {
-                            const installed = addons.some(
-                              (a) =>
-                                a.manifest_url.toLowerCase().includes(preset.id) ||
-                                a.name.toLowerCase().includes(preset.id),
-                            )
-                            return (
-                              <SettingsRow
-                                key={preset.id}
-                                label={preset.name}
-                                hint={preset.blurb}
-                                value={installed ? 'Installed' : undefined}
-                                right={
-                                  !installed ? (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void handleInstallPreset(preset.id, preset.name)
-                                      }
-                                      className="h-8 px-4 rounded-full bg-white text-[#08090A] text-xs font-medium shrink-0"
-                                    >
-                                      Install
-                                    </button>
-                                  ) : undefined
-                                }
-                              />
-                            )
-                          },
-                        )}
                       </SettingsSection>
                     </>
                   )}
@@ -7398,8 +7180,7 @@ export default function App() {
                         <SettingsNote>
                           Torrents play inside MovieBox. Small files (up to 5 GB)
                           can stream over mobile data; big files need Wi-Fi and
-                          open in a torrent app on mobile data instead. A debrid
-                          key also plays them inside MovieBox.
+                          open in a torrent app on mobile data instead.
                         </SettingsNote>
                       </SettingsSection>
                     </>
@@ -8046,8 +7827,7 @@ export default function App() {
               <p className="text-sm font-medium text-white">No torrent app installed</p>
               <p className="text-xs text-[#8A8F98] leading-relaxed">
                 Torrent streams need a torrent app on this phone. LibreTorrent is
-                free with no ads — one tap installs it from Google Play. Or add a
-                debrid key and play inside MovieBox instead.
+                free with no ads — one tap installs it from Google Play.
               </p>
               <div className="flex flex-col gap-2 pt-1">
                 <button
@@ -8064,16 +7844,6 @@ export default function App() {
                   className="h-10 rounded-full bg-white text-[#08090A] text-xs font-medium"
                 >
                   Get LibreTorrent (free)
-                </button>
-                <button
-                  onClick={() => {
-                    setMagnetNoApp(false)
-                    setPage('settings')
-                    setSettingsView('debrid')
-                  }}
-                  className="h-10 rounded-full border border-white/[0.12] text-xs text-white"
-                >
-                  Add a debrid key instead
                 </button>
                 <button
                   onClick={() => setMagnetNoApp(false)}
