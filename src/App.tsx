@@ -6892,7 +6892,7 @@ export default function App() {
                               Create one at github.com → Settings → Developer
                               settings → Personal access tokens → Fine-grained
                               tokens. Pick only this repo
-                              (AsifXdroid/MovieBox-Gui-) and allow Actions:
+                              (AsifXdroid/Playora-App) and allow Actions:
                               Read. The token stays on this phone only — it is
                               never shared or sent anywhere except GitHub.
                             </SettingsNote>
@@ -7130,13 +7130,13 @@ export default function App() {
                           label="Open source"
                           value="GitHub"
                           chevron
-                          onClick={() => void openLink('https://github.com/AsifXdroid/MovieBox-Gui-')}
+                          onClick={() => void openLink('https://github.com/AsifXdroid/Playora-App')}
                         />
                         <SettingsRow
                           label="Help & feedback"
                           chevron
                           onClick={() =>
-                            void openLink('https://github.com/AsifXdroid/MovieBox-Gui-/issues')
+                            void openLink('https://github.com/AsifXdroid/Playora-App/issues')
                           }
                         />
                         <SettingsRow
