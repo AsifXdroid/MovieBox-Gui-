@@ -287,3 +287,41 @@
   content-visibility: auto;
   contain-intrinsic-size: auto 250px;
 }
+
+/* Popcorn loading animation (torrent countdown plate; mirrors the
+   Android player's popcorn loading screen). Kernels arc out of the
+   bucket on staggered phases; --dx sets each kernel's drift. */
+@keyframes popcornPop {
+  0% {
+    transform: translate(0, 0) scale(0.6);
+    opacity: 0;
+  }
+  15% {
+    opacity: 1;
+  }
+  55% {
+    transform: translate(calc(var(--dx, 0px) * 0.6), -34px) scale(1);
+    opacity: 1;
+  }
+  100% {
+    transform: translate(var(--dx, 0px), -6px) scale(0.85);
+    opacity: 0;
+  }
+}
+.popcorn-kernel {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: popcornPop 1.8s ease-out infinite;
+}
+@keyframes popcornBob {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-2px);
+  }
+}
+.popcorn-bucket {
+  animation: popcornBob 1.8s ease-in-out infinite;
+}
