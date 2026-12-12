@@ -21,10 +21,12 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
@@ -37,6 +39,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -50,6 +53,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -70,6 +74,9 @@ class PlayerActivity : AppCompatActivity() {
     const val EXTRA_PREV_EPISODE = "extra_prev_episode"
     const val EXTRA_AUTO_NEXT = "extra_auto_next"
     const val EXTRA_CAPTION_THEME = "extra_caption_theme"
+    const val EXTRA_CAPTIONS_ENABLED = "extra_captions_enabled"
+    const val EXTRA_CAPTION_SIZE = "extra_caption_size"
+    const val EXTRA_SPEED = "extra_speed"
     const val EXTRA_BRIGHTNESS = "extra_brightness"
     const val EXTRA_VOLUME = "extra_volume"
     const val EXTRA_QUALITY = "extra_quality"
@@ -77,15 +84,32 @@ class PlayerActivity : AppCompatActivity() {
 
     // Shared state polled by the frontend via PlayerPlugin.getPlayerState.
     @Volatile var lastPositionSeconds: Long = 0
+    // Real media length from ExoPlayer (0 = unknown yet). The frontend
+    // saves this with progress; without it Continue Watching can never
+    // fill, because the shelf needs a known duration.
+    @Volatile var lastDurationSeconds: Long = 0
     @Volatile var nextRequested: Boolean = false
     @Volatile var prevRequested: Boolean = false
     @Volatile var ended: Boolean = false
+    // True once the player activity is destroyed (user backed out, or
+    // next/prev was requested). Without this the frontend could not tell
+    // "player closed" from "still playing" — a torrent kept downloading
+    // after backing out, and polling ran forever.
+    @Volatile var closed: Boolean = false
+    // True while the "Up next in 10s" countdown is running. The frontend
+    // must keep polling through it: treating `ended` as terminal stopped
+    // polling before the countdown fired nextRequested, so auto-next
+    // never started the next episode.
+    @Volatile var autoNextPending: Boolean = false
 
     fun resetState() {
       lastPositionSeconds = 0
+      lastDurationSeconds = 0
       nextRequested = false
       prevRequested = false
       ended = false
+      closed = false
+      autoNextPending = false
     }
 
     private const val STATE_POSITION = "state_position"
@@ -106,7 +130,7 @@ class PlayerActivity : AppCompatActivity() {
 
   // MX Player-style vertical gesture HUD + double-tap seek HUD
   private lateinit var gestureHud: LinearLayout
-  private lateinit var gestureIcon: TextView
+  private lateinit var gestureIcon: ImageView
   private lateinit var gestureFillView: View
   private lateinit var gestureTrackLayout: FrameLayout
   private lateinit var gesturePctText: TextView
@@ -124,6 +148,9 @@ class PlayerActivity : AppCompatActivity() {
   private var savedPosition: Long = 0L
   private var savedPlayWhenReady: Boolean = true
   private var retriedWithProxy: Boolean = false
+  // One plain-words notice per playback when the file HAS audio but no
+  // decoder can play it (silent video otherwise looks like a bug).
+  private var audioNoticeShown: Boolean = false
   private var trackSelector: DefaultTrackSelector? = null
 
   private val speeds = floatArrayOf(0.75f, 1.0f, 1.25f, 1.5f, 2.0f)
@@ -138,6 +165,7 @@ class PlayerActivity : AppCompatActivity() {
   private var aspectIndex = 0
 
   private var captionsEnabled = true
+  private var captionSizePct = 100
   private var captionTheme = "default"
   private var qualityPref = "auto"
   private val qualities = arrayOf("auto", "1080p", "720p", "480p", "360p")
@@ -156,6 +184,8 @@ class PlayerActivity : AppCompatActivity() {
   )
   private val releaseQualities = mutableListOf<QualityOption>()
   private var qualityRow: LinearLayout? = null
+  private var audioRow: LinearLayout? = null
+  private var lastTracks: Tracks? = null
   private var detectedTrackHeights: List<Int> = emptyList()
 
   private var nextSeason: Int = -1
@@ -305,7 +335,7 @@ class PlayerActivity : AppCompatActivity() {
     // cleanly so there is zero overlap between the scrubber, timestamps, and episodeBar.
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_progress)?.let { progress ->
       (progress.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-        lp.bottomMargin = dp(86)
+        lp.bottomMargin = dp(112)
         lp.leftMargin = dp(20)
         lp.rightMargin = dp(20)
         progress.layoutParams = lp
@@ -313,7 +343,7 @@ class PlayerActivity : AppCompatActivity() {
     }
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_bottom_bar)?.let { bar ->
       (bar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-        lp.bottomMargin = dp(48)
+        lp.bottomMargin = dp(64)
         lp.leftMargin = dp(18)
         lp.rightMargin = dp(18)
         bar.layoutParams = lp
@@ -402,18 +432,19 @@ class PlayerActivity : AppCompatActivity() {
       setPadding(dp(14), dp(14), dp(14), dp(14))
       background = glassSurfaceDrawable(22, elevated = true)
       visibility = View.GONE
+      // WRAP_CONTENT: the old fixed 186dp was shorter than icon +
+      // track + margins + percentage, clipping the % text at the
+      // bottom of both the volume and brightness pills.
       layoutParams = FrameLayout.LayoutParams(
         dp(58),
-        dp(186),
+        FrameLayout.LayoutParams.WRAP_CONTENT,
         Gravity.CENTER,
       )
     }
 
-    gestureIcon = TextView(this).apply {
-      text = "☀"
-      textSize = 17f
-      setTextColor(Color.WHITE)
-      gravity = Gravity.CENTER
+    gestureIcon = ImageView(this).apply {
+      setImageResource(R.drawable.ic_brightness)
+      layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
     }
 
     gestureTrackLayout = FrameLayout(this).apply {
@@ -446,6 +477,8 @@ class PlayerActivity : AppCompatActivity() {
       setTypeface(null, Typeface.BOLD)
       setTextColor(Color.parseColor("#E6ECF8"))
       gravity = Gravity.CENTER
+      includeFontPadding = false
+      setPadding(0, dp(2), 0, dp(2))
     }
 
     gestureHud.addView(gestureIcon)
@@ -632,7 +665,15 @@ class PlayerActivity : AppCompatActivity() {
       rebuildQualityPills()
     }
 
-    // 2. Captions (Off | Default | Yellow | Large — fits on one row so Aspect Ratio never clips)
+    // 2. Audio — the file's actual tracks (Hindi/English/...), rebuilt
+    // from Media3 track info; never invented languages.
+    addSectionLabel("Audio")
+    addPillRow { row ->
+      audioRow = row
+      rebuildAudioPills()
+    }
+
+    // 3. Captions (Off | Default | Yellow | Large — fits on one row so Aspect Ratio never clips)
     addSectionLabel("Captions")
     captionTogglePills.clear()
     captionThemePills.clear()
@@ -661,7 +702,7 @@ class PlayerActivity : AppCompatActivity() {
       }
     }
 
-    // 3. Playback Speed
+    // 4. Playback Speed
     addSectionLabel("Playback Speed")
     speedPills.clear()
     addPillRow { row ->
@@ -677,7 +718,7 @@ class PlayerActivity : AppCompatActivity() {
       }
     }
 
-    // 4. Aspect Ratio
+    // 5. Aspect Ratio
     addSectionLabel("Aspect Ratio")
     aspectPills.clear()
     addPillRow { row ->
@@ -709,6 +750,136 @@ class PlayerActivity : AppCompatActivity() {
       ).apply { rightMargin = dp(6) }
       setOnClickListener { onClick() }
     }
+  }
+
+
+  private fun audioPrefs() =
+    getSharedPreferences("moviebox_player", Context.MODE_PRIVATE)
+
+  // Preferred audio language, persisted across files. Hindi by
+  // default (user's preference); picking a track updates it.
+  private fun preferredAudioLanguage(): String =
+    audioPrefs().getString("pref_audio_language", "hi") ?: "hi"
+
+  private fun audioTrackLabel(
+    language: String?,
+    label: String?,
+    channelCount: Int,
+    index: Int,
+  ): String {
+    val lang = language?.trim()?.lowercase()
+    val base = when {
+      !lang.isNullOrEmpty() && lang != "und" -> {
+        val name = Locale(lang).getDisplayLanguage(Locale.ENGLISH)
+        if (name.isNotBlank() && !name.equals(lang, ignoreCase = true)) {
+          name.replaceFirstChar { it.uppercase() }
+        } else {
+          lang.uppercase()
+        }
+      }
+      !label.isNullOrBlank() -> label.trim()
+      else -> "Audio ${index + 1}"
+    }
+    val channels = when (channelCount) {
+      1 -> "Mono"
+      2 -> "Stereo"
+      6 -> "5.1"
+      8 -> "7.1"
+      else -> if (channelCount > 0) "${channelCount}ch" else ""
+    }
+    return if (channels.isEmpty()) base else "$base · $channels"
+  }
+
+  private fun rebuildAudioPills() {
+    val row = audioRow ?: return
+    row.removeAllViews()
+    val tracks = lastTracks
+    data class Opt(
+      val group: Tracks.Group,
+      val index: Int,
+      val label: String,
+      val language: String?,
+      val rawLabel: String?,
+      val supported: Boolean,
+      val selected: Boolean,
+    )
+    val options = mutableListOf<Opt>()
+    if (tracks != null) {
+      var n = 0
+      for (group in tracks.groups) {
+        if (group.type != C.TRACK_TYPE_AUDIO) continue
+        for (i in 0 until group.length) {
+          val format = group.getTrackFormat(i)
+          options.add(
+            Opt(
+              group = group,
+              index = i,
+              label = audioTrackLabel(format.language, format.label, format.channelCount, n),
+              language = format.language?.trim()?.lowercase(),
+              rawLabel = format.label,
+              supported = group.isTrackSupported(i),
+              selected = group.isTrackSelected(i),
+            ),
+          )
+          n += 1
+        }
+      }
+    }
+    if (options.isEmpty()) {
+      val pill = makeSettingsPill(if (tracks == null) "Loading…" else "No audio tracks", false) {}
+      pill.alpha = 0.55f
+      row.addView(pill)
+      return
+    }
+    // Disambiguate identical labels (e.g. two Hindi Stereo tracks).
+    val counts = options.groupingBy { it.label }.eachCount()
+    val seen = mutableMapOf<String, Int>()
+    options.forEach { opt ->
+      var label = opt.label
+      if ((counts[label] ?: 0) > 1) {
+        val k = (seen[label] ?: 0) + 1
+        seen[label] = k
+        label = "$label $k"
+      }
+      val pill = makeSettingsPill(label, opt.selected) {
+        if (!opt.supported) {
+          Toast.makeText(
+            this,
+            "This audio track isn't supported on this device",
+            Toast.LENGTH_SHORT,
+          ).show()
+        } else if (!opt.selected) {
+          selectAudioTrack(opt.group, opt.index, opt.language, opt.rawLabel, opt.label)
+        }
+      }
+      if (!opt.supported) pill.alpha = 0.45f
+      row.addView(pill)
+    }
+  }
+
+  // Switch audio live (no restart) and remember the language so the
+  // next file with that track auto-selects it.
+  private fun selectAudioTrack(
+    group: Tracks.Group,
+    index: Int,
+    language: String?,
+    rawLabel: String?,
+    displayLabel: String,
+  ) {
+    val selector = trackSelector ?: return
+    val builder = selector.buildUponParameters()
+      .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+    val lang = language?.takeIf { it.isNotEmpty() && it != "und" }
+    if (lang != null) builder.setPreferredAudioLanguage(lang)
+    // Media3 1.5.1 has no setPreferredAudioLabels on the parameters
+    // builder (preview #42 failed on it) — language preference only.
+    selector.parameters = builder.build()
+    audioPrefs().edit().apply {
+      if (lang != null) putString("pref_audio_language", lang)
+      if (!rawLabel.isNullOrBlank()) putString("pref_audio_label", rawLabel)
+      apply()
+    }
+    showSeekFeedback("Audio: ${displayLabel.substringBefore(" ·")}")
   }
 
   private fun rebuildQualityPills() {
@@ -880,13 +1051,13 @@ class PlayerActivity : AppCompatActivity() {
               val nextB = (startBrightness + deltaRatio).coerceIn(0.02f, 1f)
               brightnessPref = nextB
               applyBrightness()
-              showGestureHud("☀", nextB, isLeft = true)
+              showGestureHud(isBrightness = true, nextB, isLeft = true)
             } else {
               val nextV = (startVolumeRatio + deltaRatio).coerceIn(0f, 1f)
               val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
               val targetStreamVol = (nextV * maxVol).roundToInt().coerceIn(0, maxVol)
               audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetStreamVol, 0)
-              showGestureHud("🔊", nextV, isLeft = false)
+              showGestureHud(isBrightness = false, nextV, isLeft = false)
             }
           }
           true
@@ -904,10 +1075,16 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
-  private fun showGestureHud(icon: String, ratio: Float, isLeft: Boolean) {
+  private fun showGestureHud(isBrightness: Boolean, ratio: Float, isLeft: Boolean) {
     uiHandler.removeCallbacks(hideGestureHudRunnable)
     val clamped = ratio.coerceIn(0f, 1f)
-    gestureIcon.text = icon
+    gestureIcon.setImageResource(
+      when {
+        isBrightness -> R.drawable.ic_brightness
+        clamped <= 0.01f -> R.drawable.ic_volume_off
+        else -> R.drawable.ic_volume
+      },
+    )
     gesturePctText.text = "${(clamped * 100f).roundToInt()}%"
     val hudLp = gestureHud.layoutParams as FrameLayout.LayoutParams
     hudLp.gravity = Gravity.CENTER_VERTICAL or (if (isLeft) Gravity.START else Gravity.END)
@@ -966,6 +1143,10 @@ class PlayerActivity : AppCompatActivity() {
     prevEpisode = intent.getIntExtra(EXTRA_PREV_EPISODE, -1)
     autoNext = intent.getBooleanExtra(EXTRA_AUTO_NEXT, true)
     captionTheme = intent.getStringExtra(EXTRA_CAPTION_THEME) ?: "default"
+    captionsEnabled = intent.getBooleanExtra(EXTRA_CAPTIONS_ENABLED, true)
+    captionSizePct = intent.getIntExtra(EXTRA_CAPTION_SIZE, 100).coerceIn(50, 200)
+    val speedPref = intent.getFloatExtra(EXTRA_SPEED, 1f)
+    speedIndex = speeds.indices.minByOrNull { kotlin.math.abs(speeds[it] - speedPref) } ?: 1
     brightnessPref = intent.getFloatExtra(EXTRA_BRIGHTNESS, -1f)
     val v = intent.getFloatExtra(EXTRA_VOLUME, -1f)
     if (v in 0f..1f) volumePref = v
@@ -1045,7 +1226,8 @@ class PlayerActivity : AppCompatActivity() {
       )
     }
     sv.setStyle(style)
-    sv.setFractionalTextSize(if (captionTheme == "large") 0.068f else 0.0533f)
+    val baseSize = if (captionTheme == "large") 0.068f else 0.0533f
+    sv.setFractionalTextSize(baseSize * captionSizePct / 100f)
   }
 
   private fun toggleCaptions() {
@@ -1078,6 +1260,10 @@ class PlayerActivity : AppCompatActivity() {
         val p = exoPlayer
         if (p != null && p.playbackState != Player.STATE_IDLE) {
           lastPositionSeconds = (p.currentPosition / 1000L).coerceAtLeast(0L)
+          val durMs = p.duration
+          if (durMs != C.TIME_UNSET && durMs > 0L) {
+            lastDurationSeconds = durMs / 1000L
+          }
         }
         uiHandler.postDelayed(this, 1000L)
       }
@@ -1094,6 +1280,7 @@ class PlayerActivity : AppCompatActivity() {
   private fun startNextCountdown() {
     if (nextSeason <= 0 || nextEpisode <= 0) return
     cancelNextCountdown()
+    autoNextPending = true
     nextCountdown = 10
     nextOverlay?.visibility = View.VISIBLE
     val tick = object : Runnable {
@@ -1112,6 +1299,7 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   private fun cancelNextCountdown() {
+    autoNextPending = false
     nextTimerRunnable?.let { uiHandler.removeCallbacks(it) }
     nextTimerRunnable = null
     nextOverlay?.visibility = View.GONE
@@ -1186,6 +1374,10 @@ class PlayerActivity : AppCompatActivity() {
     val selector = DefaultTrackSelector(this).apply {
       parameters = buildUponParameters()
         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !captionsEnabled)
+        // Auto-select the remembered language (Hindi by default)
+        // whenever the file has that track. Language only: Media3
+        // 1.5.1's builder has no preferred-labels method (#42).
+        .setPreferredAudioLanguage(preferredAudioLanguage())
         .build()
     }
     trackSelector = selector
@@ -1247,6 +1439,31 @@ class PlayerActivity : AppCompatActivity() {
 
     player.addListener(object : Player.Listener {
       override fun onTracksChanged(tracks: Tracks) {
+        lastTracks = tracks
+        rebuildAudioPills()
+        // Unsupported-audio notice: the file has audio tracks but none
+        // of them can be decoded (e.g. DTS/TrueHD with no decoder), so
+        // ExoPlayer would play silent video with no explanation. Say so
+        // in plain words, once. With the bundled FFmpeg decoder this
+        // should rarely fire.
+        if (!audioNoticeShown) {
+          var hasAudio = false
+          var audioPlayable = false
+          for (group in tracks.groups) {
+            if (group.type == C.TRACK_TYPE_AUDIO) {
+              hasAudio = true
+              if (group.isSupported || group.isSelected) audioPlayable = true
+            }
+          }
+          if (hasAudio && !audioPlayable) {
+            audioNoticeShown = true
+            Toast.makeText(
+              this@PlayerActivity,
+              "This video's sound format isn't supported — try another quality",
+              Toast.LENGTH_LONG,
+            ).show()
+          }
+        }
         if (releaseQualities.size <= 1) {
           val heights = linkedSetOf<Int>()
           for (group in tracks.groups) {
@@ -1306,6 +1523,9 @@ class PlayerActivity : AppCompatActivity() {
       if (savePosition) {
         savedPosition = it.currentPosition.coerceAtLeast(0L)
         lastPositionSeconds = savedPosition / 1000L
+        if (it.duration != C.TIME_UNSET && it.duration > 0L) {
+          lastDurationSeconds = it.duration / 1000L
+        }
         savedPlayWhenReady = it.playWhenReady
       }
       it.release()
@@ -1364,6 +1584,10 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   override fun onDestroy() {
+    // Tell the frontend the player is gone (backed out / next / prev) so
+    // it stops polling and stops any torrent stream feeding this player.
+    closed = true
+    autoNextPending = false
     uiHandler.removeCallbacksAndMessages(null)
     applyBrightness(overrideOff = true)
     releasePlayer()
