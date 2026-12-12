@@ -325,8 +325,7 @@ impl Release {
     /// True when this release is a torrent (magnet) stream: its mirror URL
     /// is a `magnet:` URI and/or its mirror label carries `[Torrent]`.
     /// Such releases must NEVER be handed to ExoPlayer/MPV/VLC — they play
-    /// only via an external torrent app (`open_magnet`) or, with a debrid
-    /// key configured, as the HTTP links Torrentio returns instead.
+    /// only via an external torrent app (`open_magnet`).
     /// This is the single definition of "torrent" — the `play_media`
     /// quality-options loop, the frontend Play button and the TUI all use
     /// it, so a magnet can never again silently reach a player.
