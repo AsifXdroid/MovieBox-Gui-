@@ -195,14 +195,8 @@ impl crate::providers::ReleaseProvider for client::MovieBoxClient {
         }
 
         releases.sort_by(|left, right| {
-            let left_preview = left
-                .direct_url()
-                .is_some_and(|u| u.to_ascii_lowercase().contains("/preview/"));
-            let right_preview = right
-                .direct_url()
-                .is_some_and(|u| u.to_ascii_lowercase().contains("/preview/"));
-            left_preview
-                .cmp(&right_preview)
+            left.is_preview()
+                .cmp(&right.is_preview())
                 .then_with(|| right.resolution_u64().cmp(&left.resolution_u64()))
                 .then_with(|| right.size_bytes.cmp(&left.size_bytes))
         });
