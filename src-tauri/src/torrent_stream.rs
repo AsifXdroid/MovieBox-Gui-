@@ -71,8 +71,8 @@
 //!
 //! No user-facing string in this module uses the word "BitTorrent".
 
-use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -129,10 +129,30 @@ fn status_from_handle(handle: &ManagedTorrent) -> TorrentStreamStatus {
         ),
         None => (0, 0, 0, 0),
     };
+    // Once metadata resolves, name the picked file + its real size so
+    // the overlay can show true % of file, not just buffered MB.
+    let picked = handle
+        .with_metadata(|md| {
+            let files: Vec<(usize, String, u64)> = md
+                .file_infos
+                .iter()
+                .enumerate()
+                .map(|(id, fi)| {
+                    (
+                        id,
+                        fi.relative_filename.to_string_lossy().into_owned(),
+                        fi.len,
+                    )
+                })
+                .collect();
+            pick_file(&files)
+        })
+        .ok()
+        .flatten();
     TorrentStreamStatus {
         active: true,
-        file_name: None,
-        file_size_bytes: None,
+        file_name: picked.as_ref().map(|(_, name, _)| name.clone()),
+        file_size_bytes: picked.as_ref().map(|(_, _, len)| *len),
         downloaded_bytes: stats.progress_bytes,
         download_speed_bps: down,
         upload_speed_bps: up,
@@ -181,10 +201,12 @@ pub struct TorrentStreamSession {
 
 fn generate_token() -> String {
     let mut h1 = RandomState::new().build_hasher();
-    h1.write_u64(std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0));
+    h1.write_u64(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0),
+    );
     let r1 = h1.finish();
     let mut h2 = RandomState::new().build_hasher();
     h2.write_u64(r1 ^ std::process::id() as u64);
@@ -230,14 +252,14 @@ fn encode_segment(name: &str) -> String {
 
 fn is_video_file(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    VIDEO_EXTS.iter().any(|ext| lower.ends_with(&format!(".{ext}")))
+    VIDEO_EXTS
+        .iter()
+        .any(|ext| lower.ends_with(&format!(".{ext}")))
 }
 
 /// Pick the file to play: largest video file; if the torrent has no
 /// video-extension file, the largest file of any kind.
-fn pick_file(
-    files: &[(usize, String, u64)],
-) -> Option<(usize, String, u64)> {
+fn pick_file(files: &[(usize, String, u64)]) -> Option<(usize, String, u64)> {
     let mut video: Vec<_> = files
         .iter()
         .filter(|(_, name, _)| is_video_file(name))
@@ -330,16 +352,40 @@ impl TorrentStreamSession {
 
         // Wait for metadata (DHT / tracker resolve). Without it there is
         // no file list and nothing to play.
-        tokio::time::timeout(METADATA_TIMEOUT, handle.wait_until_initialized())
-            .await
-            .map_err(|_| {
-                "Timed out finding this stream — no peers answered. Check the connection and try again.".to_string()
-            })
-            .and_then(|r| {
-                r.map_err(|e| format!("Could not resolve this stream: {e:#}"))
-            })?;
-        if START_CANCELLED.load(Ordering::SeqCst) {
-            return Err("Cancelled".to_string());
+        // Poll the metadata wait so Cancel reacts at once and a swarm
+        // with literally nobody in it fails plainly ("No peers yet")
+        // after a bounded wait instead of spinning for two minutes.
+        let meta_started = std::time::Instant::now();
+        loop {
+            if START_CANCELLED.load(Ordering::SeqCst) {
+                return Err("Cancelled".to_string());
+            }
+            match tokio::time::timeout(Duration::from_millis(500), handle.wait_until_initialized())
+                .await
+            {
+                Ok(Ok(())) => break,
+                Ok(Err(e)) => {
+                    return Err(format!("Could not resolve this stream: {e:#}"));
+                }
+                Err(_) => {
+                    let waited = meta_started.elapsed();
+                    let st = status_from_handle(&handle);
+                    if waited > Duration::from_secs(45)
+                        && st.peers_seen == 0
+                        && st.downloaded_bytes == 0
+                    {
+                        return Err(
+                            "No peers yet — nobody is sharing this source right now".to_string()
+                        );
+                    }
+                    if waited > METADATA_TIMEOUT {
+                        return Err(
+                            "Timed out finding this stream — no peers answered. Check the connection and try again."
+                                .to_string(),
+                        );
+                    }
+                }
+            }
         }
 
         let files: Vec<(usize, String, u64)> = handle
@@ -373,6 +419,47 @@ impl TorrentStreamSession {
             .await
             .map_err(|e| format!("Could not select stream file: {e:#}"))?;
 
+        // Initial buffer BEFORE launching the player. Returning right
+        // after metadata (the old behaviour) handed the wait to the
+        // player's bare spinner — no %, no speed, no peers, felt
+        // stuck. Now the overlay's real numbers cover the whole wait:
+        // launch once ~8 MB (or the whole small file) is in, sooner if
+        // data is flowing, and fail plainly if nobody shows up.
+        {
+            let target = file_len.min(8 * 1024 * 1024);
+            let buf_started = std::time::Instant::now();
+            loop {
+                if START_CANCELLED.load(Ordering::SeqCst) {
+                    return Err("Cancelled".to_string());
+                }
+                let stats = handle.stats();
+                let got = stats
+                    .file_progress
+                    .get(file_id)
+                    .copied()
+                    .unwrap_or(stats.progress_bytes);
+                if stats.finished || got >= target {
+                    break;
+                }
+                let waited = buf_started.elapsed();
+                let st = status_from_handle(&handle);
+                if got == 0 && st.peers_connected == 0 && waited > Duration::from_secs(30) {
+                    return Err(
+                        "No peers yet — nobody is sharing this source right now".to_string()
+                    );
+                }
+                // Data is flowing but slow: don't trap the user here —
+                // the player can take over and keep buffering.
+                if got > 0 && waited > Duration::from_secs(45) {
+                    break;
+                }
+                if waited > Duration::from_secs(120) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+
         // Tiny Range-capable HTTP server on 127.0.0.1 (ephemeral port),
         // mirroring LocalStreamProxy: the player gets a plain HTTP URL.
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -398,10 +485,9 @@ impl TorrentStreamSession {
                             let t = token_bg.clone();
                             let name = file_name_bg.clone();
                             tokio::spawn(async move {
-                                let _ = serve_connection(
-                                    stream, h, t, file_id_bg, file_len_bg, &name,
-                                )
-                                .await;
+                                let _ =
+                                    serve_connection(stream, h, t, file_id_bg, file_len_bg, &name)
+                                        .await;
                             });
                         }
                         Err(_) => {
@@ -448,10 +534,7 @@ impl TorrentStreamSession {
         if self.handle.with_metadata(|_| ()).is_ok() {
             let _ = self
                 .session
-                .delete(
-                    librqbit::api::TorrentIdOrHash::Id(self.torrent_id),
-                    true,
-                )
+                .delete(librqbit::api::TorrentIdOrHash::Id(self.torrent_id), true)
                 .await;
         }
         self.session.stop().await;
@@ -466,10 +549,180 @@ impl TorrentStreamSession {
     }
 }
 
-fn parse_range(
-    header: &str,
-    file_len: u64,
-) -> Option<Result<(u64, u64), ()>> {
+/// Download a torrent's video file to `dest` (real extension applied),
+/// reporting live status through `progress`. This is the fix for
+/// "torrent video cannot be downloaded": downloads used to be refused
+/// outright for magnet sources. Runs its own session in a work folder
+/// beside `dest` (kept on pause so Retry resumes the pieces), selects
+/// only the video file, and moves it into place when complete.
+/// Returns Err("Paused") when `cancel` is set.
+pub async fn download_torrent_file<F>(
+    magnet: &str,
+    dest: &PathBuf,
+    cancel: Arc<AtomicBool>,
+    progress: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(TorrentStreamStatus) + Send + Sync,
+{
+    let magnet = magnet.trim();
+    if !magnet.starts_with("magnet:?xt=urn:btih:") {
+        return Err("Not a magnet link".to_string());
+    }
+    let parent = dest
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let stem = dest
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".to_string());
+    let work_dir = parent.join(format!(".{stem}.torrent-part"));
+    std::fs::create_dir_all(&work_dir)
+        .map_err(|e| format!("Could not create download folder: {e}"))?;
+
+    let mut opts = SessionOptions::default();
+    opts.dht = Some(DhtSessionConfig {
+        persistence: None,
+        ..Default::default()
+    });
+    opts.disable_upload = true;
+    opts.persistence = None;
+    opts.fastresume = false;
+    let session = Session::new_with_opts(work_dir.clone(), opts)
+        .await
+        .map_err(|e| format!("Could not start download engine: {e:#}"))?;
+
+    let result =
+        download_torrent_inner(&session, magnet, dest, &work_dir, &cancel, &progress).await;
+    session.stop().await;
+    match result {
+        Ok(path) => {
+            let _ = std::fs::remove_dir_all(&work_dir);
+            Ok(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+async fn download_torrent_inner<F>(
+    session: &Arc<Session>,
+    magnet: &str,
+    dest: &PathBuf,
+    work_dir: &PathBuf,
+    cancel: &Arc<AtomicBool>,
+    progress: &F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(TorrentStreamStatus) + Send + Sync,
+{
+    let handle = match session
+        .add_torrent(
+            AddTorrent::from_url(magnet),
+            Some(AddTorrentOptions {
+                overwrite: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .map_err(|e| format!("Could not add download: {e:#}"))?
+        .into_handle()
+    {
+        Some(h) => h,
+        None => return Err("Could not add download".to_string()),
+    };
+    // Metadata wait with progress + pause checks. No hard no-peers
+    // failure here: a background download may wait for peers, but the
+    // Downloads row shows peers/speed the whole time, never silent.
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Paused".to_string());
+        }
+        progress(status_from_handle(&handle));
+        match tokio::time::timeout(Duration::from_millis(700), handle.wait_until_initialized())
+            .await
+        {
+            Ok(Ok(())) => break,
+            Ok(Err(e)) => return Err(format!("Could not resolve this download: {e:#}")),
+            Err(_) => {}
+        }
+    }
+    let files: Vec<(usize, String, u64)> = handle
+        .with_metadata(|md| {
+            md.file_infos
+                .iter()
+                .enumerate()
+                .map(|(id, fi)| {
+                    (
+                        id,
+                        fi.relative_filename.to_string_lossy().into_owned(),
+                        fi.len,
+                    )
+                })
+                .collect()
+        })
+        .map_err(|e| format!("Could not read download contents: {e:#}"))?;
+    let Some((file_id, file_name, file_len)) = pick_file(&files) else {
+        return Err("This source has no downloadable file".to_string());
+    };
+    if file_len == 0 {
+        return Err("The selected file in this source is empty".to_string());
+    }
+    let mut only = HashSet::new();
+    only.insert(file_id);
+    session
+        .update_only_files(&handle, &only)
+        .await
+        .map_err(|e| format!("Could not select download file: {e:#}"))?;
+
+    loop {
+        if cancel.load(Ordering::SeqCst) {
+            return Err("Paused".to_string());
+        }
+        let stats = handle.stats();
+        if let Some(err) = &stats.error {
+            return Err(format!("Download failed: {err}"));
+        }
+        let got = stats
+            .file_progress
+            .get(file_id)
+            .copied()
+            .unwrap_or(stats.progress_bytes);
+        let mut st = status_from_handle(&handle);
+        st.downloaded_bytes = got;
+        st.file_name = Some(file_name.clone());
+        st.file_size_bytes = Some(file_len);
+        progress(st);
+        if stats.finished || got >= file_len {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+
+    // Close the torrent's files before moving the finished video.
+    let _ = session
+        .delete(librqbit::api::TorrentIdOrHash::Id(handle.id()), false)
+        .await;
+
+    // Move the finished file out of the work folder, keeping its real
+    // extension (a .mkv must not be filed as .mp4).
+    let src = work_dir.join(&file_name);
+    let ext = PathBuf::from(&file_name)
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "mp4".to_string());
+    let final_dest = dest.with_extension(ext);
+    if src != final_dest {
+        if std::fs::rename(&src, &final_dest).is_err() {
+            std::fs::copy(&src, &final_dest)
+                .map_err(|e| format!("Could not save the downloaded file: {e}"))?;
+            let _ = std::fs::remove_file(&src);
+        }
+    }
+    Ok(final_dest)
+}
+
+fn parse_range(header: &str, file_len: u64) -> Option<Result<(u64, u64), ()>> {
     // Only "bytes=A-B" and "bytes=A-" are supported; anything else is
     // unsatisfiable for this server.
     let spec = header.trim().strip_prefix("bytes=")?;
@@ -599,11 +852,7 @@ async fn serve_connection(
         // FileStream::read pends until the piece arrives; bound the
         // stall so a dead swarm closes the connection instead of
         // hanging the player forever.
-        let n = match tokio::time::timeout(
-            READ_STALL_TIMEOUT,
-            fstream.read(&mut buf[..want]),
-        )
-        .await
+        let n = match tokio::time::timeout(READ_STALL_TIMEOUT, fstream.read(&mut buf[..want])).await
         {
             Ok(Ok(0)) => break, // EOF (should not happen before body_len)
             Ok(Ok(n)) => n,
@@ -705,14 +954,8 @@ mod tests {
 
     #[test]
     fn parse_range_supports_open_and_closed_ranges() {
-        assert_eq!(
-            parse_range("bytes=0-99", 1000),
-            Some(Ok((0, 99)))
-        );
-        assert_eq!(
-            parse_range("bytes=500-", 1000),
-            Some(Ok((500, 999)))
-        );
+        assert_eq!(parse_range("bytes=0-99", 1000), Some(Ok((0, 99))));
+        assert_eq!(parse_range("bytes=500-", 1000), Some(Ok((500, 999))));
         assert_eq!(parse_range("bytes=1000-", 1000), Some(Err(())));
         assert_eq!(parse_range("bytes=200-100", 1000), Some(Err(())));
         assert_eq!(parse_range("bytes=-500", 1000), Some(Err(())));
@@ -726,15 +969,9 @@ mod tests {
             (1, "movie.mkv".to_string(), 800),
             (2, "movie.mp4".to_string(), 1500),
         ];
-        assert_eq!(
-            pick_file(&files),
-            Some((2, "movie.mp4".to_string(), 1500))
-        );
+        assert_eq!(pick_file(&files), Some((2, "movie.mp4".to_string(), 1500)));
         let no_video = vec![(0, "a.bin".to_string(), 10), (1, "b.bin".to_string(), 20)];
-        assert_eq!(
-            pick_file(&no_video),
-            Some((1, "b.bin".to_string(), 20))
-        );
+        assert_eq!(pick_file(&no_video), Some((1, "b.bin".to_string(), 20)));
         assert_eq!(pick_file(&[]), None);
     }
 

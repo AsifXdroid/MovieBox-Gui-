@@ -6,8 +6,8 @@ mod torrent_stream;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 use stream_proxy::{LocalStreamProxy, StreamEntry};
@@ -19,8 +19,8 @@ use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
 use moviebox_tui::player::{self, PlayerKind};
 use moviebox_tui::providers::addons::client::AddonClient;
 use moviebox_tui::providers::addons::models::{
-    addon_preset, build_debrid_manifest_url, debrid_provider_of, strip_debrid_segment,
-    InstalledAddon,
+    InstalledAddon, addon_preset, build_debrid_manifest_url, debrid_provider_of,
+    strip_debrid_segment,
 };
 use moviebox_tui::providers::matcher::{parse_year, pin_key};
 use moviebox_tui::providers::models::{
@@ -245,6 +245,22 @@ async fn search_media(
     let q = query.trim().to_string();
     if q.is_empty() {
         return Ok(Vec::new());
+    }
+    // No provider (or "all") = the one unified search across every
+    // enabled source. Home, Browse and Cmd+K all use it, so the same
+    // query gives the same results everywhere.
+    let unified = provider
+        .as_deref()
+        .map(|p| p.trim().is_empty() || p.trim().eq_ignore_ascii_case("all"))
+        .unwrap_or(true);
+    if unified {
+        let cfg = config::load();
+        let enabled = enabled_providers(&cfg);
+        return state
+            .service
+            .search_all(&q, &enabled)
+            .await
+            .map_err(|e| e.user_message(ProviderKind::MovieBox));
     }
     let kind = parse_provider(provider.as_deref());
     state
@@ -1541,18 +1557,105 @@ async fn spawn_download_worker(
         .mirrors
         .first()
         .ok_or_else(|| "No download mirror available".to_string())?;
-    // Backstop (the UI guards this too): a magnet fed to the HTTP
-    // downloader "starts" and fails minutes later with a technical error.
+    // Torrent source: download it with the same engine that streams
+    // it. (This used to refuse outright — the user's "torrent video
+    // cannot be downloaded".) Progress, pause/retry, background
+    // service and public-folder publish all match direct downloads.
     if mirror
         .resolver_url
         .trim_start()
         .to_ascii_lowercase()
         .starts_with("magnet:")
     {
-        return Err(
-            "Torrent sources can't be downloaded — pick a non-torrent source, or play it instead"
-                .to_string(),
-        );
+        let magnet = mirror.resolver_url.trim().to_string();
+        tokio::spawn(async move {
+            let dl_id_cb = dl_id.clone();
+            let downloads_cb = Arc::clone(&downloads_ref);
+            let app_cb = app.clone();
+            let last_notified = Arc::new(AtomicU64::new(u64::MAX));
+            let res = torrent_stream::download_torrent_file(
+                &magnet,
+                &dest,
+                Arc::clone(&cancel),
+                move |st| {
+                    let downloads_inner = Arc::clone(&downloads_cb);
+                    let id_inner = dl_id_cb.clone();
+                    let app_inner = app_cb.clone();
+                    let last_inner = Arc::clone(&last_notified);
+                    tokio::spawn(async move {
+                        let mut notify: Option<(String, i64)> = None;
+                        {
+                            let mut list = downloads_inner.lock().await;
+                            if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
+                                if entry.status == "Downloading" {
+                                    entry.downloaded = st.downloaded_bytes;
+                                    if let Some(total) = st.file_size_bytes.filter(|&t| t > 0) {
+                                        entry.total = Some(total);
+                                        entry.percent =
+                                            ((st.downloaded_bytes as f64 / total as f64) * 100.0)
+                                                .min(100.0);
+                                    }
+                                    entry.bytes_per_second = st.download_speed_bps as f64;
+                                    entry.subtitle =
+                                        if st.peers_connected == 0 && st.downloaded_bytes == 0 {
+                                            "Torrent · No peers yet".to_string()
+                                        } else {
+                                            format!("Torrent · {} peers", st.peers_connected)
+                                        };
+                                    let pct = entry.percent.round() as u64;
+                                    if last_inner.swap(pct, Ordering::Relaxed) != pct {
+                                        notify = Some((entry.title.clone(), pct as i64));
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((title, pct)) = notify {
+                            set_download_service(&app_inner, true, &title, pct);
+                        }
+                    });
+                },
+            )
+            .await;
+            let public_path = match &res {
+                Ok(final_dest) => publish_download_public(&app, final_dest).await,
+                Err(_) => None,
+            };
+            let mut done_notice: Option<(String, bool)> = None;
+            {
+                let mut list = downloads_ref.lock().await;
+                if let Some(entry) = list.iter_mut().find(|d| d.id == dl_id) {
+                    entry.bytes_per_second = 0.0;
+                    match res {
+                        Ok(final_dest) => {
+                            entry.percent = 100.0;
+                            entry.downloaded = entry.total.unwrap_or(entry.downloaded);
+                            entry.status = "Completed".to_string();
+                            entry.path = public_path
+                                .as_ref()
+                                .unwrap_or(&final_dest)
+                                .to_string_lossy()
+                                .into_owned();
+                            if public_path.is_some() {
+                                entry.subtitle = format!("{} · Download/MovieBox", entry.subtitle);
+                            }
+                            done_notice = Some((entry.title.clone(), true));
+                        }
+                        Err(e) if e == "Paused" => {
+                            entry.status = "Paused".to_string();
+                        }
+                        Err(e) => {
+                            entry.status = format!("Failed: {e}");
+                            done_notice = Some((entry.title.clone(), false));
+                        }
+                    }
+                }
+            }
+            refresh_download_service(&app, &downloads_ref).await;
+            if let Some((title, success)) = done_notice {
+                notify_download_done(&app, &title, success);
+            }
+        });
+        return Ok(());
     }
     let download_url = if req.release.provider == ProviderKind::FourKHdHub {
         let client = service
@@ -1581,7 +1684,10 @@ async fn spawn_download_worker(
             }
             drop(list);
             refresh_download_service(&app, &downloads_ref).await;
-            return Ok(());
+            return Err(
+                "This source can't be downloaded on Android — pick a direct MP4/MKV or torrent source, or stream it instead"
+                    .to_string(),
+            );
         }
         #[cfg(not(target_os = "android"))]
         {
