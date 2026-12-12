@@ -1,4 +1,4 @@
-# Preview builds for the `muse` branch (MovieBox GUI).
+# Preview builds for the `muse` branch (Playora).
 #
 # Every push to `muse` builds a signed Android APK and uploads it as a
 # workflow artifact. NOTHING is published to Releases — the APK is only
@@ -153,7 +153,7 @@ jobs:
         run: |
           BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
           VERSION="${{ steps.version.outputs.version }}"
-          OUT="MovieBox-Android-${VERSION}-muse.apk"
+          OUT="Playora-Android-${VERSION}-muse.apk"
           "$BUILD_TOOLS/zipalign" -f 4 "${{ steps.apk.outputs.apk }}" "$RUNNER_TEMP/aligned.apk"
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$RUNNER_TEMP/moviebox-release.keystore" \
@@ -169,14 +169,14 @@ jobs:
         if: steps.signing.outputs.signed != 'true'
         run: |
           VERSION="${{ steps.version.outputs.version }}"
-          cp "${{ steps.apk.outputs.apk }}" "MovieBox-Android-${VERSION}-muse-debug.apk"
+          cp "${{ steps.apk.outputs.apk }}" "Playora-Android-${VERSION}-muse-debug.apk"
 
       - name: Upload preview APK as workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: moviebox-muse-preview-${{ github.run_number }}
+          name: playora-muse-preview-${{ github.run_number }}
           path: |
-            MovieBox-Android-*-muse.apk
-            MovieBox-Android-*-muse-debug.apk
+            Playora-Android-*-muse.apk
+            Playora-Android-*-muse-debug.apk
           if-no-files-found: error
           retention-days: 30
