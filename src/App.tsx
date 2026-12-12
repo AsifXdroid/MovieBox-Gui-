@@ -26,7 +26,6 @@ import {
   Check,
   ArrowUpRight,
   ChevronDown,
-  ChevronRight,
 } from 'lucide-react'
 import {
   addTvPlaylist,
@@ -120,7 +119,6 @@ import {
   SettingsSubHeader,
   SettingsSwitch,
 } from './components/SettingsList'
-import { DiscoveryRow } from './components/DiscoveryRow'
 
 type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
 type BrowseFilter = 'all' | 'movie' | 'series' | 'anime' | 'favorites' | 'live'
@@ -319,13 +317,6 @@ const sourceAudios = (rels: Release[], d: MediaDetails | null): string[] => {
 
 // One grey meta line for a source row: "1080p · Hindi, English".
 // Empty when the source has no streams at all.
-const sourceMeta = (rels: Release[], d: MediaDetails | null): string => {
-  const best = bestRelease(rels)
-  if (!best) return ''
-  const audios = sourceAudios(rels, d)
-  return [best.quality ?? 'Auto', audios.join(', ')].filter(Boolean).join(' · ')
-}
-
 // Best-source score for the all-sources compare view: full-length
 // first, then picture quality, then a phone-friendly size (2–5 GB is
 // the sweet spot; huge files sink, unknown size is neutral — HTTP
@@ -333,10 +324,13 @@ const sourceMeta = (rels: Release[], d: MediaDetails | null): string => {
 // equal quality/size because they start instantly.
 const sourceScore = (r: Release): number => {
   let score = isPreviewRelease(r) ? 0 : 100000
-  // Phone-first: 1080p is the sweet spot. 4K only edges ahead when its
-  // size is also phone-friendly; an 11 GB file never beats a 3 GB 1080p.
+  // Phone-first: 1080p is the sweet spot. Above 1080p earns nothing
+  // extra — a 2160p copy must never beat a good 1080p on resolution
+  // alone (it costs more data/decode on a phone for no visible gain),
+  // so it carries a small penalty instead of a bonus. It can still
+  // win on language, seeders, or a much better size.
   score += Math.min(qualityRank(r.quality), 1080) * 10
-  if (qualityRank(r.quality) > 1080) score += 200
+  if (qualityRank(r.quality) > 1080) score -= 250
   if (!isTorrentRelease(r)) score += 500
   // Seeders: a dead swarm (0 seeds) sinks below everything playable;
   // healthy swarms edge ahead. Unknown seeders stay neutral.
@@ -348,7 +342,9 @@ const sourceScore = (r: Release): number => {
   const size = r.size_bytes
   if (size !== null && size > 0) {
     const gb = size / (1024 * 1024 * 1024)
-    if (gb >= 1.5 && gb <= 5) score += 1400
+    // Within the sweet spot, smaller is mildly better (less data,
+    // faster start): a 2 GB 1080p edges a 3.84 GB 2160p.
+    if (gb >= 1.5 && gb <= 5) score += 1400 - (gb - 1.5) * 60
     else if (gb < 1.5) score += 500
     else score -= Math.min(6000, (gb - 5) * 300)
   }
@@ -368,8 +364,8 @@ const bestOverallRelease = (groups: Release[][]): Release | null => {
 // Release choices in display order (mobile-friendly sizes first), with
 // huge files folded behind a "Show larger files" toggle so an 80 GB
 // copy never leads the list but stays one tap away. When EVERY release
-// is huge there is nothing friendly to lead with, so the big files show
-// unfolded (still smallest-first) instead of hiding the only options.
+// is huge (e.g. 4KHDHub 10–82 GB) only the smallest few lead and the
+// rest fold behind the same toggle — never a wall of huge rows.
 // Module-level on purpose (see SettingsList) — no remount/focus theft.
 function ReleaseOptions({
   releases,
@@ -399,7 +395,19 @@ function ReleaseOptions({
       ? friendlyAll
       : [...friendlyAll.slice(0, FOLD_AT), ...mustShow.filter((r) => !friendlyAll.slice(0, FOLD_AT).includes(r))]
   const big = sorted.filter((r) => !isMobileFriendlySize(r))
-  const bigVisible = showBig || friendlyAll.length === 0
+  // No friendly sizes at all: lead with the smallest few big files,
+  // fold the rest. Selected/best big rows always stay visible.
+  const BIG_LEAD = 3
+  const bigLead =
+    friendlyAll.length === 0
+      ? [
+          ...big.slice(0, BIG_LEAD),
+          ...big
+            .slice(BIG_LEAD)
+            .filter((r) => r === selectedRelease || r === bestReleaseRef),
+        ]
+      : []
+  const bigFolded = big.filter((r) => !bigLead.includes(r))
   const row = (rel: Release, idx: number) => {
     const active = selectedRelease === rel
     const label = rel.mirrors[0]?.label ?? rel.provider
@@ -409,7 +417,7 @@ function ReleaseOptions({
         onClick={() => onPick(rel)}
         className={`w-full text-left p-2.5 rounded-[14px] border transition-colors flex items-center justify-between ${
           active
-            ? 'bg-white/[0.12] border-white/[0.24] text-white'
+            ? 'bg-emerald-400/[0.12] border-emerald-400/50 text-white shadow-[0_0_0_1px_rgba(52,211,153,0.35),0_0_18px_rgba(52,211,153,0.15)]'
             : 'bg-white/[0.02] border-white/[0.06] text-zinc-300 hover:bg-white/[0.06]'
         }`}
       >
@@ -427,7 +435,12 @@ function ReleaseOptions({
                 Best
               </span>
             )}
-            <span className="text-[11px] text-[#8A8F98] truncate">{label}</span>
+            {active && (
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400 text-black font-semibold shrink-0">
+                Playing
+              </span>
+            )}
+            <span className="text-[11px] text-[#8A8F98] truncate min-w-0">{label}</span>
           </div>
           <p className="font-mono text-[10px] text-[#8A8F98] mt-0.5 truncate">
             {rel.codec ?? 'Stream'} · {formatBytes(rel.size_bytes)}
@@ -437,7 +450,11 @@ function ReleaseOptions({
               : ''}
           </p>
         </div>
-        {active && <Check className="w-3.5 h-3.5 text-white shrink-0" />}
+        {active && (
+          <span className="w-5 h-5 rounded-full bg-emerald-400 flex items-center justify-center shrink-0">
+            <Check className="w-3.5 h-3.5 text-black" />
+          </span>
+        )}
       </button>
     )
   }
@@ -457,7 +474,8 @@ function ReleaseOptions({
           />
         </button>
       )}
-      {big.length > 0 && friendlyAll.length > 0 && (
+      {bigLead.map((rel, idx) => row(rel, friendly.length + idx))}
+      {bigFolded.length > 0 && (
         <button
           onClick={() => setShowBig((v) => !v)}
           className="w-full text-left px-2.5 py-2 rounded-[14px] text-[11px] text-[#8A8F98] hover:text-white hover:bg-white/[0.04] transition-colors flex items-center justify-between"
@@ -465,14 +483,17 @@ function ReleaseOptions({
           <span>
             {showBig
               ? 'Hide larger files'
-              : `Show larger files (${big.length}) — ${formatBytes(big[0].size_bytes)} and up`}
+              : `Show larger files (${bigFolded.length}) — ${formatBytes(bigFolded[0].size_bytes)} and up`}
           </span>
           <ChevronDown
             className={`w-3.5 h-3.5 shrink-0 transition-transform ${showBig ? 'rotate-180' : ''}`}
           />
         </button>
       )}
-      {bigVisible && big.map((rel, idx) => row(rel, friendly.length + idx))}
+      {showBig &&
+        bigFolded.map((rel, idx) =>
+          row(rel, friendly.length + bigLead.length + idx),
+        )}
     </div>
   )
 }
@@ -538,67 +559,141 @@ function AllSourcesCompare({
   const rank = (g: (typeof groups)[number]) =>
     best && g.releases.includes(best) ? 0 : g.cand === null ? 1 : 2
   const ordered = [...groups].sort((a, b) => rank(a) - rank(b))
+  // Providers start folded — one clean header row each; tap to expand
+  // that provider's quality options, tap again to fold. One open at a
+  // time so the list never becomes a wall. The Best suggestion stays
+  // visible above the folded providers, no unfolding needed.
+  const [expandedKey, setExpandedKey] = useState<string | null>(null)
+  const bestGroup = best ? ordered.find((g) => g.releases.includes(best)) : null
+  const pickBest = () => {
+    if (!best || !bestGroup) return
+    if (bestGroup.cand) onPickCandidate(bestGroup.cand, best)
+    else onPickCurrent(best)
+  }
   return (
     <div className="space-y-2">
+      {best && bestGroup && (
+        <button
+          onClick={pickBest}
+          className="w-full text-left p-3 rounded-[16px] border border-emerald-400/25 bg-emerald-400/[0.07] hover:bg-emerald-400/[0.11] active:bg-emerald-400/[0.14] transition-colors flex items-center justify-between gap-3 min-w-0"
+        >
+          <span className="min-w-0">
+            <span className="flex items-center gap-2 min-w-0">
+              <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+                Best
+              </span>
+              <span className="font-mono text-xs font-semibold text-white truncate">
+                {providerLabel(bestGroup.provider)} · {best.quality ?? 'Auto'}
+              </span>
+              {best === selectedRelease && (
+                <span className="text-[10px] text-emerald-300 shrink-0">Playing</span>
+              )}
+            </span>
+            <span className="block font-mono text-[10px] text-[#8A8F98] mt-1 truncate">
+              {formatBytes(best.size_bytes)}
+              {best.language ? ` · ${best.language}` : ''}
+              {best.seeders !== null && best.seeders !== undefined
+                ? ` · ${best.seeders} seeds`
+                : ''}
+              {isTorrentRelease(best) ? ' · Torrent' : ''}
+            </span>
+          </span>
+          {best === selectedRelease ? (
+            <Check className="w-4 h-4 text-emerald-300 shrink-0" />
+          ) : (
+            <span className="text-[11px] text-emerald-300 shrink-0">Use this</span>
+          )}
+        </button>
+      )}
       {ordered.map((g) => {
         const audios = sourceAudios(g.releases, g.details)
         const groupBest = bestRelease(g.releases)
         const isCurrent = g.cand === null
+        const expanded = expandedKey === g.key
         return (
           <div
             key={g.key}
-            className={`p-2.5 rounded-[16px] border ${
+            className={`rounded-[16px] border overflow-hidden ${
               isCurrent
-                ? 'bg-white/[0.06] border-white/[0.14]'
+                ? 'bg-emerald-400/[0.06] border-emerald-400/45 shadow-[0_0_0_1px_rgba(52,211,153,0.3),0_0_22px_rgba(52,211,153,0.12)]'
                 : 'bg-white/[0.02] border-white/[0.06]'
             }`}
           >
-            <div className="flex items-center justify-between gap-2 px-0.5 pb-2">
-              <span className="flex items-center gap-2 min-w-0">
-                <span className="font-mono text-xs font-semibold text-white">
-                  {providerLabel(g.provider)}
+            {/* Folded header: name + badges, summary below, arrow right.
+                Whole row is the tap target; summary truncates so a long
+                audio list can never overlap the provider name. */}
+            <button
+              onClick={() => setExpandedKey(expanded ? null : g.key)}
+              aria-expanded={expanded}
+              className="w-full min-h-[52px] px-3 py-2.5 text-left flex items-center justify-between gap-3 hover:bg-white/[0.04] active:bg-white/[0.06] transition-colors min-w-0"
+            >
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-2 min-w-0">
+                  {isCurrent && (
+                    <span className="w-1.5 h-5 rounded-full bg-emerald-400 shrink-0" />
+                  )}
+                  <span className="text-sm font-bold tracking-wide text-white shrink-0">
+                    {providerLabel(g.provider)}
+                  </span>
+                  {isCurrent && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400 text-black font-semibold shrink-0">
+                      Playing
+                    </span>
+                  )}
+                  {groupBest && (
+                    <span
+                      className={`text-[10px] shrink-0 ${
+                        isPreviewRelease(groupBest) ? 'text-amber-300' : 'text-emerald-300'
+                      }`}
+                    >
+                      {isPreviewRelease(groupBest) ? 'Preview only' : 'Full'}
+                    </span>
+                  )}
+                  {best && g.releases.includes(best) && (
+                    <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+                      Best inside
+                    </span>
+                  )}
                 </span>
-                {isCurrent && (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
-                    Playing
-                  </span>
-                )}
-                {groupBest && (
-                  <span
-                    className={`text-[10px] shrink-0 ${
-                      isPreviewRelease(groupBest) ? 'text-amber-300' : 'text-emerald-300'
-                    }`}
-                  >
-                    {isPreviewRelease(groupBest) ? 'Preview only' : 'Full'}
-                  </span>
-                )}
+                <span className="block text-[11px] text-[#8A8F98] truncate mt-0.5">
+                  {isCurrent && selectedRelease
+                    ? `${selectedRelease.quality ?? 'Auto'} · ${formatBytes(selectedRelease.size_bytes)}`
+                    : groupBest?.quality ?? ''}
+                  {audios.length > 0 ? ` · ${audios.join(', ')}` : ''}
+                  {g.releases.length > 0
+                    ? ` · ${g.releases.length} option${g.releases.length === 1 ? '' : 's'}`
+                    : ' · No streams'}
+                </span>
               </span>
-              <span className="text-[11px] text-[#8A8F98] truncate">
-                {groupBest?.quality ?? ''}
-                {audios.length > 0 ? ` · ${audios.join(', ')}` : ''}
-              </span>
-            </div>
-            {g.releases.length > 0 ? (
-              <ReleaseOptions
-                releases={g.releases}
-                selectedRelease={isCurrent ? selectedRelease : null}
-                bestReleaseRef={best}
-                onPick={(rel) =>
-                  g.cand ? onPickCandidate(g.cand, rel) : onPickCurrent(rel)
-                }
+              <ChevronDown
+                className={`w-4 h-4 text-[#8A8F98] shrink-0 transition-transform ${expanded ? 'rotate-180' : ''}`}
               />
-            ) : (
-              <p className="text-xs text-[#8A8F98] px-0.5">No streams found.</p>
-            )}
-            {g.cand && (
-              <button
-                onClick={() => onTogglePin(g.cand as SwitchCandidate)}
-                className="mt-1.5 px-0.5 text-[11px] text-[#8A8F98] hover:text-white transition-colors"
-              >
-                {pinnedProvider === g.provider
-                  ? `Pinned to ${providerLabel(g.provider)} — tap to remove`
-                  : `Always use ${providerLabel(g.provider)} for this title`}
-              </button>
+            </button>
+            {expanded && (
+              <div className="pl-5 pr-2.5 pb-2.5 border-t border-white/[0.05] pt-2.5">
+                {g.releases.length > 0 ? (
+                  <ReleaseOptions
+                    releases={g.releases}
+                    selectedRelease={isCurrent ? selectedRelease : null}
+                    bestReleaseRef={best}
+                    onPick={(rel) =>
+                      g.cand ? onPickCandidate(g.cand, rel) : onPickCurrent(rel)
+                    }
+                  />
+                ) : (
+                  <p className="text-xs text-[#8A8F98] px-0.5">No streams found.</p>
+                )}
+                {g.cand && (
+                  <button
+                    onClick={() => onTogglePin(g.cand as SwitchCandidate)}
+                    className="mt-1.5 px-0.5 py-1 text-[11px] text-[#8A8F98] hover:text-white transition-colors"
+                  >
+                    {pinnedProvider === g.provider
+                      ? `Pinned to ${providerLabel(g.provider)} — tap to remove`
+                      : `Always use ${providerLabel(g.provider)} for this title`}
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )
@@ -1009,11 +1104,8 @@ export default function App() {
   const [torrentActive, setTorrentActive] = useState(false)
   const [torrentStatus, setTorrentStatus] = useState<TorrentStreamStatus | null>(null)
   const torrentActiveRef = useRef(false)
-  // Torrent start overlay: live peers/speed/buffered + elapsed seconds,
-  // so the wait visibly moves every second and never reads as frozen.
+  // Torrent start: clean 15 s countdown plate (no peers/speed numbers).
   const [torrentStarting, setTorrentStarting] = useState(false)
-  const [torrentStartStatus, setTorrentStartStatus] =
-    useState<TorrentStreamStatus | null>(null)
   const [torrentStartElapsed, setTorrentStartElapsed] = useState(0)
   const torrentStartCancelledRef = useRef(false)
   const [torrentNextSource, setTorrentNextSource] = useState<string | null>(null)
@@ -1414,18 +1506,14 @@ export default function App() {
     inTauri,
   ])
 
-  // While a torrent starts, poll its live status twice a second and
-  // tick elapsed seconds — the overlay numbers always move.
+  // While a torrent starts, tick the 15 s countdown. The backend
+  // keeps buffering past 0 (Wait longer / background pill), so this
+  // timer only drives the plate, never the session.
   useEffect(() => {
     if (!torrentStarting) return
     setTorrentWaitExpired(false)
     setTorrentStartElapsed(0)
-    setTorrentStartStatus(null)
     const startedAt = Date.now()
-    const poll = () =>
-      getTorrentStreamStatus().then(setTorrentStartStatus).catch(() => {})
-    poll()
-    const statusTimer = setInterval(poll, 500)
     const tickTimer = setInterval(() => {
       const elapsed = Math.floor((Date.now() - startedAt) / 1000)
       setTorrentStartElapsed(elapsed)
@@ -1435,10 +1523,7 @@ export default function App() {
         setTorrentWaitExpired(true)
       }
     }, 250)
-    return () => {
-      clearInterval(statusTimer)
-      clearInterval(tickTimer)
-    }
+    return () => clearInterval(tickTimer)
   }, [torrentStarting, torrentCountdownRound])
 
   const cancelTorrentStart = () => {
@@ -1562,7 +1647,7 @@ export default function App() {
         .finally(() => {
           inFlight = false
         })
-      // Torrent overlay: while a torrent stream feeds the player, poll
+      // While a torrent stream feeds the player, poll
       // its download progress for the status line on the detail page
       // (the player itself is a separate Android activity, so the
       // frontend can't overlay onto it).
@@ -1581,8 +1666,8 @@ export default function App() {
                 // on the detail page (visible when player closes).
                 torrentDeadTicksRef.current = 0
                 void stopTorrentIfActive()
+                // Sorry page alone says it — no duplicate toast.
                 setTorrentStartFailed(true)
-                showToast("Peers aren't available right now — try another source")
               }
             } else {
               torrentDeadTicksRef.current = 0
@@ -2357,7 +2442,6 @@ export default function App() {
   const startInAppTorrent = async (
     magnet: string,
     sizeBytes: number | null,
-    noExternalFallback = false,
     choice?: {
       fileIdx?: number | null
       season?: number | null
@@ -2399,8 +2483,8 @@ export default function App() {
         void stopTorrentStream().catch(() => {})
         return null
       }
-      // Overlay stays up ("Almost ready…") until the caller launches
-      // the player and clears it — no silent gap.
+      // Countdown plate stays up until the caller launches the
+      // player and clears it — no silent gap.
       return info
     } catch (e) {
       setTorrentStarting(false)
@@ -2509,8 +2593,7 @@ export default function App() {
       // in a torrent app instead (startInAppTorrent handles it).
       if (isTorrentRelease(rel)) {
         // Next best source across every provider, ready if this
-        // torrent has no peers — auto-try it, and offer it in the
-        // loading overlay while waiting.
+        // torrent has no peers — offer it on the sorry page.
         const pools: { owner: SwitchCandidate | null; rel: Release }[] = [
           ...allReleases.map((r) => ({ owner: null, rel: r })),
           ...[...alternatives, ...drawerAlternatives]
@@ -2545,7 +2628,6 @@ export default function App() {
         const info = await startInAppTorrent(
           rel.mirrors[0]?.resolver_url ?? '',
           rel.size_bytes,
-          !!nextBest,
           {
             fileIdx: rel.file_idx,
             season: selectedSeason,
@@ -2762,7 +2844,6 @@ export default function App() {
         const info = await startInAppTorrent(
           nextRel.mirrors[0]?.resolver_url ?? '',
           nextRel.size_bytes,
-          false,
           {
             fileIdx: nextRel.file_idx,
             season: target.se,
@@ -2886,6 +2967,11 @@ export default function App() {
           release: rel,
         })
         showToast(`Download started: ${item.title}`)
+        // After the started toast so the quiet mobile-data note is
+        // the one that stays visible (first attempt only).
+        if (recovery.sameTries === 0 && recovery.triedUrls.length === 0) {
+          notifyLargeOnMobileData(rel.size_bytes)
+        }
         setPage('downloads')
       } catch (e) {
         // Same flaky-mirror recovery as Play: retry twice, then the
@@ -2922,9 +3008,6 @@ export default function App() {
           onConfirm: () => void handleDownload(rel),
         })
       }
-    }
-    if (recovery.sameTries === 0 && recovery.triedUrls.length === 0) {
-      notifyLargeOnMobileData(rel.size_bytes)
     }
     // A preview copy is only 15 minutes — never file it as the full
     // movie without the user knowing.
