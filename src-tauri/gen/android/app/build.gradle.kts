@@ -24,6 +24,10 @@ android {
         targetSdk = 36
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
         versionName = tauriProperties.getProperty("tauri.android.versionName", "1.0")
+        // arm64 only — no armv7/x86 native copies in the APK.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
     buildTypes {
         getByName("debug") {
@@ -33,9 +37,6 @@ android {
             isMinifyEnabled = false
             packaging {
                 jniLibs.keepDebugSymbols.add("*/arm64-v8a/*.so")
-                jniLibs.keepDebugSymbols.add("*/armeabi-v7a/*.so")
-                jniLibs.keepDebugSymbols.add("*/x86/*.so")
-                jniLibs.keepDebugSymbols.add("*/x86_64/*.so")
             }
         }
         getByName("release") {
@@ -75,6 +76,17 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-dash:$media3Version")
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
+    // FFmpeg audio decoder (Jellyfin's prebuilt of Google's media3
+    // decoder-ffmpeg, which Google only ships as source). Torrent
+    // releases commonly use DTS / AC-3 / E-AC-3 / TrueHD audio that most
+    // phones cannot decode in hardware — without this, ExoPlayer drops
+    // the audio track silently (video plays, no sound). PlayerActivity
+    // already uses EXTENSION_RENDERER_MODE_PREFER, so the factory picks
+    // up FfmpegAudioRenderer by reflection; no Kotlin change needed.
+    // Version tracks media3 (1.5.0+1 for media3 1.5.x; Gradle resolves
+    // its media3-decoder dependency up to 1.5.1). Licence note lives in
+    // Settings → About → Licences (FFmpeg LGPL, Jellyfin artifact GPL-3.0).
+    implementation("org.jellyfin.media3:media3-ffmpeg-decoder:1.5.0+1")
 
     implementation("androidx.webkit:webkit:1.14.0")
     implementation("androidx.appcompat:appcompat:1.7.1")

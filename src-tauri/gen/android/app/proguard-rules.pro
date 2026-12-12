@@ -19,3 +19,9 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+# Tauri registers the Android plugin by class NAME from Rust
+# (register_android_plugin("com.moviebox.gui", "PlayerPlugin")) and
+# calls its @Command methods reflectively — R8 must not rename or
+# shrink our own classes, or the player/downloads bridge breaks at
+# runtime even though the build succeeds.
+-keep class com.moviebox.gui.** { *; }
