@@ -27,6 +27,20 @@ export interface AppUpdateCardProps {
   onDismissUpdate?: () => void
   /** Bring back a dismissed update notice. */
   onShowUpdate?: () => void
+  /** Tester preview build: stable updates cannot install over it
+   * (preview versionCode is far higher — Android refuses the downgrade),
+   * so never offer one; point at Tester previews instead. */
+  isPreviewBuild?: boolean
+}
+
+/** True when `latest` is a newer version than `current` (simple semver). */
+function isNewerVersion(latest: string, current: string): boolean {
+  const a = latest.split('.').map((n) => parseInt(n, 10) || 0)
+  const b = current.split('.').map((n) => parseInt(n, 10) || 0)
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0)
+  }
+  return false
 }
 
 function formatCheckedAt(epochSecs: number): string {
@@ -62,9 +76,14 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
     dismissed,
     onDismissUpdate,
     onShowUpdate,
+    isPreviewBuild,
   } = props
 
-  const available = info?.update_available ?? false
+  const available = (info?.update_available ?? false) && !isPreviewBuild
+  const newerButUnavailable =
+    !!info?.latest_version &&
+    !info.update_available &&
+    isNewerVersion(info.latest_version, currentVersion)
 
   return (
     <LiquidGlass radius={26} bezelWidth={18} refract>
@@ -224,8 +243,20 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
           </div>
         )}
 
-        {info && !available && !info.throttled && (
+        {isPreviewBuild && (
+          <p className="text-[11px] text-[#8A8F98]">
+            Tester preview build — stable updates can’t install over a preview. Get
+            newer previews from Tester previews in Settings.
+          </p>
+        )}
+        {info && !available && !info.throttled && !isPreviewBuild && !newerButUnavailable && (
           <p className="text-[11px] text-[#8A8F98]">You are on the latest version.</p>
+        )}
+        {newerButUnavailable && !isPreviewBuild && (
+          <p className="text-[11px] text-[#8A8F98]">
+            v{info?.latest_version} is out, but no installable file was found for this
+            device yet — check again later.
+          </p>
         )}
         {info?.throttled && (
           <p className="text-[11px] text-[#8A8F98]">
