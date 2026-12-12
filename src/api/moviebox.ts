@@ -427,10 +427,7 @@ export async function playMedia(req: {
   return invoke<string>('play_media', { req })
 }
 
-// --- Chunk 3: Stremio addon presets, debrid keys, magnet intents ---------
-// UiAddon deliberately has NO debrid key field: the backend keeps the key
-// inside the manifest URL in addons_config.json and only ever reports
-// which provider (if any) is set, via debrid_provider.
+// --- Chunk 3: Stremio addon presets, magnet intents ---------
 export interface UiAddon {
   manifest_url: string
   name: string
@@ -440,7 +437,6 @@ export interface UiAddon {
   provides_stream: boolean
   provides_catalog: boolean
   provides_meta: boolean
-  debrid_provider: string | null
   is_core: boolean
 }
 
@@ -450,14 +446,6 @@ export async function getAddons(): Promise<UiAddon[]> {
 
 export async function installAddonPreset(preset: string): Promise<UiAddon[]> {
   return invoke<UiAddon[]>('install_addon_preset', { preset })
-}
-
-export async function setAddonDebrid(
-  manifestUrl: string,
-  provider: string,
-  key: string,
-): Promise<UiAddon[]> {
-  return invoke<UiAddon[]>('set_addon_debrid', { manifestUrl, provider, key })
 }
 
 export async function removeAddon(manifestUrl: string): Promise<UiAddon[]> {
