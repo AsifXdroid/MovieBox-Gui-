@@ -288,99 +288,26 @@
   contain-intrinsic-size: auto 250px;
 }
 
-/* Popcorn loading animation (torrent countdown plate; mirrors the
-   Android player's popcorn loading screen). Kernels pop one by one on
-   staggered phases: up in an arc with a spin, down beside the bucket,
-   a small squash-and-bounce landing, then fade — never a straight
-   rise-and-vanish. --dx/--dy/--rot set each kernel's arc. The bucket
-   wiggles on its base, steam puffs rise, the mound jiggles, and the
-   shadow breathes with it, all on the same 2s loop. */
-@keyframes popcornPop {
-  0% {
-    transform: translate(0, 0) scale(0.45) rotate(0deg);
-    opacity: 0;
-  }
-  10% {
-    transform: translate(calc(var(--dx, 0px) * 0.15), calc(var(--dy, -44px) * 0.2)) scale(0.9) rotate(calc(var(--rot, 0deg) * 0.2));
-    opacity: 1;
-  }
-  30% {
-    transform: translate(calc(var(--dx, 0px) * 0.45), calc(var(--dy, -44px) * 0.75)) scale(1.05) rotate(calc(var(--rot, 0deg) * 0.5));
-    opacity: 1;
-  }
-  48% {
-    transform: translate(calc(var(--dx, 0px) * 0.75), var(--dy, -44px)) scale(1) rotate(calc(var(--rot, 0deg) * 0.8));
-    opacity: 1;
-  }
-  62% {
-    transform: translate(calc(var(--dx, 0px) * 0.92), -8px) scale(0.98) rotate(var(--rot, 0deg));
-    opacity: 1;
-  }
-  72% {
-    transform: translate(var(--dx, 0px), 6px) scale(1.08, 0.82) rotate(var(--rot, 0deg));
-    opacity: 1;
-  }
-  80% {
-    transform: translate(var(--dx, 0px), -4px) scale(0.95, 1.05) rotate(var(--rot, 0deg));
-    opacity: 1;
-  }
-  88% {
-    transform: translate(var(--dx, 0px), 2px) scale(1, 0.9) rotate(var(--rot, 0deg));
-    opacity: 1;
-  }
-  100% {
-    transform: translate(var(--dx, 0px), 4px) scale(0.85) rotate(var(--rot, 0deg));
-    opacity: 0;
-  }
+/* Playora loading: soft paper-leaf branding. The logo breathes
+   gently (slow scale + opacity) with a thin line under it.
+   Small places use a quiet spinning circle instead. */
+@keyframes playoraBreathe {
+  0%, 100% { transform: scale(1); opacity: 0.82; }
+  50% { transform: scale(1.045); opacity: 1; }
 }
-.popcorn-kernel {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: popcornPop 2s cubic-bezier(0.34, 1.3, 0.5, 1) infinite;
-  will-change: transform, opacity;
+.playora-breathe {
+  animation: playoraBreathe 2.4s ease-in-out infinite;
 }
-@keyframes popcornBob {
-  0%, 100% { transform: translateY(0) rotate(0deg); }
-  25% { transform: translateY(-3px) rotate(-1.6deg); }
-  50% { transform: translateY(0) rotate(0deg); }
-  75% { transform: translateY(-2px) rotate(1.6deg); }
-}
-.popcorn-bucket {
-  transform-box: fill-box;
-  transform-origin: 50% 100%;
-  animation: popcornBob 2s ease-in-out infinite;
-}
-@keyframes popcornSteam {
-  0% { transform: translate(0, 0) scale(0.5); opacity: 0; }
-  25% { opacity: 0.45; }
-  100% { transform: translate(var(--sx, 0px), -26px) scale(1.6); opacity: 0; }
-}
-.popcorn-steam {
-  transform-box: fill-box;
-  transform-origin: center;
-  opacity: 0;
-  animation: popcornSteam 2s ease-out infinite;
-}
-@keyframes popcornMound {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.07); }
-}
-.popcorn-mound {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: popcornMound 2s ease-in-out infinite;
-}
-@keyframes popcornShadow {
-  0%, 100% { transform: scaleX(1); opacity: 0.35; }
-  50% { transform: scaleX(0.92); opacity: 0.25; }
-}
-.popcorn-shadow {
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: popcornShadow 2s ease-in-out infinite;
+.playora-line {
+  display: block;
+  width: 56px;
+  height: 1px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, rgba(255,255,255,0.45), transparent);
+  animation: playoraBreathe 2.4s ease-in-out infinite;
 }
 @media (prefers-reduced-motion: reduce) {
-  .popcorn-kernel, .popcorn-bucket, .popcorn-steam, .popcorn-mound, .popcorn-shadow {
+  .playora-breathe, .playora-line {
     animation: none;
   }
 }
