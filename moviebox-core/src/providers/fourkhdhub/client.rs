@@ -98,6 +98,42 @@ impl FourKHdHubClient {
         parser::parse_search(&self.base_url, &html)
     }
 
+    /// Latest-releases listing page (empty search = front page; page 2+
+    /// uses the site's own `pagex` pagination, verified live 2026-12-12).
+    pub async fn latest_catalog(
+        &self,
+        page: usize,
+    ) -> Result<Vec<CatalogItem>, FourKHdHubError> {
+        let mut url = self.base_url.clone();
+        url.query_pairs_mut().append_pair("s", "");
+        if page > 1 {
+            url.query_pairs_mut()
+                .append_pair("pagex", &page.to_string());
+        }
+        let html = self.fetch_text(url).await?;
+        parser::parse_search(&self.base_url, &html)
+    }
+
+    /// The site's real ANIME category listing
+    /// (`/category/anime/`, 18 cards/page, verified live 2026-12-12) —
+    /// same card markup as search, so the search parser applies.
+    pub async fn anime_catalog(
+        &self,
+        page: usize,
+    ) -> Result<Vec<CatalogItem>, FourKHdHubError> {
+        let mut url = self
+            .base_url
+            .join("category/anime/")
+            .map_err(|_| FourKHdHubError::InvalidUrl(self.base_url.to_string()))?;
+        if page > 1 {
+            url.query_pairs_mut()
+                .append_pair("catx", "anime")
+                .append_pair("pagex", &page.to_string());
+        }
+        let html = self.fetch_text(url).await?;
+        parser::parse_search(&self.base_url, &html)
+    }
+
     async fn fetch_cached_page(&self, id: &str) -> Result<String, FourKHdHubError> {
         let url = self.provider_url(id)?;
         let key = url.as_str().to_string();
@@ -470,6 +506,8 @@ mod tests {
             episode: None,
             mirrors: Vec::new(),
             resource_id: None,
+            file_idx: None,
+            seeders: None,
         };
         assert!(
             client
