@@ -202,6 +202,76 @@ fn merge_search_results(
     entries.into_iter().map(|entry| entry.item).collect()
 }
 
+/// Merge per-provider browse catalogs into one balanced feed: providers
+/// are interleaved round-robin (one card each per cycle) so no single
+/// provider dominates, and the same title+type+compatible year from
+/// several providers collapses into one card at its earliest slot,
+/// keeping the richest metadata. Opening the card loads every source.
+fn merge_browse_results(grouped: Vec<(ProviderKind, Vec<CatalogItem>)>) -> Vec<CatalogItem> {
+    struct Entry {
+        item: CatalogItem,
+        slot: usize,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let max_len = grouped.iter().map(|(_, items)| items.len()).max().unwrap_or(0);
+    let mut slot = 0usize;
+    for index in 0..max_len {
+        for (_, items) in &grouped {
+            let Some(item) = items.get(index) else {
+                continue;
+            };
+            let norm = normalize_title(&item.title);
+            let year = catalog_year(item);
+            let existing = entries.iter_mut().find(|entry| {
+                normalize_title(&entry.item.title) == norm
+                    && entry.item.media_type == item.media_type
+                    && match (catalog_year(&entry.item), year) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    }
+            });
+            match existing {
+                Some(entry) => {
+                    if search_provider_priority(item.id.provider)
+                        < search_provider_priority(entry.item.id.provider)
+                    {
+                        let poster = entry.item.poster_url.take();
+                        let old_year = entry.item.year.take();
+                        let seasons = entry.item.season_count;
+                        entry.item = item.clone();
+                        if entry.item.poster_url.is_none() {
+                            entry.item.poster_url = poster;
+                        }
+                        if entry.item.year.is_none() {
+                            entry.item.year = old_year;
+                        }
+                        if entry.item.season_count.is_none() {
+                            entry.item.season_count = seasons;
+                        }
+                    } else {
+                        if entry.item.poster_url.is_none() {
+                            entry.item.poster_url = item.poster_url.clone();
+                        }
+                        if entry.item.year.is_none() {
+                            entry.item.year = item.year.clone();
+                        }
+                        if entry.item.season_count.is_none() {
+                            entry.item.season_count = item.season_count;
+                        }
+                    }
+                }
+                None => entries.push(Entry {
+                    item: item.clone(),
+                    slot,
+                }),
+            }
+            slot += 1;
+        }
+    }
+    entries.sort_by_key(|entry| entry.slot);
+    entries.into_iter().map(|entry| entry.item).collect()
+}
+
 impl MovieBoxService {
     pub fn new() -> Self {
         let http_client = crate::net::http_client_builder()
@@ -377,6 +447,235 @@ impl MovieBoxService {
             );
         });
         Ok(items)
+    }
+
+    /// Addon catalog with a Stremio extra (e.g. `genre=Animation`,
+    /// `skip=50`). The extra is part of the cache key so a genre page
+    /// never serves the plain top catalog or vice versa.
+    pub async fn fetch_addon_catalog_extra(
+        &self,
+        manifest_url: &str,
+        r#type: &str,
+        catalog_id: &str,
+        extra: &str,
+    ) -> Result<Vec<CatalogItem>, String> {
+        let cache_id = format!("{catalog_id}/{extra}");
+        let manifest_clone = manifest_url.to_string();
+        let type_clone = r#type.to_string();
+        let cache_clone = cache_id.clone();
+        if let Ok(Some(cached)) = tokio::task::spawn_blocking(move || {
+            crate::cache::get_addon_catalog_cache_typed(&manifest_clone, &type_clone, &cache_clone)
+        })
+        .await
+        {
+            return Ok(cached);
+        }
+        let base_url = crate::providers::addons::AddonClient::base_addon_url(manifest_url);
+        let metas = self
+            .addon_client
+            .fetch_catalog(&base_url, r#type, catalog_id, Some(extra))
+            .await
+            .map_err(|e| e.to_string())?;
+        let items: Vec<CatalogItem> = metas
+            .iter()
+            .map(crate::providers::addons::adapter::meta_to_catalog_item)
+            .collect();
+        let manifest_clone = manifest_url.to_string();
+        let type_clone = r#type.to_string();
+        let items_clone = items.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::cache::set_addon_catalog_cache_typed(
+                &manifest_clone,
+                &type_clone,
+                &cache_id,
+                &items_clone,
+            );
+        });
+        Ok(items)
+    }
+
+    /// One provider's genuine browse catalog. `anime` selects each
+    /// provider's real anime source:
+    /// - Dramachi: newest additions filtered on category/content=anime
+    /// - 4KHDHub: its /category/anime/ listing
+    /// - Addons: Cinemeta top catalog with genre=Animation (verified
+    ///   live; Animation genre, so some western animation is included)
+    /// - MovieBox: homepage subjects whose own genre says Animation
+    ///   (no verified anime tab; empty when none carry the genre)
+    async fn provider_browse_catalog(
+        &self,
+        provider: ProviderKind,
+        page: usize,
+        anime: bool,
+    ) -> Result<Vec<CatalogItem>, ProviderError> {
+        match provider {
+            ProviderKind::MovieBox => {
+                let payload = self
+                    .client
+                    .get_homepage("2", page)
+                    .await
+                    .map_err(ProviderError::from)?;
+                if anime {
+                    Ok(crate::providers::moviebox::adapt::moviebox_homepage_anime_json_to_catalog(&payload))
+                } else {
+                    Ok(crate::providers::moviebox::adapt::moviebox_homepage_json_to_catalog(&payload).0)
+                }
+            }
+            ProviderKind::FourKHdHub => {
+                let fourk = self.fourk_client.as_ref().ok_or_else(|| {
+                    ProviderError::Unavailable("4KHDHub is unavailable".to_string())
+                })?;
+                if anime {
+                    fourk.anime_catalog(page).await.map_err(ProviderError::from)
+                } else {
+                    fourk.latest_catalog(page).await.map_err(ProviderError::from)
+                }
+            }
+            ProviderKind::Dramachi => {
+                if anime {
+                    self.dramachi_client
+                        .anime_catalog(page)
+                        .await
+                        .map_err(ProviderError::from)
+                } else {
+                    self.dramachi_client
+                        .recent_catalog(page)
+                        .await
+                        .map_err(ProviderError::from)
+                }
+            }
+            ProviderKind::Addons => {
+                let catalog_addons: Vec<_> = crate::config::load_addons()
+                    .into_iter()
+                    .filter(|a| a.enabled && a.provides_catalog)
+                    .collect();
+                if catalog_addons.is_empty() {
+                    return Err(ProviderError::Unavailable(
+                        "No catalog addon enabled".to_string(),
+                    ));
+                }
+                let skip = (page.max(1) - 1) * 50;
+                let extra = if anime {
+                    if skip > 0 {
+                        format!("genre=Animation&skip={skip}")
+                    } else {
+                        "genre=Animation".to_string()
+                    }
+                } else if skip > 0 {
+                    format!("skip={skip}")
+                } else {
+                    String::new()
+                };
+                let mut combined = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                for addon in &catalog_addons {
+                    for r#type in ["series", "movie"] {
+                        let result = if extra.is_empty() {
+                            self.fetch_addon_catalog(&addon.manifest_url, r#type, "top")
+                                .await
+                        } else {
+                            self.fetch_addon_catalog_extra(
+                                &addon.manifest_url,
+                                r#type,
+                                "top",
+                                &extra,
+                            )
+                            .await
+                        };
+                        if let Ok(items) = result {
+                            for item in items {
+                                if seen.insert(item.id.clone()) {
+                                    combined.push(item);
+                                }
+                            }
+                        }
+                    }
+                }
+                if combined.is_empty() {
+                    return Err(ProviderError::Unavailable(
+                        "Stremio catalog unavailable".to_string(),
+                    ));
+                }
+                Ok(combined)
+            }
+            ProviderKind::BdixCircleFtp | ProviderKind::BdixDhakaFlix => Err(
+                ProviderError::Unavailable("BDIX has no browse catalog".to_string()),
+            ),
+        }
+    }
+
+    /// Merged Browse feed: every enabled provider together, balanced
+    /// round-robin, duplicates merged into one card. `anime` selects
+    /// each provider's anime source (see provider_browse_catalog).
+    /// One slow/down provider never hides the others.
+    pub async fn merged_browse_catalog(
+        &self,
+        enabled: &[ProviderKind],
+        page: usize,
+        anime: bool,
+    ) -> Result<Vec<CatalogItem>, ProviderError> {
+        let mut providers: Vec<ProviderKind> = Vec::new();
+        for provider in enabled {
+            if provider.is_bdix() || providers.contains(provider) {
+                continue;
+            }
+            if *provider == ProviderKind::Addons
+                && !crate::config::load_addons()
+                    .iter()
+                    .any(|a| a.enabled && a.provides_catalog)
+            {
+                continue;
+            }
+            providers.push(*provider);
+        }
+        if providers.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Anime-native first so the feed opens with real anime; the
+        // round-robin keeps every provider equally present after that.
+        if anime {
+            providers.sort_by_key(|p| match p {
+                ProviderKind::Dramachi => 0,
+                ProviderKind::FourKHdHub => 1,
+                ProviderKind::Addons => 2,
+                ProviderKind::MovieBox => 3,
+                _ => 4,
+            });
+        }
+        let fetches = providers.iter().copied().map(|provider| async move {
+            let result = tokio::time::timeout(
+                Duration::from_secs(12),
+                self.provider_browse_catalog(provider, page, anime),
+            )
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(_) => Err(ProviderError::Network(format!(
+                    "{} browse timed out",
+                    provider.label()
+                ))),
+            };
+            (provider, result)
+        });
+        let mut grouped: Vec<(ProviderKind, Vec<CatalogItem>)> = Vec::new();
+        let mut first_error: Option<ProviderError> = None;
+        for (provider, result) in futures::future::join_all(fetches).await {
+            match result {
+                Ok(items) if !items.is_empty() => grouped.push((provider, items)),
+                Ok(_) => {}
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        if grouped.is_empty() {
+            return Err(first_error.unwrap_or_else(|| {
+                ProviderError::Unavailable("Browse is unavailable".to_string())
+            }));
+        }
+        Ok(merge_browse_results(grouped))
     }
 
     pub async fn details_typed(
@@ -1613,5 +1912,54 @@ mod tests {
         assert_eq!(merged[0].title, "Black Clover");
         assert_eq!(merged[1].id.provider, ProviderKind::MovieBox);
         assert_eq!(merged[1].poster_url.as_deref(), Some("poster.jpg"));
+    }
+
+    #[test]
+    fn test_merge_browse_results_interleaves_and_dedupes() {
+        let item = |provider: ProviderKind, id: &str, title: &str| CatalogItem {
+            id: crate::providers::models::ProviderMediaId {
+                provider,
+                value: id.to_string(),
+            },
+            title: title.to_string(),
+            media_type: MediaType::Series,
+            year: Some("2024".to_string()),
+            poster_url: None,
+            season_count: None,
+        };
+        let merged = merge_browse_results(vec![
+            (
+                ProviderKind::Dramachi,
+                vec![
+                    item(ProviderKind::Dramachi, "d1", "Solo Leveling"),
+                    item(ProviderKind::Dramachi, "d2", "Frieren"),
+                    item(ProviderKind::Dramachi, "d3", "Kaiju No. 8"),
+                ],
+            ),
+            (
+                ProviderKind::FourKHdHub,
+                vec![
+                    item(ProviderKind::FourKHdHub, "k1", "Overgeared"),
+                    item(ProviderKind::FourKHdHub, "k2", "Solo Leveling"),
+                ],
+            ),
+            (
+                ProviderKind::Addons,
+                vec![item(ProviderKind::Addons, "a1", "Black Clover")],
+            ),
+        ]);
+        let titles: Vec<&str> = merged.iter().map(|i| i.title.as_str()).collect();
+        // Round-robin: one card per provider per cycle, duplicate
+        // "Solo Leveling" merged into its earliest slot.
+        assert_eq!(
+            titles,
+            vec![
+                "Solo Leveling",
+                "Overgeared",
+                "Black Clover",
+                "Frieren",
+                "Kaiju No. 8"
+            ]
+        );
     }
 }
