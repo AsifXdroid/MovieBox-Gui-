@@ -1,4 +1,4 @@
-use crate::providers::addons::models::InstalledAddon;
+use crate::providers::addons::models::{strip_legacy_debrid_segment, InstalledAddon};
 use crate::providers::models::ProviderKind;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -22,6 +22,10 @@ pub struct Config {
     pub streaming_enabled: bool,
     pub tv_enabled: bool,
     pub addons_enabled: bool,
+    /// First-run Torrentio auto-install already done (see `load_addons`).
+    /// Once true, Torrentio is never re-seeded — so removing it via the
+    /// Settings toggle sticks. Default false for fresh and old configs.
+    pub torrentio_seeded: bool,
     pub default_player: Option<String>,
     pub player_quality: String,
     pub captions_enabled: bool,
@@ -62,6 +66,7 @@ impl Default for Config {
             streaming_enabled: true,
             tv_enabled: true,
             addons_enabled: false,
+            torrentio_seeded: false,
             default_player: None,
             player_quality: "auto".to_string(),
             captions_enabled: true,
@@ -369,7 +374,50 @@ pub fn load_addons() -> Vec<InstalledAddon> {
             }
         }
     }
+
+    // Legacy migration: any stored `<provider>=<key>` debrid segment is
+    // stripped from manifest URLs on load, so old configs keep working
+    // as plain free Torrentio instead of carrying a key.
+    let mut changed = false;
+    for a in &mut list {
+        let stripped = strip_legacy_debrid_segment(&a.manifest_url);
+        if stripped != a.manifest_url {
+            a.manifest_url = stripped;
+            changed = true;
+        }
+    }
+
+    // First-run Torrentio auto-install (free-only): when no Torrentio
+    // entry is configured yet, install + enable the free Torrentio preset
+    // so streams work with no manual addon setup. Seeded exactly once —
+    // `torrentio_seeded` in config.json records it — so a user who
+    // removes Torrentio via the Settings toggle is never re-seeded, and
+    // the check never duplicates the entry. The aggregator gates on the
+    // stored `provides_stream` flag and fetches the manifest live from
+    // the URL at query time, so no manifest fetch is needed to install.
+    let torrentio_key = addon_url_key(InstalledAddon::TORRENTIO_MANIFEST);
+    if !list.iter().any(|a| addon_url_key(&a.manifest_url) == torrentio_key)
+        && !load().torrentio_seeded
+    {
+        list.push(InstalledAddon::torrentio_default());
+        changed = true;
+        update(|cfg| {
+            cfg.torrentio_seeded = true;
+        });
+    }
+    if changed {
+        save_addons(&list);
+    }
     list
+}
+
+/// Normalized manifest URL for addon identity: legacy debrid segments
+/// stripped, lowercased, trailing slashes trimmed.
+fn addon_url_key(manifest_url: &str) -> String {
+    strip_legacy_debrid_segment(manifest_url.trim())
+        .to_ascii_lowercase()
+        .trim_end_matches('/')
+        .to_string()
 }
 
 pub fn save_addons(addons: &[InstalledAddon]) {
