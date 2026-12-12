@@ -1,18 +1,31 @@
 package com.moviebox.gui
 
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
 import android.graphics.drawable.LayerDrawable
 import android.media.AudioManager
+import android.media.audiofx.LoudnessEnhancer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
+import android.util.Rational
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
@@ -25,9 +38,11 @@ import android.widget.ImageView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.OptIn
+import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
 import androidx.core.view.WindowCompat
@@ -41,12 +56,14 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.AspectRatioFrameLayout
@@ -55,6 +72,7 @@ import androidx.media3.ui.PlayerView
 import java.io.File
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.log10
 import kotlin.math.roundToInt
 
 @OptIn(UnstableApi::class)
@@ -114,6 +132,12 @@ class PlayerActivity : AppCompatActivity() {
 
     private const val STATE_POSITION = "state_position"
     private const val STATE_PLAY_WHEN_READY = "state_play_when_ready"
+
+    // Picture-in-picture RemoteActions come back through this broadcast.
+    private const val ACTION_PIP_CONTROL = "com.moviebox.gui.PIP_CONTROL"
+    private const val EXTRA_PIP_ACTION = "extra_pip_action"
+    private const val PIP_ACTION_PLAY_PAUSE = 1
+    private const val PIP_ACTION_NEXT = 2
   }
 
   private var exoPlayer: ExoPlayer? = null
@@ -123,6 +147,7 @@ class PlayerActivity : AppCompatActivity() {
   private lateinit var episodeBar: LinearLayout
   private lateinit var prevEpBtn: TextView
   private lateinit var nextEpBtn: TextView
+  private lateinit var pipBtn: TextView
   private lateinit var settingsBtn: TextView
   private lateinit var settingsSheet: ScrollView
   private lateinit var errorBox: LinearLayout
@@ -135,6 +160,9 @@ class PlayerActivity : AppCompatActivity() {
   private lateinit var gestureTrackLayout: FrameLayout
   private lateinit var gesturePctText: TextView
   private lateinit var seekHud: TextView
+  // Persistent "2x" pill while press-and-hold speed is active (seekHud
+  // auto-hides, so it cannot carry this).
+  private lateinit var speedHud: TextView
 
   private lateinit var audioManager: AudioManager
 
@@ -173,6 +201,26 @@ class PlayerActivity : AppCompatActivity() {
 
   private var brightnessPref: Float = -1f // -1 = system default
   private var volumePref: Float = 1.0f
+
+  // Volume boost beyond system max: 100 = off, up to 200. Persisted in
+  // the same SharedPreferences as the preferred audio language.
+  private var volumeBoostPct: Int = 100
+  private var loudnessEnhancer: LoudnessEnhancer? = null
+  private var enhancerSessionId: Int = 0 // C.AUDIO_SESSION_ID_UNSET
+  private var boostUnavailableShown: Boolean = false
+  private var boostSeekBar: SeekBar? = null
+  private var boostValueText: TextView? = null
+  private var updatingBoostUi: Boolean = false
+
+  // Press-and-hold 2x state (fields so releasePlayer can always undo it).
+  private var holdSpeedActive: Boolean = false
+  private var speedBeforeHold: Float = 1f
+
+  // Picture-in-picture state. Video size feeds the PiP aspect ratio.
+  private var inPipMode: Boolean = false
+  private var pipReceiverRegistered: Boolean = false
+  private var videoWidthPx: Int = 0
+  private var videoHeightPx: Int = 0
 
   private data class QualityOption(
     val label: String,
@@ -298,6 +346,7 @@ class PlayerActivity : AppCompatActivity() {
     hideSystemBars()
 
     audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    volumeBoostPct = audioPrefs().getInt("volume_boost_pct", 100).coerceIn(100, 200)
 
     resetState()
     readIntent(intent)
@@ -382,12 +431,23 @@ class PlayerActivity : AppCompatActivity() {
       layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
     }
 
+    // Plain-word PiP button; hidden entirely where PiP is unavailable
+    // (pre-Android 8 or no FEATURE_PICTURE_IN_PICTURE).
+    pipBtn = makeGlassButton("PiP") { enterPip() }.apply {
+      layoutParams = LinearLayout.LayoutParams(
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+        LinearLayout.LayoutParams.WRAP_CONTENT,
+      ).apply { rightMargin = dp(8) }
+      visibility = if (pipSupported()) View.VISIBLE else View.GONE
+    }
+
     settingsBtn = makeIconGlassButton("⚙") {
       toggleSettingsSheet()
     }
 
     topBar.addView(backBtn)
     topBar.addView(titleView)
+    topBar.addView(pipBtn)
     topBar.addView(settingsBtn)
     root.addView(topBar)
 
@@ -504,6 +564,24 @@ class PlayerActivity : AppCompatActivity() {
     }
     root.addView(seekHud)
 
+    // --- Press-and-hold 2x Pill (stays up while the finger is down) ---
+    speedHud = TextView(this).apply {
+      text = "2x"
+      textSize = 14f
+      setTypeface(null, Typeface.BOLD)
+      setTextColor(Color.WHITE)
+      gravity = Gravity.CENTER
+      setPadding(dp(18), dp(10), dp(18), dp(10))
+      background = glassSurfaceDrawable(999, elevated = true)
+      visibility = View.GONE
+      layoutParams = FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+        FrameLayout.LayoutParams.WRAP_CONTENT,
+        Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+      ).apply { topMargin = dp(64) }
+    }
+    root.addView(speedHud)
+
     // --- Error Box ---
     errorBox = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
@@ -575,8 +653,9 @@ class PlayerActivity : AppCompatActivity() {
 
     // Sync topBar + episodeBar with ExoPlayer controller visibility.
     playerView.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
-      topBar.visibility = visibility
-      episodeBar.visibility = visibility
+      // PiP window shows video only; never resurrect the bars there.
+      topBar.visibility = if (inPipMode) View.GONE else visibility
+      episodeBar.visibility = if (inPipMode) View.GONE else visibility
       if (visibility != View.VISIBLE && settingsSheet.visibility == View.VISIBLE) {
         settingsSheet.visibility = View.GONE
         styleGlassPill(settingsBtn, active = false)
@@ -588,7 +667,9 @@ class PlayerActivity : AppCompatActivity() {
 
     setContentView(root)
     applyBrightness()
+    registerPipReceiver()
     initializePlayer()
+    updatePipParams()
   }
 
   private fun buildSettingsSheet(): ScrollView {
@@ -732,6 +813,47 @@ class PlayerActivity : AppCompatActivity() {
         row.addView(pill)
       }
     }
+
+    // 6. Volume Boost — gain past system max, 100% (off) to 200%.
+    // SeekBar steps are 5%: progress 0..20 maps to 100..200.
+    addSectionLabel("Volume Boost")
+    val boostRow = LinearLayout(this).apply {
+      orientation = LinearLayout.HORIZONTAL
+      gravity = Gravity.CENTER_VERTICAL
+    }
+    boostSeekBar = SeekBar(this).apply {
+      max = 20
+      progress = ((volumeBoostPct - 100) / 5).coerceIn(0, 20)
+      // Framework SeekBar tint setters exist since API 21 (minSdk 24).
+      progressTintList = ColorStateList.valueOf(Color.WHITE)
+      progressBackgroundTintList = ColorStateList.valueOf(0x44FFFFFF)
+      thumbTintList = ColorStateList.valueOf(Color.WHITE)
+      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+        override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
+          if (fromUser && !updatingBoostUi) {
+            setVolumeBoost(100 + progress * 5, persist = false)
+          }
+        }
+
+        override fun onStartTrackingTouch(bar: SeekBar?) {}
+
+        override fun onStopTrackingTouch(bar: SeekBar?) {
+          persistVolumeBoost()
+        }
+      })
+    }
+    boostValueText = TextView(this).apply {
+      text = boostLabel(volumeBoostPct)
+      textSize = 11.5f
+      setTypeface(null, Typeface.BOLD)
+      setTextColor(Color.parseColor("#F3F6FC"))
+      gravity = Gravity.END
+      layoutParams = LinearLayout.LayoutParams(dp(72), LinearLayout.LayoutParams.WRAP_CONTENT)
+    }
+    boostRow.addView(boostSeekBar)
+    boostRow.addView(boostValueText)
+    col.addView(boostRow)
 
     scroll.addView(col)
     return scroll
@@ -973,6 +1095,198 @@ class PlayerActivity : AppCompatActivity() {
     captionThemePills.forEach { (th, tv) -> styleGlassPill(tv, captionsEnabled && th == captionTheme) }
     speedPills.forEach { (idx, tv) -> styleGlassPill(tv, idx == speedIndex) }
     aspectPills.forEach { (idx, tv) -> styleGlassPill(tv, idx == aspectIndex) }
+    syncBoostUi()
+  }
+
+  private fun boostLabel(pct: Int): String = if (pct <= 100) "100% · Off" else "$pct%"
+
+  private fun syncBoostUi() {
+    updatingBoostUi = true
+    boostSeekBar?.progress = ((volumeBoostPct - 100) / 5).coerceIn(0, 20)
+    updatingBoostUi = false
+    boostValueText?.text = boostLabel(volumeBoostPct)
+  }
+
+  private fun setVolumeBoost(pct: Int, persist: Boolean) {
+    volumeBoostPct = pct.coerceIn(100, 200)
+    applyVolumeBoost()
+    syncBoostUi()
+    if (persist) persistVolumeBoost()
+  }
+
+  private fun persistVolumeBoost() {
+    audioPrefs().edit().putInt("volume_boost_pct", volumeBoostPct).apply()
+  }
+
+  /**
+   * Applies the boost through a LoudnessEnhancer on ExoPlayer's audio
+   * session. LoudnessEnhancer is a plain Android API (since API 19;
+   * minSdk here is 24) — Media3 1.5.1 has no built-in gain audio
+   * processor, so this avoids a custom AudioProcessor. Gain is capped
+   * at +6dB (200%): 20*log10(2) = 6.02dB, expressed in millibels.
+   * Signals past the sample range are compressed by the effect rather
+   * than hard-clipped. Some devices refuse the effect; that failure is
+   * caught and reported once in plain words, playback continues.
+   *
+   * The session id can be unset right after player creation; the
+   * AnalyticsListener in initializePlayer re-calls this when the real
+   * session arrives or changes (new media, quality switch, retry).
+   * NOTE: Player.Listener.onAudioSessionIdChanged does NOT exist in
+   * Media3 1.5.1 (it arrived in 1.8) — AnalyticsListener is the
+   * 1.5.1 route, same class of trap as setPreferredAudioLabels (#42).
+   */
+  private fun applyVolumeBoost() {
+    val sessionId = exoPlayer?.audioSessionId ?: 0
+    if (sessionId == 0) return // C.AUDIO_SESSION_ID_UNSET; listener retries
+    try {
+      if (volumeBoostPct <= 100) {
+        loudnessEnhancer?.enabled = false
+        return
+      }
+      var enhancer = loudnessEnhancer
+      if (enhancer == null || enhancerSessionId != sessionId) {
+        releaseLoudnessEnhancer()
+        enhancer = LoudnessEnhancer(sessionId)
+        loudnessEnhancer = enhancer
+        enhancerSessionId = sessionId
+      }
+      val gainMb = (2000.0 * log10(volumeBoostPct / 100.0)).roundToInt().coerceIn(0, 600)
+      enhancer.setTargetGain(gainMb)
+      enhancer.enabled = true
+    } catch (_: Exception) {
+      releaseLoudnessEnhancer()
+      if (!boostUnavailableShown) {
+        boostUnavailableShown = true
+        Toast.makeText(
+          this,
+          "Volume boost isn't supported on this device",
+          Toast.LENGTH_SHORT,
+        ).show()
+      }
+    }
+  }
+
+  private fun releaseLoudnessEnhancer() {
+    try {
+      loudnessEnhancer?.release()
+    } catch (_: Exception) {
+    }
+    loudnessEnhancer = null
+    enhancerSessionId = 0
+  }
+
+  // --- Picture-in-picture ---
+
+  private fun pipSupported(): Boolean =
+    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+      packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+
+  private val pipReceiver = object : BroadcastReceiver() {
+    override fun onReceive(context: Context?, intent: Intent?) {
+      if (intent?.action != ACTION_PIP_CONTROL) return
+      when (intent.getIntExtra(EXTRA_PIP_ACTION, 0)) {
+        PIP_ACTION_PLAY_PAUSE -> {
+          val player = exoPlayer ?: return
+          if (player.isPlaying) player.pause() else player.play()
+          updatePipParams()
+        }
+        PIP_ACTION_NEXT -> {
+          if (nextSeason > 0 && nextEpisode > 0) requestNextEpisode()
+        }
+      }
+    }
+  }
+
+  private fun registerPipReceiver() {
+    if (!pipSupported() || pipReceiverRegistered) return
+    val filter = IntentFilter(ACTION_PIP_CONTROL)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+      // API 33+ requires an export flag for non-system broadcasts.
+      // The PiP PendingIntent is created by this app, so SystemUI
+      // sending it still counts as this app and NOT_EXPORTED is right.
+      registerReceiver(pipReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+    } else {
+      registerReceiver(pipReceiver, filter)
+    }
+    pipReceiverRegistered = true
+  }
+
+  @RequiresApi(Build.VERSION_CODES.O)
+  private fun pipRemoteAction(action: Int, iconRes: Int, title: String): RemoteAction {
+    val intent = Intent(ACTION_PIP_CONTROL)
+      .setPackage(packageName)
+      .putExtra(EXTRA_PIP_ACTION, action)
+    val pending = PendingIntent.getBroadcast(
+      this,
+      action,
+      intent,
+      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+    )
+    return RemoteAction(Icon.createWithResource(this, iconRes), title, title, pending)
+  }
+
+  @RequiresApi(Build.VERSION_CODES.O)
+  private fun buildPipParams(): PictureInPictureParams {
+    val builder = PictureInPictureParams.Builder()
+    // Android throws IllegalArgumentException outside 0.418410..2.39.
+    val ratio = if (videoWidthPx > 0 && videoHeightPx > 0) {
+      (videoWidthPx.toFloat() / videoHeightPx.toFloat()).coerceIn(0.41841f, 2.39f)
+    } else {
+      16f / 9f
+    }
+    builder.setAspectRatio(Rational((ratio * 1000f).roundToInt(), 1000))
+    val playing = exoPlayer?.isPlaying == true
+    val actions = mutableListOf(
+      pipRemoteAction(
+        PIP_ACTION_PLAY_PAUSE,
+        if (playing) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play,
+        if (playing) "Pause" else "Play",
+      ),
+    )
+    if (nextSeason > 0 && nextEpisode > 0) {
+      actions.add(
+        pipRemoteAction(PIP_ACTION_NEXT, android.R.drawable.ic_media_next, "Next episode"),
+      )
+    }
+    builder.setActions(actions)
+    val rect = Rect()
+    if (playerView.getGlobalVisibleRect(rect) && !rect.isEmpty) {
+      builder.setSourceRectHint(rect)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+      // Android 12+: system auto-enters PiP on leave, but only while
+      // actually playing — a paused video stays a paused activity.
+      builder.setAutoEnterEnabled(playing)
+    }
+    return builder.build()
+  }
+
+  private fun updatePipParams() {
+    if (!pipSupported() || isFinishing) return
+    try {
+      setPictureInPictureParams(buildPipParams())
+    } catch (_: Exception) {
+      // PiP params are best-effort (e.g. activity already going away).
+    }
+  }
+
+  private fun enterPip() {
+    if (!pipSupported()) {
+      Toast.makeText(this, "Picture-in-picture isn't available on this device", Toast.LENGTH_SHORT)
+        .show()
+      return
+    }
+    if (settingsSheet.visibility == View.VISIBLE) {
+      toggleSettingsSheet(forceClose = true)
+    }
+    val entered = try {
+      enterPictureInPictureMode(buildPipParams())
+    } catch (_: Exception) {
+      false
+    }
+    if (!entered) {
+      Toast.makeText(this, "Couldn't start picture-in-picture", Toast.LENGTH_SHORT).show()
+    }
   }
 
   private fun toggleSettingsSheet(forceClose: Boolean = false) {
@@ -988,13 +1302,68 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
+  private fun startHoldSpeed() {
+    val player = exoPlayer ?: return
+    if (holdSpeedActive || !player.isPlaying) return
+    if (settingsSheet.visibility == View.VISIBLE) {
+      toggleSettingsSheet(forceClose = true)
+    }
+    // Remember the real current speed (settings pill or anything else)
+    // so release returns to exactly that, not a hardcoded 1x.
+    speedBeforeHold = player.playbackParameters.speed
+    holdSpeedActive = true
+    player.setPlaybackSpeed(2f)
+    speedHud.text = "2x"
+    speedHud.visibility = View.VISIBLE
+  }
+
+  private fun endHoldSpeed(restore: Boolean = true) {
+    if (!holdSpeedActive) return
+    holdSpeedActive = false
+    speedHud.visibility = View.GONE
+    if (restore) {
+      exoPlayer?.setPlaybackSpeed(speedBeforeHold)
+    }
+  }
+
+  private fun formatTimeMs(ms: Long): String {
+    val totalSec = (ms / 1000L).coerceAtLeast(0L)
+    val h = totalSec / 3600L
+    val m = (totalSec % 3600L) / 60L
+    val sec = totalSec % 60L
+    return if (h > 0) {
+      String.format(Locale.US, "%d:%02d:%02d", h, m, sec)
+    } else {
+      String.format(Locale.US, "%d:%02d", m, sec)
+    }
+  }
+
+  /**
+   * All touch gestures on the video surface. One touch, one winner:
+   * the first direction past touch slop locks the mode, so horizontal
+   * slide-seek never fights vertical brightness/volume, and a still
+   * finger past the long-press timeout becomes hold-for-2x instead.
+   * Double-tap +-10s stays on the GestureDetector. Everything here
+   * works with the controller hidden because the listener sits on
+   * playerView itself, under the controller overlay.
+   * Modes: 0=undecided, 1=brightness, 2=volume, 3=slide-seek,
+   * 4=ignore until finger lifts (second finger / cancelled).
+   */
   private fun attachGestureControls() {
     val touchSlop = ViewConfiguration.get(this).scaledTouchSlop
     var downX = 0f
     var downY = 0f
-    var gestureMode = 0 // 0=none, 1=brightness(left), 2=volume(right)
+    var gestureMode = 0
     var startBrightness = 0.5f
     var startVolumeRatio = 0.5f
+    var startBoostPct = 100
+    var slideStartMs = 0L
+    var slideTargetMs = 0L
+    var slideDurationMs = 0L
+
+    val holdRunnable = Runnable {
+      if (gestureMode == 0) startHoldSpeed()
+    }
 
     val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
       override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
@@ -1033,39 +1402,141 @@ class PlayerActivity : AppCompatActivity() {
           val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
           val curVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
           startVolumeRatio = curVol.toFloat() / maxVol.toFloat()
+          startBoostPct = volumeBoostPct
+          uiHandler.removeCallbacks(holdRunnable)
+          uiHandler.postDelayed(holdRunnable, ViewConfiguration.getLongPressTimeout().toLong())
+          true
+        }
+        MotionEvent.ACTION_POINTER_DOWN -> {
+          // Second finger: abandon whatever this touch was doing.
+          uiHandler.removeCallbacks(holdRunnable)
+          endHoldSpeed()
+          if (gestureMode == 3) seekHud.visibility = View.GONE
+          gestureMode = 4
           true
         }
         MotionEvent.ACTION_MOVE -> {
           val dx = event.x - downX
           val dy = downY - event.y // upward swipe => positive
-          if (gestureMode == 0 && abs(dy) > touchSlop && abs(dy) > abs(dx)) {
-            gestureMode = if (downX < (v.width / 2f)) 1 else 2
-            if (settingsSheet.visibility == View.VISIBLE) {
-              toggleSettingsSheet(forceClose = true)
+          if (holdSpeedActive) {
+            // Holding for 2x: movement does not turn into a seek or a
+            // volume swipe; releasing the finger ends it.
+            return@setOnTouchListener true
+          }
+          if (gestureMode == 0) {
+            when {
+              abs(dx) > touchSlop && abs(dx) > abs(dy) -> {
+                val player = exoPlayer
+                val dur = player?.duration ?: C.TIME_UNSET
+                if (player != null && dur != C.TIME_UNSET && dur > 0L) {
+                  gestureMode = 3
+                  slideStartMs = player.currentPosition.coerceIn(0L, dur)
+                  slideTargetMs = slideStartMs
+                  slideDurationMs = dur
+                  if (settingsSheet.visibility == View.VISIBLE) {
+                    toggleSettingsSheet(forceClose = true)
+                  }
+                } else {
+                  // Live/unknown length: nothing meaningful to preview.
+                  gestureMode = 4
+                }
+                uiHandler.removeCallbacks(holdRunnable)
+              }
+              abs(dy) > touchSlop && abs(dy) > abs(dx) -> {
+                gestureMode = if (downX < (v.width / 2f)) 1 else 2
+                uiHandler.removeCallbacks(holdRunnable)
+                if (settingsSheet.visibility == View.VISIBLE) {
+                  toggleSettingsSheet(forceClose = true)
+                }
+              }
             }
           }
-          if (gestureMode != 0) {
-            val span = (v.height * 0.6f).coerceAtLeast(dp(180).toFloat())
-            val deltaRatio = dy / span
-            if (gestureMode == 1) {
-              val nextB = (startBrightness + deltaRatio).coerceIn(0.02f, 1f)
-              brightnessPref = nextB
-              applyBrightness()
-              showGestureHud(isBrightness = true, nextB, isLeft = true)
-            } else {
-              val nextV = (startVolumeRatio + deltaRatio).coerceIn(0f, 1f)
-              val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-              val targetStreamVol = (nextV * maxVol).roundToInt().coerceIn(0, maxVol)
-              audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetStreamVol, 0)
-              showGestureHud(isBrightness = false, nextV, isLeft = false)
+          when (gestureMode) {
+            1, 2 -> {
+              val span = (v.height * 0.6f).coerceAtLeast(dp(180).toFloat())
+              val deltaRatio = dy / span
+              if (gestureMode == 1) {
+                val nextB = (startBrightness + deltaRatio).coerceIn(0.02f, 1f)
+                brightnessPref = nextB
+                applyBrightness()
+                showGestureHud(isBrightness = true, nextB, isLeft = true)
+              } else {
+                // One continuous scale: swipe up fills system volume
+                // first, then continues into boost up to 200%; swipe
+                // down drains boost back to 100% before lowering
+                // system volume. HUD shows the boost % past max.
+                val streamRatio: Float
+                val boostPct: Int
+                if (deltaRatio >= 0f) {
+                  val toStream = minOf(deltaRatio, 1f - startVolumeRatio)
+                  streamRatio = startVolumeRatio + toStream
+                  boostPct = (startBoostPct + (deltaRatio - toStream) * 100f)
+                    .roundToInt().coerceIn(100, 200)
+                } else {
+                  val down = -deltaRatio
+                  val toBoost = minOf(down, (startBoostPct - 100) / 100f)
+                  boostPct = (startBoostPct - toBoost * 100f)
+                    .roundToInt().coerceIn(100, 200)
+                  streamRatio = (startVolumeRatio - (down - toBoost)).coerceIn(0f, 1f)
+                }
+                val maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                  .coerceAtLeast(1)
+                val targetStreamVol = (streamRatio * maxVol).roundToInt().coerceIn(0, maxVol)
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetStreamVol, 0)
+                if (boostPct != volumeBoostPct) {
+                  setVolumeBoost(boostPct, persist = false)
+                }
+                val displayPct = if (boostPct > 100) {
+                  boostPct
+                } else {
+                  (streamRatio * 100f).roundToInt()
+                }
+                // Track represents 0..200 so max system volume fills
+                // half and the boost range has visible headroom.
+                showGestureHud(
+                  isBrightness = false,
+                  ratio = displayPct / 200f,
+                  isLeft = false,
+                  displayPct = displayPct,
+                )
+              }
+            }
+            3 -> {
+              // Full-width slide = a tenth of the video, clamped to
+              // 1..10 minutes so short clips stay precise and long
+              // movies still move. Preview only; seek lands on release.
+              val fullWidthMs = (slideDurationMs / 10L).coerceIn(60_000L, 600_000L)
+              val deltaMs = (dx / v.width.coerceAtLeast(1).toFloat() * fullWidthMs).toLong()
+              slideTargetMs = (slideStartMs + deltaMs).coerceIn(0L, slideDurationMs)
+              val shownDeltaSec = (slideTargetMs - slideStartMs) / 1000L
+              val sign = if (shownDeltaSec >= 0) "+" else "-"
+              uiHandler.removeCallbacks(hideSeekHudRunnable)
+              seekHud.text = "${formatTimeMs(slideTargetMs)} / ${formatTimeMs(slideDurationMs)}" +
+                "  ($sign${abs(shownDeltaSec)}s)"
+              seekHud.visibility = View.VISIBLE
             }
           }
           true
         }
         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-          if (gestureMode != 0) {
-            uiHandler.removeCallbacks(hideGestureHudRunnable)
-            uiHandler.postDelayed(hideGestureHudRunnable, 600)
+          uiHandler.removeCallbacks(holdRunnable)
+          endHoldSpeed()
+          when (gestureMode) {
+            1, 2 -> {
+              if (gestureMode == 2) persistVolumeBoost()
+              uiHandler.removeCallbacks(hideGestureHudRunnable)
+              uiHandler.postDelayed(hideGestureHudRunnable, 600)
+            }
+            3 -> {
+              if (event.actionMasked == MotionEvent.ACTION_UP) {
+                exoPlayer?.seekTo(slideTargetMs)
+                showSeekFeedback(
+                  "${formatTimeMs(slideTargetMs)} / ${formatTimeMs(slideDurationMs)}",
+                )
+              } else {
+                seekHud.visibility = View.GONE
+              }
+            }
           }
           gestureMode = 0
           true
@@ -1075,17 +1546,23 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
-  private fun showGestureHud(isBrightness: Boolean, ratio: Float, isLeft: Boolean) {
+  private fun showGestureHud(
+    isBrightness: Boolean,
+    ratio: Float,
+    isLeft: Boolean,
+    displayPct: Int? = null,
+  ) {
     uiHandler.removeCallbacks(hideGestureHudRunnable)
     val clamped = ratio.coerceIn(0f, 1f)
+    val pct = displayPct ?: (clamped * 100f).roundToInt()
     gestureIcon.setImageResource(
       when {
         isBrightness -> R.drawable.ic_brightness
-        clamped <= 0.01f -> R.drawable.ic_volume_off
+        pct <= 0 -> R.drawable.ic_volume_off
         else -> R.drawable.ic_volume
       },
     )
-    gesturePctText.text = "${(clamped * 100f).roundToInt()}%"
+    gesturePctText.text = "$pct%"
     val hudLp = gestureHud.layoutParams as FrameLayout.LayoutParams
     hudLp.gravity = Gravity.CENTER_VERTICAL or (if (isLeft) Gravity.START else Gravity.END)
     hudLp.leftMargin = if (isLeft) dp(48) else 0
@@ -1124,6 +1601,8 @@ class PlayerActivity : AppCompatActivity() {
     }
     nextEpBtn.isEnabled = hasNext
     nextEpBtn.alpha = if (hasNext) 1f else 0.35f
+    // Next-episode PiP action appears/disappears with availability.
+    updatePipParams()
   }
 
   private fun readIntent(intent: Intent) {
@@ -1482,6 +1961,31 @@ class PlayerActivity : AppCompatActivity() {
         }
       }
 
+      override fun onVideoSizeChanged(videoSize: VideoSize) {
+        // Effective display size for the PiP aspect ratio: apply the
+        // pixel aspect ratio and any unapplied rotation.
+        var w = (videoSize.width * videoSize.pixelWidthHeightRatio).roundToInt()
+        var h = videoSize.height
+        if (videoSize.unappliedRotationDegrees == 90 ||
+          videoSize.unappliedRotationDegrees == 270
+        ) {
+          val tmp = w
+          w = h
+          h = tmp
+        }
+        if (w > 0 && h > 0 && (w != videoWidthPx || h != videoHeightPx)) {
+          videoWidthPx = w
+          videoHeightPx = h
+          updatePipParams()
+        }
+      }
+
+      override fun onIsPlayingChanged(isPlaying: Boolean) {
+        // Keeps PiP auto-enter (Android 12+) and the play/pause
+        // RemoteAction icon in step with real playback.
+        updatePipParams()
+      }
+
       override fun onPlaybackStateChanged(playbackState: Int) {
         if (playbackState == Player.STATE_ENDED) {
           ended = true
@@ -1505,9 +2009,24 @@ class PlayerActivity : AppCompatActivity() {
       }
     })
 
+    // Re-apply volume boost whenever the audio session arrives or
+    // changes (new media, quality switch, proxy retry). This must be
+    // AnalyticsListener: Player.Listener.onAudioSessionIdChanged does
+    // not exist in Media3 1.5.1 (added in 1.8).
+    player.addAnalyticsListener(object : AnalyticsListener {
+      override fun onAudioSessionIdChanged(
+        eventTime: AnalyticsListener.EventTime,
+        audioSessionId: Int,
+      ) {
+        applyVolumeBoost()
+      }
+    })
+
     exoPlayer = player
     playerView.player = player
     player.prepare()
+    applyVolumeBoost()
+    updatePipParams()
     startPositionPolling()
   }
 
@@ -1519,6 +2038,8 @@ class PlayerActivity : AppCompatActivity() {
   private fun releasePlayer(savePosition: Boolean = true) {
     stopPositionPolling()
     cancelNextCountdown()
+    endHoldSpeed(restore = false)
+    releaseLoudnessEnhancer()
     exoPlayer?.let {
       if (savePosition) {
         savedPosition = it.currentPosition.coerceAtLeast(0L)
@@ -1573,14 +2094,67 @@ class PlayerActivity : AppCompatActivity() {
     outState.putBoolean(STATE_PLAY_WHEN_READY, savedPlayWhenReady)
   }
 
+  override fun onUserLeaveHint() {
+    super.onUserLeaveHint()
+    // Android 8-11 have no setAutoEnterEnabled (that is Android 12+,
+    // set in buildPipParams); enter PiP manually when leaving while
+    // playing. On 12+ the system does it and calling here too would
+    // fight the auto-enter transition.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+      pipSupported() &&
+      exoPlayer?.isPlaying == true
+    ) {
+      enterPip()
+    }
+  }
+
+  override fun onPictureInPictureModeChanged(
+    isInPictureInPictureMode: Boolean,
+    newConfig: Configuration,
+  ) {
+    super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+    inPipMode = isInPictureInPictureMode
+    if (isInPictureInPictureMode) {
+      // Video only in the PiP window: no controller, bars, sheets,
+      // HUDs or countdown overlay. Playback itself keeps running;
+      // the frontend keeps polling (closed stays false), so a
+      // torrent stream feeding this player stays alive too.
+      endHoldSpeed()
+      playerView.hideController()
+      playerView.useController = false
+      topBar.visibility = View.GONE
+      episodeBar.visibility = View.GONE
+      settingsSheet.visibility = View.GONE
+      styleGlassPill(settingsBtn, active = false)
+      gestureHud.visibility = View.GONE
+      seekHud.visibility = View.GONE
+      speedHud.visibility = View.GONE
+      nextOverlay?.visibility = View.GONE
+    } else {
+      // Tapping the PiP window restores the full player (system
+      // default); bring the controls back with it.
+      playerView.useController = true
+      playerView.showController()
+      if (autoNextPending) nextOverlay?.visibility = View.VISIBLE
+      hideSystemBars()
+      updatePipParams()
+    }
+  }
+
   override fun onPause() {
     super.onPause()
-    exoPlayer?.pause()
+    // Entering PiP pauses the activity but must not pause the video.
+    // isInPictureInPictureMode exists since API 24 (= minSdk).
+    if (!inPipMode && !isInPictureInPictureMode) {
+      exoPlayer?.pause()
+    }
   }
 
   override fun onStop() {
     super.onStop()
-    exoPlayer?.pause()
+    if (!inPipMode && !isInPictureInPictureMode) {
+      exoPlayer?.pause()
+    }
   }
 
   override fun onDestroy() {
@@ -1589,6 +2163,13 @@ class PlayerActivity : AppCompatActivity() {
     closed = true
     autoNextPending = false
     uiHandler.removeCallbacksAndMessages(null)
+    if (pipReceiverRegistered) {
+      try {
+        unregisterReceiver(pipReceiver)
+      } catch (_: Exception) {
+      }
+      pipReceiverRegistered = false
+    }
     applyBrightness(overrideOff = true)
     releasePlayer()
     super.onDestroy()

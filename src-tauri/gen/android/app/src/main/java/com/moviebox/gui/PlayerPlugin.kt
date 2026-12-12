@@ -472,6 +472,30 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     invoke.resolve(ret)
   }
 
+  // Network type for the large-file mobile-data warning: "wifi"
+  // (Wi-Fi or Ethernet — unmetered), "cellular" (mobile data), or
+  // "unknown" (no network / can't tell — the UI must not block).
+  @Command
+  fun getNetworkType(invoke: Invoke) {
+    val ret = JSObject()
+    var type = "unknown"
+    try {
+      val cm = activity.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+      val caps = cm?.getNetworkCapabilities(cm.activeNetwork)
+      type = when {
+        caps == null -> "unknown"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+          caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "wifi"
+        caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "cellular"
+        else -> "unknown"
+      }
+    } catch (_: Exception) {
+      type = "unknown"
+    }
+    ret.put("type", type)
+    invoke.resolve(ret)
+  }
+
   @Command
   fun getMaxRefreshRate(invoke: Invoke) {
     val ret = JSObject()
