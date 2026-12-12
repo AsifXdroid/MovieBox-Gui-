@@ -10,12 +10,7 @@ import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Paint
-import android.graphics.Path
-import android.graphics.RectF
-import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
@@ -72,7 +67,6 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import java.io.File
-import kotlin.math.sin
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.log10
@@ -160,9 +154,6 @@ class PlayerActivity : AppCompatActivity() {
   private lateinit var settingsSheet: ScrollView
   private lateinit var errorBox: LinearLayout
   private lateinit var errorText: TextView
-  // Branded popcorn loading overlay (initial load + long rebuffers).
-  private lateinit var loadingOverlay: LinearLayout
-  private lateinit var loadingText: TextView
 
   // MX Player-style vertical gesture HUD + double-tap seek HUD
   private lateinit var gestureHud: LinearLayout
@@ -254,18 +245,6 @@ class PlayerActivity : AppCompatActivity() {
   private var audioRow: LinearLayout? = null
   private var lastTracks: Tracks? = null
   private var detectedTrackHeights: List<Int> = emptyList()
-
-  private var firstFrameRendered: Boolean = false
-  private val showLoadingRunnable = Runnable { showLoadingOverlay(rebuffer = true) }
-  // Animated dots under the popcorn: Loading / Loading. / .. / ...
-  private var loadingDots = 0
-  private val loadingDotsRunnable = object : Runnable {
-    override fun run() {
-      loadingDots = (loadingDots + 1) % 4
-      loadingText.text = "Loading" + ".".repeat(loadingDots)
-      uiHandler.postDelayed(this, 400L)
-    }
-  }
 
   private var nextSeason: Int = -1
   private var nextEpisode: Int = -1
@@ -436,7 +415,6 @@ class PlayerActivity : AppCompatActivity() {
       useController = true
       controllerAutoShow = true
       controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
-      setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
       setShowNextButton(false)
       setShowPreviousButton(false)
       setShowFastForwardButton(true)
@@ -446,9 +424,6 @@ class PlayerActivity : AppCompatActivity() {
     }
     root.addView(playerView)
 
-    // Only the popcorn shows while loading — never Media3's
-    // built-in buffering spinner mixed with it.
-    playerView.findViewById<View>(androidx.media3.ui.R.id.exo_buffering)?.visibility = View.GONE
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_fullscreen)?.visibility = View.GONE
 
@@ -752,35 +727,6 @@ class PlayerActivity : AppCompatActivity() {
     nextOverlay?.addView(nextOverlayTitle)
     nextOverlay?.addView(overlayBtns)
     root.addView(nextOverlay)
-
-    // --- Popcorn loading overlay ---
-    // Covers the blank screen from tap-to-play until the first
-    // frame, and returns (dimmed) on rebuffer stalls over ~1s.
-    // Not clickable, so gestures still reach the player beneath.
-    loadingText = TextView(this).apply {
-      text = "Loading"
-      textSize = 13f
-      setTextColor(0xB3FFFFFF.toInt())
-      gravity = Gravity.CENTER
-      setPadding(0, dp(14), 0, 0)
-    }
-    loadingOverlay = LinearLayout(this).apply {
-      orientation = LinearLayout.VERTICAL
-      gravity = Gravity.CENTER
-      setBackgroundColor(Color.BLACK)
-      isClickable = false
-      isFocusable = false
-      layoutParams = FrameLayout.LayoutParams(
-        FrameLayout.LayoutParams.MATCH_PARENT,
-        FrameLayout.LayoutParams.MATCH_PARENT,
-      )
-    }
-    loadingOverlay.addView(
-      PopcornView(this),
-      LinearLayout.LayoutParams(dp(148), dp(148)),
-    )
-    loadingOverlay.addView(loadingText)
-    root.addView(loadingOverlay)
 
     // Sync topBar + episodeBar with ExoPlayer controller visibility.
     playerView.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
@@ -2027,8 +1973,6 @@ class PlayerActivity : AppCompatActivity() {
   private fun initializePlayer(useProxyFallback: Boolean = false) {
     releasePlayer()
     errorBox.visibility = View.GONE
-    firstFrameRendered = false
-    showLoadingOverlay(rebuffer = false)
 
     val activeUrl = if (useProxyFallback && proxyUrl.isNotBlank()) proxyUrl else streamUrl
     if (activeUrl.isBlank()) {
@@ -2206,36 +2150,19 @@ class PlayerActivity : AppCompatActivity() {
         updatePipParams()
       }
 
-      override fun onRenderedFirstFrame() {
-        firstFrameRendered = true
-        uiHandler.removeCallbacks(showLoadingRunnable)
-        hideLoadingOverlay()
-      }
-
       override fun onPlaybackStateChanged(playbackState: Int) {
         if (playbackState == Player.STATE_ENDED) {
           ended = true
-          uiHandler.removeCallbacks(showLoadingRunnable)
-          hideLoadingOverlay()
           if (autoNext && nextSeason > 0 && nextEpisode > 0) {
             startNextCountdown()
           }
         } else if (playbackState == Player.STATE_BUFFERING) {
+          // Media3's built-in buffering spinner shows while stalled.
           ended = false
           cancelNextCountdown()
-          if (!firstFrameRendered) {
-            showLoadingOverlay(rebuffer = false)
-          } else {
-            // Rebuffer: only surface the popcorn if the stall
-            // lasts ~1s, so brief dips never flash it.
-            uiHandler.removeCallbacks(showLoadingRunnable)
-            uiHandler.postDelayed(showLoadingRunnable, 1000L)
-          }
         } else if (playbackState == Player.STATE_READY) {
           ended = false
           cancelNextCountdown()
-          uiHandler.removeCallbacks(showLoadingRunnable)
-          if (firstFrameRendered) hideLoadingOverlay()
         }
       }
 
@@ -2271,170 +2198,7 @@ class PlayerActivity : AppCompatActivity() {
     startPositionPolling()
   }
 
-  // --- Popcorn loading overlay ---
-
-  private fun showLoadingOverlay(rebuffer: Boolean) {
-    if (inPipMode) return
-    // Initial load: solid black (nothing to see yet). Rebuffer:
-    // dimmed, so the frozen frame stays faintly visible beneath.
-    loadingOverlay.setBackgroundColor(
-      if (rebuffer) 0x8C000000.toInt() else Color.BLACK,
-    )
-    if (loadingOverlay.visibility != View.VISIBLE) {
-      loadingOverlay.alpha = 0f
-      loadingOverlay.visibility = View.VISIBLE
-      loadingOverlay.animate().alpha(1f).setDuration(180).start()
-      uiHandler.removeCallbacks(loadingDotsRunnable)
-      uiHandler.post(loadingDotsRunnable)
-    }
-  }
-
-  private fun hideLoadingOverlay() {
-    uiHandler.removeCallbacks(loadingDotsRunnable)
-    if (loadingOverlay.visibility == View.VISIBLE) {
-      loadingOverlay.animate().alpha(0f).setDuration(180)
-        .withEndAction { loadingOverlay.visibility = View.GONE }
-        .start()
-    }
-  }
-
-  /**
-   * Popcorn bucket with kernels popping out, drawn in code (no
-   * asset): red/white striped bucket, cream kernel mound, and a
-   * few kernels arcing out on a loop. Redraws only while visible.
-   */
-  private inner class PopcornView(context: Context) : View(context) {
-    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val path = Path()
-
-    override fun onVisibilityChanged(changedView: View, visibility: Int) {
-      super.onVisibilityChanged(changedView, visibility)
-      if (visibility == VISIBLE) postInvalidateOnAnimation()
-    }
-
-    // One popped kernel: cream lobes, golden butter centre,
-    // warm shading underneath and a small glossy highlight.
-    private fun drawKernel(canvas: Canvas, x: Float, y: Float, r: Float, alpha: Int) {
-      paint.alpha = alpha
-      paint.color = Color.parseColor("#F7DFA7")
-      canvas.drawCircle(x, y + r * 0.28f, r * 0.92f, paint)
-      paint.color = Color.parseColor("#FFF6DE")
-      canvas.drawCircle(x - r * 0.42f, y - r * 0.18f, r * 0.66f, paint)
-      canvas.drawCircle(x + r * 0.42f, y - r * 0.18f, r * 0.66f, paint)
-      canvas.drawCircle(x, y - r * 0.48f, r * 0.72f, paint)
-      paint.color = Color.parseColor("#FFB52E")
-      canvas.drawCircle(x, y + r * 0.10f, r * 0.40f, paint)
-      paint.color = Color.parseColor("#FFD166")
-      canvas.drawCircle(x - r * 0.10f, y, r * 0.22f, paint)
-      paint.color = Color.WHITE
-      paint.alpha = (alpha * 0.75f).toInt()
-      canvas.drawCircle(x - r * 0.30f, y - r * 0.55f, r * 0.16f, paint)
-      paint.alpha = 255
-    }
-
-    override fun onDraw(canvas: Canvas) {
-      super.onDraw(canvas)
-      val w = width.toFloat()
-      val h = height.toFloat()
-      if (w <= 0f || h <= 0f) return
-      val cx = w / 2f
-      val bucketTop = h * 0.44f
-      val bucketBottom = h * 0.92f
-      val topHalf = w * 0.34f
-      val bottomHalf = w * 0.24f
-      val now = System.currentTimeMillis()
-
-      // Soft shadow under the bucket.
-      paint.color = 0x40000000
-      canvas.drawOval(
-        RectF(cx - topHalf * 0.95f, bucketBottom - h * 0.015f,
-          cx + topHalf * 0.95f, bucketBottom + h * 0.045f), paint,
-      )
-
-      // Popping kernels: seven arcs out of the bucket mouth, each
-      // on its own phase. Parabola up and out, fading at the end.
-      for (i in 0 until 7) {
-        val phase = ((now + i * 260L) % 1820L) / 1820f
-        val dir = (i - 3) / 3f // -1..1
-        val x = cx + dir * w * 0.34f * phase
-        val y = bucketTop - h * 0.36f * 4f * phase * (1f - phase) - h * 0.04f
-        val r = w * 0.042f * (0.7f + 0.3f * sin(phase * Math.PI).toFloat())
-        val alpha = (255 * (1f - phase * phase)).toInt().coerceIn(0, 255)
-        drawKernel(canvas, x, y, r, alpha)
-      }
-
-      // Kernel mound spilling over the rim.
-      val mound = arrayOf(
-        floatArrayOf(-0.26f, 0.02f, 0.085f),
-        floatArrayOf(-0.13f, -0.045f, 0.10f),
-        floatArrayOf(0f, -0.06f, 0.11f),
-        floatArrayOf(0.13f, -0.045f, 0.10f),
-        floatArrayOf(0.26f, 0.02f, 0.085f),
-        floatArrayOf(-0.19f, -0.01f, 0.09f),
-        floatArrayOf(0.19f, -0.01f, 0.09f),
-      )
-      for (k in mound) {
-        drawKernel(canvas, cx + k[0] * w, bucketTop + k[1] * h, k[2] * w, 255)
-      }
-
-      // Bucket: trapezoid clipped, alternating red/white stripes.
-      path.reset()
-      path.moveTo(cx - topHalf, bucketTop)
-      path.lineTo(cx + topHalf, bucketTop)
-      path.lineTo(cx + bottomHalf, bucketBottom)
-      path.lineTo(cx - bottomHalf, bucketBottom)
-      path.close()
-      canvas.save()
-      canvas.clipPath(path)
-      val stripes = 7
-      val stripeW = (topHalf * 2f) / stripes
-      for (i in 0 until stripes) {
-        paint.color = if (i % 2 == 0) {
-          Color.parseColor("#E50914")
-        } else {
-          Color.parseColor("#F5F5F5")
-        }
-        val left = cx - topHalf + i * stripeW
-        canvas.drawRect(left, bucketTop, left + stripeW + 1f, bucketBottom, paint)
-      }
-      // Roundness: dark edges, bright centre sheen, shaded foot.
-      paint.color = 0x33000000
-      canvas.drawRect(cx - topHalf, bucketTop, cx - topHalf * 0.62f, bucketBottom, paint)
-      canvas.drawRect(cx + topHalf * 0.62f, bucketTop, cx + topHalf, bucketBottom, paint)
-      paint.color = 0x2EFFFFFF
-      canvas.drawRect(cx - topHalf * 0.18f, bucketTop, cx + topHalf * 0.18f, bucketBottom, paint)
-      paint.color = 0x26000000
-      canvas.drawRect(
-        cx - topHalf, bucketBottom - h * 0.10f, cx + topHalf, bucketBottom, paint,
-      )
-      canvas.restore()
-
-      // Rim.
-      paint.color = Color.parseColor("#F5F5F5")
-      canvas.drawRoundRect(
-        RectF(cx - topHalf - w * 0.015f, bucketTop - h * 0.018f,
-          cx + topHalf + w * 0.015f, bucketTop + h * 0.022f),
-        h * 0.02f, h * 0.02f, paint,
-      )
-      // Play triangle on the bucket front.
-      paint.color = Color.WHITE
-      path.reset()
-      val triCx = cx
-      val triCy = (bucketTop + bucketBottom) / 2f + h * 0.02f
-      val triR = w * 0.085f
-      path.moveTo(triCx - triR * 0.7f, triCy - triR)
-      path.lineTo(triCx - triR * 0.7f, triCy + triR)
-      path.lineTo(triCx + triR, triCy)
-      path.close()
-      canvas.drawPath(path, paint)
-
-      if (visibility == VISIBLE) postInvalidateDelayed(16L)
-    }
-  }
-
   private fun showError(msg: String) {
-    uiHandler.removeCallbacks(showLoadingRunnable)
-    hideLoadingOverlay()
     errorText.text = msg.trim()
     errorBox.visibility = View.VISIBLE
   }
@@ -2536,8 +2300,6 @@ class PlayerActivity : AppCompatActivity() {
       seekHud.visibility = View.GONE
       speedHud.visibility = View.GONE
       nextOverlay?.visibility = View.GONE
-        loadingOverlay.visibility = View.GONE
-      uiHandler.removeCallbacks(loadingDotsRunnable)
     } else if (activityStopped && pipDismissed()) {
       // Drag-dismissed: onStop arrived before this callback, so
       // the dismissal check in onStop could not see PiP gone yet.
