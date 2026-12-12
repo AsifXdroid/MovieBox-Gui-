@@ -745,6 +745,8 @@ export interface DesktopPlayerTracks {
   duration_seconds: number
   paused: boolean
   volume: number
+  /** True while mpv is stalled filling its cache or seeking. */
+  buffering: boolean
 }
 
 export async function getDesktopTracks(): Promise<DesktopPlayerTracks> {
