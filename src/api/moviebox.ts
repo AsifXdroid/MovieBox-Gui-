@@ -77,6 +77,9 @@ export interface Release {
   episode: number | null
   mirrors: SourceMirror[]
   resource_id?: string | null
+  /** File index inside a multi-file torrent (Torrentio fileIdx). */
+  file_idx?: number | null
+  seeders?: number | null
 }
 
 export interface SubtitleOption {
@@ -249,6 +252,16 @@ export async function getHomepageCatalog(tabId = '2', page = 1): Promise<Catalog
  *  Rejects with an honest message for providers with no browsable catalog. */
 export async function getProviderBrowseCatalog(provider: string): Promise<CatalogItem[]> {
   return invoke<CatalogItem[]>('get_provider_browse_catalog', { provider })
+}
+
+/** Merged Browse feed: all enabled providers together, balanced
+ *  round-robin, duplicates merged. `anime` = each provider's real
+ *  anime source. */
+export async function getMergedBrowseCatalog(
+  page = 1,
+  anime = false,
+): Promise<CatalogItem[]> {
+  return invoke<CatalogItem[]>('get_merged_browse_catalog', { page, anime })
 }
 
 export async function getMediaDetails(provider: string, id: string): Promise<MediaDetails> {
@@ -662,6 +675,7 @@ export interface TorrentStreamInfo {
   file_name: string
   file_size_bytes: number
   info_hash: string
+  subtitle_url: string | null
 }
 
 export interface TorrentStreamStatus {
@@ -680,8 +694,24 @@ export interface TorrentStreamStatus {
 /** Start streaming a magnet in-app. One stream at a time; starting a new
  * one stops (and deletes) any active stream. Check isWifiConnected first —
  * in-app torrent streaming is Wi-Fi only. */
-export async function startTorrentStream(magnet: string): Promise<TorrentStreamInfo> {
-  return invoke<TorrentStreamInfo>('start_torrent_stream', { magnet })
+export async function startTorrentStream(
+  magnet: string,
+  choice?: {
+    fileIdx?: number | null
+    season?: number | null
+    episode?: number | null
+    durationSeconds?: number | null
+    resumeSeconds?: number | null
+  },
+): Promise<TorrentStreamInfo> {
+  return invoke<TorrentStreamInfo>('start_torrent_stream', {
+    magnet,
+    fileIdx: choice?.fileIdx ?? null,
+    season: choice?.season ?? null,
+    episode: choice?.episode ?? null,
+    durationSeconds: choice?.durationSeconds ?? null,
+    resumeSeconds: choice?.resumeSeconds ?? null,
+  })
 }
 
 /** Stop the active in-app stream and delete everything it downloaded. */
@@ -697,4 +727,55 @@ export async function getTorrentStreamStatus(): Promise<TorrentStreamStatus> {
  * Desktop always returns true. */
 export async function isWifiConnected(): Promise<boolean> {
   return invoke<boolean>('is_wifi_connected')
+}
+
+export type NetworkType = 'wifi' | 'cellular' | 'unknown'
+
+/** "wifi" (unmetered), "cellular" (mobile data), or "unknown".
+ * Unknown must never block playback/downloads. Desktop: "wifi". */
+export async function getNetworkType(): Promise<NetworkType> {
+  try {
+    const t = await invoke<string>('get_network_type')
+    return t === 'wifi' || t === 'cellular' ? t : 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
+// --- Desktop embedded player (bundled mpv + JSON IPC) -------------------
+// Desktop only: Android's built-in player has its own track picker and
+// the backend returns an idle snapshot there.
+
+export interface DesktopTrack {
+  id: number
+  /** Real language tag from the file; null when untagged (never invented). */
+  lang: string | null
+  title: string | null
+  codec: string | null
+  channels: number | null
+  selected: boolean
+  external: boolean
+}
+
+export interface DesktopPlayerTracks {
+  running: boolean
+  /** True when the mpv bundled in the AppImage/exe is playing. */
+  bundled: boolean
+  audio: DesktopTrack[]
+  subtitles: DesktopTrack[]
+  position_seconds: number
+  duration_seconds: number
+  paused: boolean
+  volume: number
+}
+
+export async function getDesktopTracks(): Promise<DesktopPlayerTracks> {
+  return invoke<DesktopPlayerTracks>('get_desktop_tracks')
+}
+
+export async function desktopPlayerControl(
+  action: string,
+  value?: number,
+): Promise<void> {
+  return invoke<void>('desktop_player_control', { action, value: value ?? null })
 }
