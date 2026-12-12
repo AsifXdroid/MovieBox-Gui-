@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { ChevronDown, Download, ExternalLink, RefreshCw } from 'lucide-react'
+import { ChevronDown, Download, ExternalLink } from 'lucide-react'
 import { AppUpdateInfo, formatBytes } from '../api/moviebox'
 import { SettingsNote, SettingsRow, SettingsSection, SettingsSwitch } from './SettingsList'
 
@@ -122,7 +122,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
           disabled={checking}
           right={
             checking ? (
-              <RefreshCw className="w-4 h-4 animate-spin text-[#8A8F98] shrink-0" />
+              <span aria-hidden="true" className="loader loader--sm shrink-0" />
             ) : undefined
           }
         />
@@ -159,7 +159,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                   className="w-full h-12 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-sm font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
                 >
                   {downloading ? (
-                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span aria-hidden="true" className="loader loader--sm shrink-0" />
                   ) : (
                     <Download className="w-4 h-4" />
                   )}
@@ -172,7 +172,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                   className="w-full h-12 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-sm font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
                 >
                   {installing ? (
-                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span aria-hidden="true" className="loader loader--sm shrink-0" />
                   ) : (
                     <Download className="w-4 h-4" />
                   )}
@@ -337,7 +337,7 @@ export function UpdateNotificationPopup(props: UpdateNotificationPopupProps) {
             Ignore
           </button>
           <button onClick={props.onUpdate} disabled={busy} className="h-10 px-5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60">
-            {busy ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Download className="w-3.5 h-3.5" />}
+            {busy ? <span aria-hidden="true" className="loader loader--sm shrink-0" /> : <Download className="w-3.5 h-3.5" />}
             {props.installing ? 'Installing…' : props.downloading ? 'Downloading…' : 'Update'}
           </button>
           {props.needsInstallPermission && (
