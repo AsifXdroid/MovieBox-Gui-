@@ -107,32 +107,25 @@ impl DramachiClient {
         Ok(data)
     }
 
-    pub async fn search(
+    async fn search_page(
         &self,
         query: &str,
         page: usize,
-    ) -> Result<Vec<CatalogItem>, DramachiError> {
-        let trimmed = query.trim();
-        if trimmed.is_empty() {
-            return Ok(Vec::new());
-        }
-
+    ) -> Result<DramachiSearchResponse, DramachiError> {
         let url = format!(
             "{}?interface=search&q={}&filter=all&page={}",
             self.base_url,
-            encode_param(trimmed),
+            encode_param(query.trim()),
             page.max(1)
         );
-
         let resp = self.client.get(&url).send().await?.error_for_status()?;
-        let data: DramachiSearchResponse = resp
-            .json()
+        resp.json()
             .await
-            .map_err(|e| DramachiError::Parsing(format!("failed to parse search response: {e}")))?;
+            .map_err(|e| DramachiError::Parsing(format!("failed to parse search response: {e}")))
+    }
 
-        let items = data.data.unwrap_or_default();
+    fn map_search_items(items: Vec<DramachiSearchItem>) -> Vec<CatalogItem> {
         let mut results = Vec::with_capacity(items.len());
-
         for item in items {
             let is_movie = item
                 .content
@@ -163,8 +156,103 @@ impl DramachiClient {
                 season_count: None,
             });
         }
+        results
+    }
 
-        Ok(results)
+    pub async fn search(
+        &self,
+        query: &str,
+        page: usize,
+    ) -> Result<Vec<CatalogItem>, DramachiError> {
+        if query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+        let data = self.search_page(query, page).await?;
+        Ok(Self::map_search_items(data.data.unwrap_or_default()))
+    }
+
+    /// Recent catalog pages (empty query = full catalog, last pages are
+    /// the newest additions; verified live 2026-12-12). Dramachi exposes
+    /// no category/homepage endpoint — `filter`/`category` params are
+    /// ignored — but every item carries a real `category`/`content`
+    /// field, so anime is filtered on that, never guessed from titles.
+    async fn recent_pages(
+        &self,
+        page: usize,
+        span: usize,
+    ) -> Result<Vec<DramachiSearchItem>, DramachiError> {
+        let first = self.search_page("", 1).await?;
+        let last = first.last_page.unwrap_or(1).max(1);
+        let end = last.saturating_sub((page.max(1) - 1) * span);
+        if end == 0 {
+            return Ok(Vec::new());
+        }
+        let start = end.saturating_sub(span - 1).max(1);
+        let fetches = (start..=end).map(|p| self.search_page("", p));
+        let mut items = Vec::new();
+        let mut first_err: Option<DramachiError> = None;
+        for result in futures::future::join_all(fetches).await {
+            match result {
+                Ok(data) => items.extend(data.data.unwrap_or_default()),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        if items.is_empty() {
+            if let Some(e) = first_err {
+                return Err(e);
+            }
+        }
+        items.sort_by_key(|i| {
+            std::cmp::Reverse(
+                i.date
+                    .as_deref()
+                    .and_then(|d| d.trim().parse::<i64>().ok())
+                    .unwrap_or(0),
+            )
+        });
+        Ok(items)
+    }
+
+    /// Newest anime additions, filtered on the item's own
+    /// category/content == "anime".
+    pub async fn anime_catalog(
+        &self,
+        page: usize,
+    ) -> Result<Vec<CatalogItem>, DramachiError> {
+        let items = self.recent_pages(page, 12).await?;
+        let anime: Vec<_> = items
+            .into_iter()
+            .filter(|i| {
+                [i.category.as_deref(), i.content.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|c| c.eq_ignore_ascii_case("anime"))
+            })
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        Ok(Self::map_search_items(anime)
+            .into_iter()
+            .filter(|i| seen.insert(i.id.value.clone()))
+            .take(60)
+            .collect())
+    }
+
+    /// Newest additions across all categories (merged Browse feed).
+    pub async fn recent_catalog(
+        &self,
+        page: usize,
+    ) -> Result<Vec<CatalogItem>, DramachiError> {
+        let items = self.recent_pages(page, 3).await?;
+        let mut seen = std::collections::HashSet::new();
+        Ok(Self::map_search_items(items)
+            .into_iter()
+            .filter(|i| seen.insert(i.id.value.clone()))
+            .take(40)
+            .collect())
     }
 
     pub async fn details(&self, id: &str) -> Result<MediaDetails, DramachiError> {
@@ -577,6 +665,8 @@ impl DramachiClient {
                                     direct_file: true,
                                 }],
                                 resource_id: Some(ep_fid),
+                                file_idx: None,
+                                seeders: None,
                             })
                         }
                         Err(err) => {
