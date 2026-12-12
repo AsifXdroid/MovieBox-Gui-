@@ -865,6 +865,28 @@ export default function App() {
   const [drawerAlternatives, setDrawerAlternatives] = useState<SwitchCandidate[]>([])
   const [drawerAltLoading, setDrawerAltLoading] = useState(false)
   const [pinnedProvider, setPinnedProvider] = useState<string | null>(null)
+  // Saved all-sources results for the currently open title, keyed by
+  // opened provider:id:season:episode. Searched ONCE when the title
+  // opens; switching source/provider reuses the saved list instantly
+  // (no backend re-search, no flicker). Cleared on closeDetail /
+  // openDetail, so going back and reopening searches fresh. A
+  // different episode is a different key and searches fresh for it.
+  const alternativesCacheRef = useRef<
+    Map<string, { candidates: SwitchCandidate[]; pin: string | null }>
+  >(new Map())
+  const alternativesInFlightRef = useRef<Set<string>>(new Set())
+  // Bumped whenever the saved sources are dropped (back / reopen), so
+  // a fetch started before that can never refill the cache after it.
+  const alternativesGenRef = useRef(0)
+  // Key of the title/episode currently on screen; a late fetch only
+  // paints state if its key still matches (it still fills the cache).
+  const alternativesKeyRef = useRef<string | null>(null)
+  const alternativesKey = (
+    provider: string,
+    id: string,
+    season: number,
+    episode: number,
+  ) => `${provider}:${id}:${season}:${episode}`
   // Candidates the user rejected in the inline confirm ("No, keep
   // looking") — blacklisted for this title for the session, so a re-run
   // never offers the same match again.
@@ -1214,42 +1236,56 @@ export default function App() {
       .catch(() => {})
   }, [inTauri])
 
-  // All sources, eagerly: as soon as a title's streams land, fetch
-  // every other provider's preferred options in the background so the
-  // detail page already holds Torrentio / Dramachi / MovieBox /
-  // 4KHDHub together — no provider-to-provider switching to compare.
-  // (Before, this only ran when the picker/drawer opened, so the user
-  // saw one provider and had to go hunting for the rest.)
+  // All sources, eagerly — but searched ONCE per opened title/episode
+  // and saved in alternativesCacheRef. Switching source/provider must
+  // never re-search: this effect re-runs when streamsLoading toggles
+  // during a switch-path loadStreams, and the cache/in-flight guards
+  // make those re-runs no-ops that just repaint the saved list.
+  // (Before, every streamsLoading toggle cleared + refetched
+  // findAlternatives, so switching looked like a fresh source search.)
   useEffect(() => {
-    if (!details || !inTauri || streamsLoading) return
-    let cancelled = false
-    setDrawerAltLoading(true)
-    findAlternatives(
-      details.title,
-      details.year,
-      details.media_type,
+    if (!details || !inTauri) return
+    const key = alternativesKey(
+      details.id.provider,
+      details.id.value,
       selectedSeason,
       selectedEpisode,
     )
-      .then((found) => {
-        if (cancelled) return
+    alternativesKeyRef.current = key
+    const cached = alternativesCacheRef.current.get(key)
+    if (cached) {
+      setDrawerAlternatives(cached.candidates)
+      setPinnedProvider(cached.pin)
+      setDrawerAltLoading(false)
+      return
+    }
+    if (streamsLoading || alternativesInFlightRef.current.has(key)) return
+    alternativesInFlightRef.current.add(key)
+    const gen = alternativesGenRef.current
+    setDrawerAltLoading(true)
+    const { title, year, media_type: mediaType } = details
+    Promise.all([
+      findAlternatives(title, year, mediaType, selectedSeason, selectedEpisode),
+      getProviderPin(title, year, mediaType).catch(() => null),
+    ])
+      .then(([found, pin]) => {
+        if (gen !== alternativesGenRef.current) return
         // Keep every candidate; providerOptions filters out whichever
         // provider is currently serving, so switching keeps the old
         // provider in the list.
-        setDrawerAlternatives(found)
+        alternativesCacheRef.current.set(key, { candidates: found, pin })
+        if (alternativesKeyRef.current === key) {
+          setDrawerAlternatives(found)
+          setPinnedProvider(pin)
+        }
       })
       .catch(() => {})
       .finally(() => {
-        if (!cancelled) setDrawerAltLoading(false)
+        alternativesInFlightRef.current.delete(key)
+        if (gen === alternativesGenRef.current && alternativesKeyRef.current === key) {
+          setDrawerAltLoading(false)
+        }
       })
-    getProviderPin(details.title, details.year, details.media_type)
-      .then((pin) => {
-        if (!cancelled) setPinnedProvider(pin)
-      })
-      .catch(() => {})
-    return () => {
-      cancelled = true
-    }
     // Title/episode identity only: servedBy changes on an in-place
     // source pick and must not refetch (or clear) the compare list.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1299,6 +1335,10 @@ export default function App() {
       if (pinnedProvider === candidate.provider) {
         await clearProviderPin(details.title, details.year, details.media_type)
         setPinnedProvider(null)
+        const entry = alternativesKeyRef.current
+          ? alternativesCacheRef.current.get(alternativesKeyRef.current)
+          : undefined
+        if (entry) entry.pin = null
       } else {
         await setProviderPin(
           details.title,
@@ -1307,6 +1347,10 @@ export default function App() {
           candidate.provider,
         )
         setPinnedProvider(candidate.provider)
+        const entry = alternativesKeyRef.current
+          ? alternativesCacheRef.current.get(alternativesKeyRef.current)
+          : undefined
+        if (entry) entry.pin = candidate.provider
       }
     } catch (e) {
       showToast(String(e))
@@ -1693,6 +1737,16 @@ export default function App() {
     setStreamsLoading(false)
     setPickerOpen(null)
     setSelectedCatalog(null)
+    // Going back drops the saved sources: reopening the title
+    // searches all sources fresh.
+    alternativesCacheRef.current.clear()
+    alternativesInFlightRef.current.clear()
+    alternativesGenRef.current += 1
+    alternativesKeyRef.current = null
+    setAlternatives([])
+    setDrawerAlternatives([])
+    setDrawerAltLoading(false)
+    setPinnedProvider(null)
   }
 
   // Apply one getEpisodeStreams response to stream state: releases,
@@ -1785,8 +1839,22 @@ export default function App() {
     setSwitchedFrom(null)
     setSwitchReason(null)
     setSwitchNote(null)
-    setAlternatives([])
-    setDrawerAlternatives([])
+    // Saved sources for this title+episode stay put while switching
+    // (no empty flicker, no re-search). Only a cache miss — first
+    // open or a different episode — clears the list for a fresh one.
+    const savedSources = details
+      ? alternativesCacheRef.current.get(
+          alternativesKey(details.id.provider, details.id.value, season, episode),
+        )
+      : undefined
+    if (savedSources) {
+      setDrawerAlternatives(savedSources.candidates)
+      setPinnedProvider(savedSources.pin)
+      setDrawerAltLoading(false)
+    } else {
+      setAlternatives([])
+      setDrawerAlternatives([])
+    }
     setPendingCandidate(null)
     setNoProvider(null)
     // Live §4 status line: the backend emits the §1 trigger first ("Only
@@ -1867,6 +1935,12 @@ export default function App() {
     setNoProvider(null)
     setDrawerAlternatives([])
     setPinnedProvider(null)
+    // Fresh open = fresh all-sources search, even for the same title.
+    alternativesCacheRef.current.clear()
+    alternativesInFlightRef.current.clear()
+    alternativesGenRef.current += 1
+    alternativesKeyRef.current = null
+    setDrawerAltLoading(false)
 
     if (!inTauri) {
       setDetailsLoading(false)
@@ -1950,13 +2024,20 @@ export default function App() {
     setStreamsLoading(true)
     setSwitchNote('Checking other providers…')
     try {
-      const found = await findAlternatives(
-        details.title,
-        details.year,
-        details.media_type,
-        selectedSeason,
-        selectedEpisode,
-      )
+      // Reuse the saved all-sources results for this title when we
+      // already searched them; only search if there is no saved list.
+      const saved = alternativesKeyRef.current
+        ? alternativesCacheRef.current.get(alternativesKeyRef.current)
+        : undefined
+      const found =
+        saved?.candidates ??
+        (await findAlternatives(
+          details.title,
+          details.year,
+          details.media_type,
+          selectedSeason,
+          selectedEpisode,
+        ))
       const full =
         found.find(
           (c) => c.confidence >= 0.9 && c.releases.some((r) => !isPreviewRelease(r)),
@@ -3292,6 +3373,16 @@ export default function App() {
     const nextAlternatives = [previous, ...rest]
     setAlternatives(nextAlternatives)
     setDrawerAlternatives(nextAlternatives)
+    // Keep the saved list complete (new current included) so any
+    // later switch reuses it as-is; providerOptions hides the
+    // currently-serving provider.
+    if (alternativesKeyRef.current) {
+      const entry = alternativesCacheRef.current.get(alternativesKeyRef.current)
+      alternativesCacheRef.current.set(alternativesKeyRef.current, {
+        candidates: [cand, ...nextAlternatives],
+        pin: entry?.pin ?? pinnedProvider,
+      })
+    }
     setSwitchedFrom(servedBy)
     setSwitchReason(null)
     setServedBy(cand.provider)
@@ -4047,6 +4138,12 @@ export default function App() {
                           <button
                             onClick={() => {
                               if (!details) return
+                              // Explicit Retry = fresh source search.
+                              if (alternativesKeyRef.current) {
+                                alternativesCacheRef.current.delete(
+                                  alternativesKeyRef.current,
+                                )
+                              }
                               const siblings = details.dubs.map((x) => x.subject_id)
                               void loadStreams(details.id.provider, details.id.value, selectedSeason, selectedEpisode, siblings, {
                                 title: details.title,
