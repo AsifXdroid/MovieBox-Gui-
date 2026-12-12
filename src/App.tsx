@@ -720,6 +720,69 @@ export default function App() {
   const [browseFilterOpen, setBrowseFilterOpen] = useState(false)
   const browseTouchStartY = useRef<number | null>(null)
   const [provider, setProvider] = useState<ProviderKind>('moviebox')
+  // Search provider switcher (in the search bar): 'all' = unified
+  // all-sources search (default), or one provider only. Shared by
+  // Home and Browse so both always search the same way.
+  const [searchProvider, setSearchProvider] = useState<'all' | ProviderKind>(() => {
+    try {
+      const saved = localStorage.getItem('moviebox_search_provider')
+      if (saved === 'all' || PROVIDERS.some((x) => x.id === saved)) {
+        return saved as 'all' | ProviderKind
+      }
+    } catch {}
+    return 'all'
+  })
+  const [searchProviderMenu, setSearchProviderMenu] = useState<'home' | 'browse' | null>(null)
+  const searchProviderLabel =
+    searchProvider === 'all' ? 'All sources' : providerLabel(searchProvider)
+  const chooseSearchProvider = (next: 'all' | ProviderKind) => {
+    setSearchProvider(next)
+    setSearchProviderMenu(null)
+    try {
+      localStorage.setItem('moviebox_search_provider', next)
+    } catch {}
+  }
+  // Pill inside the search bar + provider chips row under it.
+  const renderSearchProviderPicker = (which: 'home' | 'browse') => (
+    <>
+      <button
+        type="button"
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() =>
+          setSearchProviderMenu((v) => (v === which ? null : which))
+        }
+        aria-label="Search provider"
+        className="shrink-0 flex items-center gap-1 text-[11px] font-medium text-white/90 bg-white/[0.08] hover:bg-white/[0.13] border border-white/[0.08] rounded-full pl-2.5 pr-1.5 py-1 transition-colors"
+      >
+        {searchProviderLabel}
+        <ChevronDown
+          className={`w-3 h-3 text-[#8A8F98] transition-transform ${
+            searchProviderMenu === which ? 'rotate-180' : ''
+          }`}
+        />
+      </button>
+    </>
+  )
+  const renderSearchProviderChips = (which: 'home' | 'browse') =>
+    searchProviderMenu === which ? (
+      <div className="flex flex-wrap gap-1.5 mt-2">
+        {[{ id: 'all' as const, label: 'All sources' }, ...PROVIDERS].map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => chooseSearchProvider(opt.id)}
+            className={`text-[11px] font-medium rounded-full px-3 py-1.5 border transition-colors ${
+              searchProvider === opt.id
+                ? 'bg-white text-black border-white'
+                : 'bg-white/[0.06] text-white/85 border-white/[0.08] hover:bg-white/[0.12]'
+            }`}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+    ) : null
 
   // Catalog & Search
   const [browseItems, setBrowseItems] = useState<CatalogItem[]>([])
@@ -1500,7 +1563,7 @@ export default function App() {
     }
     const seq = ++homeSearchSeqRef.current
     setHomeSearching(true)
-    searchMedia(q)
+    searchMedia(q, searchProvider === 'all' ? undefined : searchProvider)
       .then((res) => {
         if (seq === homeSearchSeqRef.current) setHomeResults(res)
       })
@@ -1543,7 +1606,7 @@ export default function App() {
         homeDebounceRef.current = null
       }
     }
-  }, [homeQuery, inTauri])
+  }, [homeQuery, inTauri, searchProvider])
 
   useEffect(() => {
     setHomeIndex(0)
@@ -1574,7 +1637,7 @@ export default function App() {
     setBrowseSearchResults([])
     setBrowseSearching(true)
     const timer = window.setTimeout(() => {
-      searchMedia(q)
+      searchMedia(q, searchProvider === 'all' ? undefined : searchProvider)
         .then((res) => {
           if (seq === browseSearchSeqRef.current) setBrowseSearchResults(res)
         })
@@ -1586,7 +1649,7 @@ export default function App() {
         })
     }, 350)
     return () => window.clearTimeout(timer)
-  }, [browseQuery, inTauri])
+  }, [browseQuery, inTauri, searchProvider])
 
   // Debounced Cmd+K search with stale-response cancellation
   useEffect(() => {
@@ -1607,7 +1670,7 @@ export default function App() {
     const seq = ++cmdSearchSeqRef.current
     setCmdSearching(true)
     const timer = setTimeout(() => {
-      searchMedia(q)
+      searchMedia(q, searchProvider === 'all' ? undefined : searchProvider)
         .then((res) => {
           if (seq === cmdSearchSeqRef.current) setCmdResults(res)
         })
@@ -1617,7 +1680,7 @@ export default function App() {
         })
     }, 300)
     return () => clearTimeout(timer)
-  }, [cmdQuery, cmdOpen, inTauri])
+  }, [cmdQuery, cmdOpen, inTauri, searchProvider])
 
   useEffect(() => {
     setCmdIndex(0)
@@ -4072,9 +4135,10 @@ export default function App() {
                           setHomeQuery('')
                         }
                       }}
-                      placeholder={`Search ${PROVIDERS.find((p) => p.id === provider)?.label ?? 'MovieBox'}...`}
-                      className="flex-1 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
+                      placeholder={`Search ${searchProvider === 'all' ? 'all sources' : searchProviderLabel}...`}
+                      className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
                     />
+                    {renderSearchProviderPicker('home')}
                     {homeQuery ? (
                       <button
                         onMouseDown={(e) => e.preventDefault()}
@@ -4102,6 +4166,7 @@ export default function App() {
                     ) : null}
                   </div>
                 </LiquidGlass>
+                {renderSearchProviderChips('home')}
 
                 <AnimatePresence>
                   {homeQuery.trim() && (
@@ -4329,9 +4394,10 @@ export default function App() {
                               setBrowseFilter('all')
                             }
                           }}
-                          placeholder="Search all sources..."
-                          className="flex-1 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
+                          placeholder={`Search ${searchProvider === 'all' ? 'all sources' : searchProviderLabel}...`}
+                          className="flex-1 min-w-0 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
                         />
+                        {renderSearchProviderPicker('browse')}
                         <button
                           onClick={() => {
                             setBrowseQuery('')
@@ -4344,6 +4410,7 @@ export default function App() {
                         </button>
                       </div>
                     </LiquidGlass>
+                    {renderSearchProviderChips('browse')}
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -4523,7 +4590,7 @@ export default function App() {
               /* Bug 6: a real loading state — skeleton cards + text, so the
                  page never sits blank while the catalog loads. */
               <div className="space-y-4">
-                <p className="text-xs text-[#8A8F98]">{browseSearching && browseQuery.trim() ? 'Searching all sources…' : 'Loading…'}</p>
+                <p className="text-xs text-[#8A8F98]">{browseSearching && browseQuery.trim() ? `Searching ${searchProvider === 'all' ? 'all sources' : searchProviderLabel}…` : 'Loading…'}</p>
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
                   {Array.from({ length: 10 }).map((_, i) => (
                     <div
