@@ -70,10 +70,19 @@ jobs:
           mkdir -p "$DEST/lib" "$DEST/licenses"
           cp -L "$(command -v mpv)" "$DEST/mpv"
           # Bundle mpv's libraries except host-conflicting ones (GL,
-          # X11/Wayland, audio, fontconfig, glibc): those must come
-          # from the user's system or ABI errors follow. The app sets
-          # LD_LIBRARY_PATH to this lib dir for the bundled player.
-          EXCLUDE='^(libc|libm|libdl|libpthread|librt|libresolv|ld-linux|libGL|libEGL|libGLX|libGLdispatch|libOpenGL|libX11|libXext|libXrandr|libXss|libXpresent|libxcb|libxkbcommon|libwayland|libdrm|libgbm|libasound|libpulse|libfontconfig|libfreetype|libharfbuzz|libexpat|libuuid|libz\.so|libffi|libpcre)'
+          # X11/Wayland, audio, fontconfig, glibc, libstdc++): those must
+          # come from the user's system or ABI errors follow. The app
+          # sets LD_LIBRARY_PATH to this lib dir for the bundled player.
+          # NOTE: patterns are anchored to the exact soname
+          # (e.g. ^libc\.so) — a bare ^libc prefix also matched
+          # libcaca/libcodec2 and ^libm matched libmujs/libmfx, so the
+          # 1.0.2 AppImage shipped an mpv that could not start at all
+          # ("error while loading shared libraries: libcaca.so.0").
+          # libstdc++/libgcc_s are NEVER bundled: the Ubuntu 22.04
+          # copies are older than what host libs on rolling distros
+          # need (GLIBCXX_3.4.32), and the host's is always backwards
+          # compatible. libpcre is bundled (not guaranteed on Arch).
+          EXCLUDE='^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libresolv\.so|ld-linux|libstdc\+\+\.so|libgcc_s\.so|libGL\.so|libEGL\.so|libGLX\.so|libGLdispatch\.so|libOpenGL\.so|libX11\.so|libXext\.so|libXrandr\.so|libXss\.so|libXpresent\.so|libxcb\.so|libxkbcommon\.so|libwayland|libdrm\.so|libgbm\.so|libasound\.so|libpulse\.so|libfontconfig\.so|libfreetype\.so|libharfbuzz\.so|libexpat\.so|libuuid\.so|libsystemd\.so|libz\.so|libffi\.so|libpcre2)'
           ldd "$DEST/mpv" | awk '/=> \// {print $3}' | while read -r lib; do
             base=$(basename "$lib")
             if echo "$base" | grep -Eq "$EXCLUDE"; then
@@ -82,14 +91,22 @@ jobs:
               cp -L "$lib" "$DEST/lib/$base"
             fi
           done
-          # Second level: libs of bundled libs (ffmpeg deps etc.)
-          for f in "$DEST"/lib/*.so*; do
-            ldd "$f" 2>/dev/null | awk '/=> \// {print $3}'
-          done | sort -u | while read -r lib; do
-            base=$(basename "$lib")
-            if [ ! -e "$DEST/lib/$base" ] && ! echo "$base" | grep -Eq "$EXCLUDE"; then
-              cp -L "$lib" "$DEST/lib/$base" || true
-            fi
+          # Transitive deps, to a fixpoint: libs of bundled libs (ffmpeg
+          # deps etc.), then libs of those, until a pass adds nothing.
+          # The old code did only one extra level, so deeper deps of
+          # bundled libs were silently left to the host.
+          for _pass in 1 2 3 4 5; do
+            before=$(ls "$DEST"/lib | wc -l)
+            for f in "$DEST"/lib/*.so*; do
+              ldd "$f" 2>/dev/null | awk '/=> \// {print $3}'
+            done | sort -u | while read -r lib; do
+              base=$(basename "$lib")
+              if [ ! -e "$DEST/lib/$base" ] && ! echo "$base" | grep -Eq "$EXCLUDE"; then
+                cp -L "$lib" "$DEST/lib/$base" || true
+              fi
+            done
+            after=$(ls "$DEST"/lib | wc -l)
+            [ "$after" = "$before" ] && break
           done
           strip "$DEST/mpv" "$DEST"/lib/*.so* 2>/dev/null || true
           chmod +x "$DEST/mpv"
@@ -109,6 +126,39 @@ jobs:
           EOF
           du -sh "$DEST"
           ls "$DEST" "$DEST/lib" | head -50
+
+      # Fail-closed gate: every DT_NEEDED of the staged mpv binary and
+      # of every bundled .so must resolve either inside $DEST/lib or to
+      # an explicitly host-provided lib (the EXCLUDE list above). The
+      # 1.0.2 AppImage passed CI because the runner had mpv's deps
+      # installed, so ldd resolved them from the host — while the
+      # shipped mpv died at startup on clean machines (missing
+      # libcaca/libmujs/libmfx/libcodec2/libpcre). This gate catches
+      # that class of bug before the bundle is ever built.
+      - name: Verify bundled mpv libs resolve (Linux)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          DEST=src-tauri/resources/mpv
+          EXCLUDE='^(libc\.so|libm\.so|libdl\.so|libpthread\.so|librt\.so|libresolv\.so|ld-linux|libstdc\+\+\.so|libgcc_s\.so|libGL\.so|libEGL\.so|libGLX\.so|libGLdispatch\.so|libOpenGL\.so|libX11\.so|libXext\.so|libXrandr\.so|libXss\.so|libXpresent\.so|libxcb\.so|libxkbcommon\.so|libwayland|libdrm\.so|libgbm\.so|libasound\.so|libpulse\.so|libfontconfig\.so|libfreetype\.so|libharfbuzz\.so|libexpat\.so|libuuid\.so|libsystemd\.so|libz\.so|libffi\.so|libpcre2)'
+          missing=0
+          for obj in "$DEST/mpv" "$DEST"/lib/*.so*; do
+            [ -f "$obj" ] || continue
+            for needed in $(readelf -d "$obj" 2>/dev/null | awk '/NEEDED/ {gsub(/[\[\]]/, "", $5); print $5}'); do
+              if [ -e "$DEST/lib/$needed" ]; then continue; fi
+              if echo "$needed" | grep -Eq "$EXCLUDE"; then continue; fi
+              echo "::error::Unresolved bundled-mpv dependency: $needed (needed by $obj) — neither bundled nor host-allowed"
+              missing=1
+            done
+          done
+          # libstdc++/libgcc_s must never be bundled (host's is newer).
+          for banned in libstdc++.so.6 libgcc_s.so.1; do
+            if [ -e "$DEST/lib/$banned" ]; then
+              echo "::error::Must not bundle $banned — it shadows the host's newer libstdc++/libgcc"
+              missing=1
+            fi
+          done
+          [ "$missing" = 0 ] || exit 1
+          echo "All bundled-mpv dependencies resolve."
 
       - name: Smoke test bundled mpv (Linux, headless IPC + screenshot)
         if: matrix.platform == 'ubuntu-22.04'
