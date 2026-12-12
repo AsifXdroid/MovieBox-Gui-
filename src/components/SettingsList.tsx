@@ -103,6 +103,23 @@ export function SettingsSection({
   )
 }
 
+// Global back-button rule: prominent icon-only 48px circle, no text
+// naming the previous page next to it. Every screen uses this one
+// button — the screen title stays beside it, the parent-page label
+// ("Settings", "Back", ...) never does.
+export function ProminentBackButton({ onBack }: { onBack: () => void }) {
+  return (
+    <button
+      type="button"
+      onClick={onBack}
+      aria-label="Back"
+      className="w-12 h-12 shrink-0 rounded-full bg-white/10 border border-white/20 text-white hover:bg-white/20 active:bg-white/25 flex items-center justify-center transition-colors"
+    >
+      <ChevronLeft className="w-7 h-7" strokeWidth={2.5} />
+    </button>
+  )
+}
+
 export function SettingsSubHeader({
   title,
   onBack,
@@ -111,17 +128,9 @@ export function SettingsSubHeader({
   onBack: () => void
 }) {
   return (
-    <div className="flex items-center gap-1">
-      <button
-        type="button"
-        onClick={onBack}
-        aria-label="Back to Settings"
-        className="flex items-center gap-0.5 -ml-1 px-1 py-1 text-xs text-[#8A8F98] hover:text-white transition-colors"
-      >
-        <ChevronLeft className="w-4 h-4" />
-        Settings
-      </button>
-      <h2 className="text-lg font-medium tracking-tight text-white">{title}</h2>
+    <div className="flex items-center gap-3 min-w-0">
+      <ProminentBackButton onBack={onBack} />
+      <h2 className="text-lg font-medium tracking-tight text-white truncate">{title}</h2>
     </div>
   )
 }
