@@ -24,6 +24,8 @@ pub struct DramachiSearchItem {
     pub category: Option<String>,
     #[serde(default)]
     pub content: Option<String>,
+    #[serde(default)]
+    pub date: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
