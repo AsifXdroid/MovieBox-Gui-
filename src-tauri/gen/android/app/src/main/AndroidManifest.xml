@@ -3,6 +3,9 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Volume boost past system max: LoudnessEnhancer audio effect on
+         the player's own audio session (normal permission, no prompt). -->
+    <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- In-app updates: lets the app ask Android to install a downloaded
          release APK (user still taps Install in the system installer).
          The install itself is gated by the "Install unknown apps" setting
@@ -69,12 +72,17 @@
             </intent-filter>
         </activity>
 
+        <!-- supportsPictureInPicture + configChanges covering
+             screenSize|smallestScreenSize|screenLayout|orientation:
+             entering/leaving PiP resizes the activity without
+             recreating it, so playback continues in the PiP window. -->
         <activity
             android:name=".PlayerActivity"
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|screenLayout|uiMode"
             android:exported="false"
             android:launchMode="singleTop"
             android:screenOrientation="sensorLandscape"
+            android:supportsPictureInPicture="true"
             android:theme="@style/Theme.AppCompat.NoActionBar" />
 
         <service
