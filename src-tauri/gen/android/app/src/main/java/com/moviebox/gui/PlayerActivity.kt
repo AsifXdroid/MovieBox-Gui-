@@ -39,6 +39,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -52,6 +53,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import java.io.File
+import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -182,6 +184,8 @@ class PlayerActivity : AppCompatActivity() {
   )
   private val releaseQualities = mutableListOf<QualityOption>()
   private var qualityRow: LinearLayout? = null
+  private var audioRow: LinearLayout? = null
+  private var lastTracks: Tracks? = null
   private var detectedTrackHeights: List<Int> = emptyList()
 
   private var nextSeason: Int = -1
@@ -331,7 +335,7 @@ class PlayerActivity : AppCompatActivity() {
     // cleanly so there is zero overlap between the scrubber, timestamps, and episodeBar.
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_progress)?.let { progress ->
       (progress.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-        lp.bottomMargin = dp(86)
+        lp.bottomMargin = dp(112)
         lp.leftMargin = dp(20)
         lp.rightMargin = dp(20)
         progress.layoutParams = lp
@@ -339,7 +343,7 @@ class PlayerActivity : AppCompatActivity() {
     }
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_bottom_bar)?.let { bar ->
       (bar.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-        lp.bottomMargin = dp(48)
+        lp.bottomMargin = dp(64)
         lp.leftMargin = dp(18)
         lp.rightMargin = dp(18)
         bar.layoutParams = lp
@@ -428,9 +432,12 @@ class PlayerActivity : AppCompatActivity() {
       setPadding(dp(14), dp(14), dp(14), dp(14))
       background = glassSurfaceDrawable(22, elevated = true)
       visibility = View.GONE
+      // WRAP_CONTENT: the old fixed 186dp was shorter than icon +
+      // track + margins + percentage, clipping the % text at the
+      // bottom of both the volume and brightness pills.
       layoutParams = FrameLayout.LayoutParams(
         dp(58),
-        dp(186),
+        FrameLayout.LayoutParams.WRAP_CONTENT,
         Gravity.CENTER,
       )
     }
@@ -470,6 +477,8 @@ class PlayerActivity : AppCompatActivity() {
       setTypeface(null, Typeface.BOLD)
       setTextColor(Color.parseColor("#E6ECF8"))
       gravity = Gravity.CENTER
+      includeFontPadding = false
+      setPadding(0, dp(2), 0, dp(2))
     }
 
     gestureHud.addView(gestureIcon)
@@ -656,7 +665,15 @@ class PlayerActivity : AppCompatActivity() {
       rebuildQualityPills()
     }
 
-    // 2. Captions (Off | Default | Yellow | Large — fits on one row so Aspect Ratio never clips)
+    // 2. Audio — the file's actual tracks (Hindi/English/...), rebuilt
+    // from Media3 track info; never invented languages.
+    addSectionLabel("Audio")
+    addPillRow { row ->
+      audioRow = row
+      rebuildAudioPills()
+    }
+
+    // 3. Captions (Off | Default | Yellow | Large — fits on one row so Aspect Ratio never clips)
     addSectionLabel("Captions")
     captionTogglePills.clear()
     captionThemePills.clear()
@@ -685,7 +702,7 @@ class PlayerActivity : AppCompatActivity() {
       }
     }
 
-    // 3. Playback Speed
+    // 4. Playback Speed
     addSectionLabel("Playback Speed")
     speedPills.clear()
     addPillRow { row ->
@@ -701,7 +718,7 @@ class PlayerActivity : AppCompatActivity() {
       }
     }
 
-    // 4. Aspect Ratio
+    // 5. Aspect Ratio
     addSectionLabel("Aspect Ratio")
     aspectPills.clear()
     addPillRow { row ->
@@ -733,6 +750,135 @@ class PlayerActivity : AppCompatActivity() {
       ).apply { rightMargin = dp(6) }
       setOnClickListener { onClick() }
     }
+  }
+
+
+  private fun audioPrefs() =
+    getSharedPreferences("moviebox_player", Context.MODE_PRIVATE)
+
+  // Preferred audio language, persisted across files. Hindi by
+  // default (user's preference); picking a track updates it.
+  private fun preferredAudioLanguage(): String =
+    audioPrefs().getString("pref_audio_language", "hi") ?: "hi"
+
+  private fun audioTrackLabel(
+    language: String?,
+    label: String?,
+    channelCount: Int,
+    index: Int,
+  ): String {
+    val lang = language?.trim()?.lowercase()
+    val base = when {
+      !lang.isNullOrEmpty() && lang != "und" -> {
+        val name = Locale(lang).getDisplayLanguage(Locale.ENGLISH)
+        if (name.isNotBlank() && !name.equals(lang, ignoreCase = true)) {
+          name.replaceFirstChar { it.uppercase() }
+        } else {
+          lang.uppercase()
+        }
+      }
+      !label.isNullOrBlank() -> label.trim()
+      else -> "Audio ${index + 1}"
+    }
+    val channels = when (channelCount) {
+      1 -> "Mono"
+      2 -> "Stereo"
+      6 -> "5.1"
+      8 -> "7.1"
+      else -> if (channelCount > 0) "${channelCount}ch" else ""
+    }
+    return if (channels.isEmpty()) base else "$base · $channels"
+  }
+
+  private fun rebuildAudioPills() {
+    val row = audioRow ?: return
+    row.removeAllViews()
+    val tracks = lastTracks
+    data class Opt(
+      val group: Tracks.Group,
+      val index: Int,
+      val label: String,
+      val language: String?,
+      val rawLabel: String?,
+      val supported: Boolean,
+      val selected: Boolean,
+    )
+    val options = mutableListOf<Opt>()
+    if (tracks != null) {
+      var n = 0
+      for (group in tracks.groups) {
+        if (group.type != C.TRACK_TYPE_AUDIO) continue
+        for (i in 0 until group.length) {
+          val format = group.getTrackFormat(i)
+          options.add(
+            Opt(
+              group = group,
+              index = i,
+              label = audioTrackLabel(format.language, format.label, format.channelCount, n),
+              language = format.language?.trim()?.lowercase(),
+              rawLabel = format.label,
+              supported = group.isTrackSupported(i),
+              selected = group.isTrackSelected(i),
+            ),
+          )
+          n += 1
+        }
+      }
+    }
+    if (options.isEmpty()) {
+      val pill = makeSettingsPill(if (tracks == null) "Loading…" else "No audio tracks", false) {}
+      pill.alpha = 0.55f
+      row.addView(pill)
+      return
+    }
+    // Disambiguate identical labels (e.g. two Hindi Stereo tracks).
+    val counts = options.groupingBy { it.label }.eachCount()
+    val seen = mutableMapOf<String, Int>()
+    options.forEach { opt ->
+      var label = opt.label
+      if ((counts[label] ?: 0) > 1) {
+        val k = (seen[label] ?: 0) + 1
+        seen[label] = k
+        label = "$label $k"
+      }
+      val pill = makeSettingsPill(label, opt.selected) {
+        if (!opt.supported) {
+          Toast.makeText(
+            this,
+            "This audio track isn't supported on this device",
+            Toast.LENGTH_SHORT,
+          ).show()
+        } else if (!opt.selected) {
+          selectAudioTrack(opt.group, opt.index, opt.language, opt.rawLabel, opt.label)
+        }
+      }
+      if (!opt.supported) pill.alpha = 0.45f
+      row.addView(pill)
+    }
+  }
+
+  // Switch audio live (no restart) and remember the language so the
+  // next file with that track auto-selects it.
+  private fun selectAudioTrack(
+    group: Tracks.Group,
+    index: Int,
+    language: String?,
+    rawLabel: String?,
+    displayLabel: String,
+  ) {
+    val selector = trackSelector ?: return
+    val builder = selector.buildUponParameters()
+      .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
+    val lang = language?.takeIf { it.isNotEmpty() && it != "und" }
+    if (lang != null) builder.setPreferredAudioLanguage(lang)
+    if (!rawLabel.isNullOrBlank()) builder.setPreferredAudioLabels(arrayOf(rawLabel))
+    selector.parameters = builder.build()
+    audioPrefs().edit().apply {
+      if (lang != null) putString("pref_audio_language", lang)
+      if (!rawLabel.isNullOrBlank()) putString("pref_audio_label", rawLabel)
+      apply()
+    }
+    showSeekFeedback("Audio: ${displayLabel.substringBefore(" ·")}")
   }
 
   private fun rebuildQualityPills() {
@@ -1224,10 +1370,17 @@ class PlayerActivity : AppCompatActivity() {
     val renderersFactory = DefaultRenderersFactory(this)
       .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
 
+    val prefAudioLabel = audioPrefs().getString("pref_audio_label", null)
     val selector = DefaultTrackSelector(this).apply {
-      parameters = buildUponParameters()
+      val builder = buildUponParameters()
         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !captionsEnabled)
-        .build()
+        // Auto-select the remembered language (Hindi by default)
+        // whenever the file has that track.
+        .setPreferredAudioLanguage(preferredAudioLanguage())
+      if (!prefAudioLabel.isNullOrBlank()) {
+        builder.setPreferredAudioLabels(arrayOf(prefAudioLabel))
+      }
+      parameters = builder.build()
     }
     trackSelector = selector
 
@@ -1288,6 +1441,8 @@ class PlayerActivity : AppCompatActivity() {
 
     player.addListener(object : Player.Listener {
       override fun onTracksChanged(tracks: Tracks) {
+        lastTracks = tracks
+        rebuildAudioPills()
         // Unsupported-audio notice: the file has audio tracks but none
         // of them can be decoded (e.g. DTS/TrueHD with no decoder), so
         // ExoPlayer would play silent video with no explanation. Say so
