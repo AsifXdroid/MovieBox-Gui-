@@ -405,6 +405,8 @@ impl DhakaFlixClient {
                                     direct_file: true,
                                 }],
                                 resource_id: None,
+                                file_idx: None,
+                                seeders: None,
                             });
                         }
                     }
