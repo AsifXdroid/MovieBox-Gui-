@@ -9,6 +9,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
@@ -36,6 +37,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -155,6 +157,13 @@ class PlayerActivity : AppCompatActivity() {
   private lateinit var settingsSheet: ScrollView
   private lateinit var errorBox: LinearLayout
   private lateinit var errorText: TextView
+  // Small centred buffering spinner, owned by us: the Media3
+  // built-in one was never set explicitly, so whether it showed
+  // depended on a library default — and users saw nothing at all
+  // while the player buffered. This one is driven directly from
+  // onPlaybackStateChanged, so it always shows on start / rebuffer
+  // stalls / quality switches and hides on first frame.
+  private lateinit var bufferingIndicator: ProgressBar
 
   // MX Player-style vertical gesture HUD + double-tap seek HUD
   private lateinit var gestureHud: LinearLayout
@@ -424,6 +433,18 @@ class PlayerActivity : AppCompatActivity() {
       resizeMode = aspectModes[aspectIndex]
     }
     root.addView(playerView)
+
+    // Own the buffering spinner: never rely on Media3's built-in one
+    // (its default was never set, so it silently never showed).
+    // SHOW_BUFFERING_NEVER avoids two spinners stacked in the centre.
+    playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
+    bufferingIndicator = ProgressBar(this).apply {
+      isIndeterminate = true
+      indeterminateTintList = ColorStateList.valueOf(Color.WHITE)
+      visibility = View.VISIBLE // player prepares right after onCreate
+      layoutParams = FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER)
+    }
+    root.addView(bufferingIndicator)
 
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_fullscreen)?.visibility = View.GONE
@@ -1974,6 +1995,10 @@ class PlayerActivity : AppCompatActivity() {
   private fun initializePlayer(useProxyFallback: Boolean = false) {
     releasePlayer()
     errorBox.visibility = View.GONE
+    // New media / quality switch / proxy retry: show the spinner
+    // until the first frame lands (STATE_READY hides it). If the URL
+    // is missing, showError below hides it again — never stuck.
+    bufferingIndicator.visibility = View.VISIBLE
 
     val activeUrl = if (useProxyFallback && proxyUrl.isNotBlank()) proxyUrl else streamUrl
     if (activeUrl.isBlank()) {
@@ -2154,14 +2179,18 @@ class PlayerActivity : AppCompatActivity() {
       override fun onPlaybackStateChanged(playbackState: Int) {
         if (playbackState == Player.STATE_ENDED) {
           ended = true
+          bufferingIndicator.visibility = View.GONE
           if (autoNext && nextSeason > 0 && nextEpisode > 0) {
             startNextCountdown()
           }
         } else if (playbackState == Player.STATE_BUFFERING) {
-          // Media3's built-in buffering spinner shows while stalled.
+          // Start, rebuffer stall, or quality/source switch: the
+          // spinner is the only thing on screen until frames flow.
+          bufferingIndicator.visibility = View.VISIBLE
           ended = false
           cancelNextCountdown()
         } else if (playbackState == Player.STATE_READY) {
+          bufferingIndicator.visibility = View.GONE
           ended = false
           cancelNextCountdown()
         }
@@ -2200,6 +2229,7 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   private fun showError(msg: String) {
+    bufferingIndicator.visibility = View.GONE
     errorText.text = msg.trim()
     errorBox.visibility = View.VISIBLE
   }
