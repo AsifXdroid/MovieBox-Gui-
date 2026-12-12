@@ -103,7 +103,6 @@ import {
   UiHistoryItem,
 } from './api/moviebox'
 import apacheLicenseText from './assets/apache-2.0.txt?raw'
-import playoraLogo from './assets/playora-logo.webp'
 import { getMaxRefreshRate, setRefreshRate, type RefreshRateMode } from './api/refreshRate'
 import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
@@ -295,66 +294,25 @@ function CountdownOdometer({ value }: { value: number }) {
   )
 }
 
-// Quiet circle spinner — the only loading indicator in small
-// places (rows, buttons, search bar, Cmd+K): quiet by design.
-function QuietSpinner({
-  size = 22,
-  className = 'block shrink-0',
-}: {
-  size?: number
-  className?: string
-}) {
-  return (
-    <span
-      aria-hidden="true"
-      className={`${className} animate-spin`}
-      style={{
-        width: size,
-        height: size,
-        borderRadius: '50%',
-        border: '2px solid rgba(255,255,255,0.18)',
-        borderTopColor: 'rgba(255,255,255,0.85)',
-      }}
-    />
-  )
-}
-
-// Soft paper-leaf Playora mark — gentle breathing logo for
-// full-screen / large loading only.
-function PlayoraLogoMark({
-  size = 84,
-  className = 'mx-auto block',
-}: {
-  size?: number
-  className?: string
-}) {
-  return (
-    <img
-      src={playoraLogo}
-      alt=""
-      aria-hidden="true"
-      width={size}
-      height={size}
-      className={`${className} playora-breathe`}
-      style={{ width: size, height: size }}
-    />
-  )
-}
-
-// Shared Playora loading state — used everywhere the app loads
-// (Browse, Home/search, detail/sources, load-more, settings).
-// `inline` for rows/buttons (quiet circle + label), block for a full
-// loading area (breathing paper-leaf logo + thin line + label).
-// Short label only; the animation does the talking.
-function PlayoraLoading({
-  label = 'Loading…',
-  size = 72,
+// The one loading indicator in the app — the pill loader the user
+// chose, always kept SMALL and minimal (compact ~32×15, never the
+// big 65×30) everywhere it appears. `inline` puts the label beside
+// the pill (rows); otherwise the label sits under it (block loading
+// areas). Short label only; the animation does the talking.
+function PillLoader({
+  label,
   inline = false,
 }: {
   label?: string
-  size?: number
   inline?: boolean
 }) {
+  const loader = (
+    <span
+      aria-hidden="true"
+      className="loader loader--sm shrink-0"
+    />
+  )
+  if (label == null) return loader
   if (inline) {
     return (
       <span
@@ -362,7 +320,7 @@ function PlayoraLoading({
         aria-live="polite"
         className="inline-flex items-center gap-2 min-w-0 max-w-full"
       >
-        <QuietSpinner size={size} />
+        {loader}
         <span className="truncate">{label}</span>
       </span>
     )
@@ -371,10 +329,9 @@ function PlayoraLoading({
     <div
       role="status"
       aria-live="polite"
-      className="flex flex-col items-center justify-center gap-1 py-6 min-w-0"
+      className="flex flex-col items-center justify-center gap-2 py-6 min-w-0"
     >
-      <PlayoraLogoMark size={size} />
-      <span className="playora-line mt-2" aria-hidden="true" />
+      {loader}
       <p className="text-xs text-[#8A8F98] text-center max-w-full truncate px-2">
         {label}
       </p>
@@ -1052,7 +1009,7 @@ function AllSourcesCompare({
       })}
       {loading && (
         <p className="text-xs text-[#8A8F98] px-0.5 py-1">
-          <PlayoraLoading inline size={32} label="Checking sources…" />
+          <PillLoader inline label="Checking sources…" />
         </p>
       )}
       {!loading && candidates.length === 0 && (
@@ -4486,7 +4443,7 @@ export default function App() {
 
                     {detailsLoading ? (
                       <div className="text-xs text-[#8A8F98] mt-5">
-                        <PlayoraLoading inline size={36} label="Loading…" />
+                        <PillLoader inline label="Loading…" />
                       </div>
                     ) : (
                       <p className="text-sm text-zinc-300 leading-relaxed mt-4 max-w-2xl break-words">
@@ -4606,7 +4563,7 @@ export default function App() {
                             </div>
                           ) : streamsLoading ? (
                               <p className="text-xs text-[#8A8F98] px-0.5 py-1">
-                                <PlayoraLoading inline size={32} label="Loading…" />
+                                <PillLoader inline label="Loading…" />
                               </p>
                             ) : (
                               <p className="text-xs text-[#8A8F98] px-0.5 py-1">
@@ -4744,7 +4701,7 @@ export default function App() {
                         className="h-9 px-5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 disabled:opacity-60 text-xs font-medium inline-flex items-center gap-2 transition-colors shadow-lg"
                       >
                         {launchingPlayer || streamsLoading || detailsLoading ? (
-                          <QuietSpinner size={22} />
+                          <PillLoader />
                         ) : (
                           <Play className="w-3.5 h-3.5 fill-current" />
                         )}
@@ -4882,7 +4839,7 @@ export default function App() {
                         playback ends, or this title is closed. */}
                     {torrentActive && (
                       <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
-                        <QuietSpinner size={22} />
+                        <PillLoader />
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
                           Torrent stream active
                           {torrentStatus?.file_name ? ` — ${torrentStatus.file_name}` : ''}
@@ -5049,7 +5006,7 @@ export default function App() {
                     {/* Switch status line (§4): "Checking Dramachi…" while the walk runs. */}
                     {switchNote && streamsLoading && (
                       <div className="mt-4 flex items-center gap-2 text-xs text-[#8A8F98]">
-                        <QuietSpinner size={22} />
+                        <PillLoader />
                         <span>{switchNote}</span>
                       </div>
                     )}
@@ -5217,7 +5174,7 @@ export default function App() {
                 <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract={false} className="shrink-0">
                   <div className="px-4 h-14 flex items-center gap-3">
                     {homeSearching ? (
-                      <QuietSpinner size={22} />
+                      <PillLoader />
                     ) : (
                       <Search className="w-4 h-4 text-[#8A8F98] shrink-0" />
                     )}
@@ -5351,7 +5308,7 @@ export default function App() {
                           ))}
                           {homeSearching && homeResults.length === 0 && (
                             <div className="py-1">
-                              <PlayoraLoading size={56} label="Searching…" />
+                              <PillLoader label="Searching…" />
                               {Array.from({ length: 4 }).map((_, i) => (
                                 <div
                                   key={i}
@@ -5774,7 +5731,7 @@ export default function App() {
                       className="h-11 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0"
                     >
                       {addingM3u ? (
-                        <QuietSpinner size={22} />
+                        <PillLoader />
                       ) : (
                         <Plus className="w-3.5 h-3.5" />
                       )}
@@ -5843,8 +5800,7 @@ export default function App() {
               /* Bug 6: a real loading state — skeleton cards + text, so the
                  page never sits blank while the catalog loads. */
               <div className="space-y-4">
-                <PlayoraLoading
-                  size={76}
+                <PillLoader
                   label={
                     browseSearching && browseQuery.trim()
                       ? `Searching ${searchProvider === 'all' ? 'all sources' : searchProviderLabel}…`
@@ -5923,7 +5879,7 @@ export default function App() {
                       className="px-5 py-2 rounded-full liquid-glass-pill text-xs text-white hover:text-white/90 transition-colors inline-flex items-center gap-2 disabled:opacity-50"
                     >
                       {browseLoadingMore && (
-                        <QuietSpinner size={22} />
+                        <PillLoader />
                       )}
                       {browseLoadingMore ? 'Loading…' : 'Load more'}
                     </button>
@@ -5985,7 +5941,7 @@ export default function App() {
               )}
 
               {historyLoading && historyItems.length === 0 ? (
-                <PlayoraLoading size={76} label="Loading…" />
+                <PillLoader label="Loading…" />
               ) : historyItems.length === 0 ? (
                 <LiquidGlass radius={26} bezelWidth={18} refract>
                   <p className="text-xs text-[#8A8F98] text-center py-10 px-4">
@@ -6043,7 +5999,7 @@ export default function App() {
                   className="h-11 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0"
                 >
                   {addingM3u ? (
-                    <QuietSpinner size={22} />
+                    <PillLoader />
                   ) : (
                     <Plus className="w-3.5 h-3.5" />
                   )}
@@ -6711,7 +6667,7 @@ export default function App() {
                       <SettingsSection title="Installed addons">
                         {addonsLoading && (
                           <div className="px-1 text-xs text-[#8A8F98]">
-                            <PlayoraLoading inline size={32} label="Loading…" />
+                            <PillLoader inline label="Loading…" />
                           </div>
                         )}
                         {!addonsLoading && addons.length === 0 && (
@@ -6905,7 +6861,7 @@ export default function App() {
                                 className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium disabled:opacity-60"
                               >
                                 {previewTokenSaving ? (
-                                  <QuietSpinner size={22} />
+                                  <PillLoader />
                                 ) : (
                                   'Save token'
                                 )}
@@ -6953,7 +6909,7 @@ export default function App() {
                         />
                         {previewChecking && (
                           <div className="flex items-center gap-2 px-1 pt-2 text-xs text-[#8A8F98]">
-                            <QuietSpinner size={22} />
+                            <PillLoader />
                             Checking GitHub…
                           </div>
                         )}
@@ -6999,7 +6955,7 @@ export default function App() {
                                   className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
                                 >
                                   {previewDownloading ? (
-                                    <QuietSpinner size={22} />
+                                    <PillLoader />
                                   ) : (
                                     <Download className="w-3.5 h-3.5" />
                                   )}
@@ -7012,7 +6968,7 @@ export default function App() {
                                   className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
                                 >
                                   {previewInstalling ? (
-                                    <QuietSpinner size={22} />
+                                    <PillLoader />
                                   ) : (
                                     <Download className="w-3.5 h-3.5" />
                                   )}
@@ -7377,7 +7333,7 @@ export default function App() {
               <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract>
                 <div className="flex items-center gap-3 px-4 h-12 border-b border-white/[0.08]">
                   {cmdSearching ? (
-                    <QuietSpinner size={22} />
+                    <PillLoader />
                   ) : (
                     <Search className="w-4 h-4 text-[#8A8F98]" />
                   )}
@@ -7424,7 +7380,7 @@ export default function App() {
                     </button>
                   ))}
                   {cmdSearching && cmdResults.length === 0 && (
-                    <PlayoraLoading size={56} label="Searching…" />
+                    <PillLoader label="Searching…" />
                   )}
                   {!cmdSearching && cmdQuery.trim() && cmdResults.length === 0 && (
                     <p className="text-xs text-[#8A8F98] text-center py-5">
