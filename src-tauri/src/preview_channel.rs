@@ -30,7 +30,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 
-use crate::app_update::{DownloadedUpdate, github_client, github_download_client};
+use crate::app_update::{github_client, github_download_client, DownloadedUpdate};
 
 /// GitHub repo whose preview workflow we query. Same repo as releases.
 pub const PREVIEW_OWNER: &str = "AsifXdroid";
