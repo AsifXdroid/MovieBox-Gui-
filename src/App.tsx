@@ -50,13 +50,16 @@ import {
   getEpisodeStreams,
   getFavorites,
   getHistory,
-  getHomepageCatalog,
+  getMergedBrowseCatalog,
   getLiveChannels,
   getMediaDetails,
   getPlayerPrefs,
   getPlayerState,
+  getDesktopTracks,
+  desktopPlayerControl,
+  DesktopPlayerTracks,
+  DesktopTrack,
   getPreviewToken,
-  getProviderBrowseCatalog,
   getProviderPin,
   getSettings,
   getTorrentStreamStatus,
@@ -64,6 +67,7 @@ import {
   installAppUpdate,
   IS_PREVIEW_BUILD,
   isTauriRuntime,
+  getNetworkType,
   isWifiConnected,
   LiveChannelItem,
   LocalMediaFile,
@@ -119,7 +123,7 @@ import {
 import { DiscoveryRow } from './components/DiscoveryRow'
 
 type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
-type BrowseFilter = 'all' | 'movie' | 'series' | 'favorites' | 'live' | 'history'
+type BrowseFilter = 'all' | 'movie' | 'series' | 'anime' | 'favorites' | 'live'
 
 const SPRING_SOFT = { type: 'spring' as const, stiffness: 360, damping: 32, mass: 0.85 }
 const SPRING_SNAPPY = { type: 'spring' as const, stiffness: 460, damping: 34, mass: 0.75 }
@@ -139,6 +143,30 @@ const PROVIDERS: { id: ProviderKind; label: string }[] = [
 
 const providerLabel = (id: string): string =>
   PROVIDERS.find((p) => p.id === id)?.label ?? id
+
+// Real language name for a track tag ("hin" -> "Hindi"); falls back to
+// the raw tag. Never invents a language the file does not carry.
+const trackLanguageLabel = (track: DesktopTrack): string => {
+  if (track.lang) {
+    try {
+      const name = new Intl.DisplayNames(['en'], { type: 'language' }).of(
+        track.lang,
+      )
+      if (name && name !== track.lang) return name
+    } catch {}
+    return track.lang.toUpperCase()
+  }
+  return track.title ?? `Track ${track.id}`
+}
+
+const formatClock = (seconds: number): string => {
+  const total = Math.max(0, Math.floor(seconds))
+  const h = Math.floor(total / 3600)
+  const m = Math.floor((total % 3600) / 60)
+  const sec = total % 60
+  const mm = h > 0 ? String(m).padStart(2, '0') : String(m)
+  return `${h > 0 ? `${h}:` : ''}${mm}:${String(sec).padStart(2, '0')}`
+}
 
 function mockToCatalog(): CatalogItem[] {
   return MOCK_MEDIA.filter((m) => m.type !== 'live').map((m) => ({
@@ -174,6 +202,14 @@ const isTorrentRelease = (r: Release): boolean =>
 // data. Unknown size counts as friendly: HTTP streams often report no
 // size and are the normal playable copies.
 const MOBILE_FRIENDLY_MAX_BYTES = 5 * 1024 * 1024 * 1024
+// "142m" / "2h 22m" -> seconds, for bitrate-aware torrent buffering.
+const parseDurationSeconds = (d: string | null | undefined): number | null => {
+  if (!d) return null
+  const h = d.match(/(\d+)\s*h/)
+  const m = d.match(/(\d+)\s*m/)
+  const total = (h ? Number(h[1]) * 3600 : 0) + (m ? Number(m[1]) * 60 : 0)
+  return total > 0 ? total : null
+}
 const isMobileFriendlySize = (r: Release): boolean =>
   r.size_bytes === null || r.size_bytes <= MOBILE_FRIENDLY_MAX_BYTES
 
@@ -302,6 +338,12 @@ const sourceScore = (r: Release): number => {
   score += Math.min(qualityRank(r.quality), 1080) * 10
   if (qualityRank(r.quality) > 1080) score += 200
   if (!isTorrentRelease(r)) score += 500
+  // Seeders: a dead swarm (0 seeds) sinks below everything playable;
+  // healthy swarms edge ahead. Unknown seeders stay neutral.
+  if (r.seeders !== null && r.seeders !== undefined) {
+    if (r.seeders === 0) score -= 50000
+    else score += Math.min(900, Math.log10(r.seeders + 1) * 300)
+  }
   if (r.language?.toLowerCase().includes('hindi')) score += 700
   const size = r.size_bytes
   if (size !== null && size > 0) {
@@ -390,6 +432,9 @@ function ReleaseOptions({
           <p className="font-mono text-[10px] text-[#8A8F98] mt-0.5 truncate">
             {rel.codec ?? 'Stream'} · {formatBytes(rel.size_bytes)}
             {rel.language ? ` · ${rel.language}` : ''}
+            {rel.seeders !== null && rel.seeders !== undefined
+              ? ` · ${rel.seeders} seeds`
+              : ''}
           </p>
         </div>
         {active && <Check className="w-3.5 h-3.5 text-white shrink-0" />}
@@ -718,7 +763,6 @@ export default function App() {
   const [browseFocused, setBrowseFocused] = useState(false)
   // Browse filters are folded into one tap-to-expand control.
   const [browseFilterOpen, setBrowseFilterOpen] = useState(false)
-  const browseTouchStartY = useRef<number | null>(null)
   const [provider, setProvider] = useState<ProviderKind>('moviebox')
   // Search provider switcher (in the search bar): 'all' = unified
   // all-sources search (default), or one provider only. Shared by
@@ -795,6 +839,35 @@ export default function App() {
   // Honest empty-state message for providers with no browsable catalog
   // (e.g. Dramachi) — shown in place of the blank list, never a silent [].
   const [browseNotice, setBrowseNotice] = useState<string | null>(null)
+  // Anime section: its own merged feed (Dramachi + 4KHDHub + Stremio
+  // Animation + MovieBox genre-verified), cached so swiping back to
+  // it is instant instead of a reload.
+  const [animeItems, setAnimeItems] = useState<CatalogItem[]>([])
+  const [animeLoading, setAnimeLoading] = useState(false)
+  const [animeLoaded, setAnimeLoaded] = useState(false)
+  const [animePage, setAnimePage] = useState(1)
+  const [animeHasMore, setAnimeHasMore] = useState(true)
+  const [animeNotice, setAnimeNotice] = useState<string | null>(null)
+  const browseLoadedRef = useRef(false)
+  // Feeds load once and stay: revisiting Browse shows the same list
+  // instantly. Refresh only after a long absence (30+ min) or a
+  // fresh app launch (refs reset). Scroll position is kept per
+  // section too.
+  const browseLoadedAtRef = useRef(0)
+  const animeLoadedAtRef = useRef(0)
+  const browseScrollRef = useRef<Partial<Record<BrowseFilter, number>>>({})
+  const [showSwipeHint, setShowSwipeHint] = useState(false)
+  const dismissSwipeHint = () => {
+    setShowSwipeHint(false)
+    try {
+      localStorage.setItem('moviebox_browse_swipe_hint_seen', '1')
+    } catch {
+      // storage unavailable: hint may show again next launch
+    }
+  }
+  // Swipe direction for the section page-turn animation.
+  const [browseSwipeDir, setBrowseSwipeDir] = useState(1)
+  const browseTouchStart = useRef<{ x: number; y: number; t: number } | null>(null)
   const [homeQuery, setHomeQuery] = useState('')
   const [homeResults, setHomeResults] = useState<CatalogItem[]>([])
   const [homeSearching, setHomeSearching] = useState(false)
@@ -926,6 +999,9 @@ export default function App() {
   // Player prefs + active playback bridge (Android built-in & Desktop MPV/VLC).
   const [playerPrefs, setPlayerPrefs] = useState<PlayerPrefs>(DEFAULT_PLAYER_PREFS)
   const [playerPolling, setPlayerPolling] = useState(false)
+  // Desktop embedded player (bundled mpv via IPC): real track list +
+  // position, polled while playback runs. Null on Android / idle.
+  const [desktopTracks, setDesktopTracks] = useState<DesktopPlayerTracks | null>(null)
 
   // In-app torrent streaming: true while a torrent stream feeds the
   // player. The ref mirrors the state for the polling interval, which
@@ -942,6 +1018,42 @@ export default function App() {
   const torrentStartCancelledRef = useRef(false)
   const [torrentNextSource, setTorrentNextSource] = useState<string | null>(null)
   const torrentTryAnotherRef = useRef<(() => void) | null>(null)
+  // Countdown ended / no peers: clean sorry page with Try again.
+  const [torrentStartFailed, setTorrentStartFailed] = useState(false)
+  // Countdown hit 0 but the session keeps buffering behind the
+  // options screen; "Wait longer" starts another 15 s round.
+  const [torrentWaitExpired, setTorrentWaitExpired] = useState(false)
+  const [torrentCountdownRound, setTorrentCountdownRound] = useState(0)
+  // Background buffering: leaving the countdown (backdrop tap /
+  // Browse while waiting) keeps the session buffering; a mini pill
+  // shows Buffering… / Ready to play. Only explicit Cancel, Stop,
+  // or starting another torrent ends it.
+  const [torrentBackground, setTorrentBackground] = useState(false)
+  const torrentBackgroundRef = useRef(false)
+  const [torrentReady, setTorrentReady] = useState(false)
+  const [torrentTitle, setTorrentTitle] = useState('')
+  const torrentPlayGateRef = useRef<(() => void) | null>(null)
+  const setTorrentBackgroundBoth = (v: boolean) => {
+    torrentBackgroundRef.current = v
+    setTorrentBackground(v)
+  }
+  // After the stream is ready, hold here while backgrounded until
+  // the user taps the Ready pill; foreground plays immediately.
+  const awaitTorrentPlayGate = async () => {
+    if (!torrentBackgroundRef.current) return
+    setTorrentReady(true)
+    await new Promise<void>((resolve) => {
+      torrentPlayGateRef.current = resolve
+    })
+    torrentPlayGateRef.current = null
+    setTorrentReady(false)
+    setTorrentBackgroundBoth(false)
+  }
+  const torrentRetryRef = useRef<(() => void) | null>(null)
+  const torrentSubtitleUrlRef = useRef<string | null>(null)
+  // Mid-playback swarm death: sustained 0 peers + 0 speed while the
+  // file is incomplete, counted in poll ticks (2 s each).
+  const torrentDeadTicksRef = useRef(0)
 
   // Chunk 3: installed Stremio addons (Settings → Stream Addons).
   const [addons, setAddons] = useState<UiAddon[]>([])
@@ -981,6 +1093,7 @@ export default function App() {
     body: string
     confirmLabel: string
     onConfirm: () => void
+    onCancel?: () => void
   } | null>(null)
   // Episode currently playing, for progress saves on Android.
   const androidTrackRef = useRef<{
@@ -1305,6 +1418,7 @@ export default function App() {
   // tick elapsed seconds — the overlay numbers always move.
   useEffect(() => {
     if (!torrentStarting) return
+    setTorrentWaitExpired(false)
     setTorrentStartElapsed(0)
     setTorrentStartStatus(null)
     const startedAt = Date.now()
@@ -1312,18 +1426,27 @@ export default function App() {
       getTorrentStreamStatus().then(setTorrentStartStatus).catch(() => {})
     poll()
     const statusTimer = setInterval(poll, 500)
-    const tickTimer = setInterval(
-      () => setTorrentStartElapsed(Math.floor((Date.now() - startedAt) / 1000)),
-      250,
-    )
+    const tickTimer = setInterval(() => {
+      const elapsed = Math.floor((Date.now() - startedAt) / 1000)
+      setTorrentStartElapsed(elapsed)
+      if (elapsed >= 15) {
+        // Countdown over: show options, but keep the session
+        // buffering behind them so Wait longer truly resumes.
+        setTorrentWaitExpired(true)
+      }
+    }, 250)
     return () => {
       clearInterval(statusTimer)
       clearInterval(tickTimer)
     }
-  }, [torrentStarting])
+  }, [torrentStarting, torrentCountdownRound])
 
   const cancelTorrentStart = () => {
     torrentStartCancelledRef.current = true
+    setTorrentBackgroundBoth(false)
+    setTorrentReady(false)
+    torrentPlayGateRef.current?.()
+    setTorrentWaitExpired(false)
     setTorrentStarting(false)
     void stopTorrentStream().catch(() => {})
   }
@@ -1444,7 +1567,33 @@ export default function App() {
       // (the player itself is a separate Android activity, so the
       // frontend can't overlay onto it).
       if (torrentActiveRef.current) {
-        getTorrentStreamStatus().then(setTorrentStatus).catch(() => {})
+        getTorrentStreamStatus()
+          .then((st) => {
+            setTorrentStatus(st)
+            const incomplete =
+              st.file_size_bytes !== null &&
+              st.downloaded_bytes < st.file_size_bytes
+            if (st.active && incomplete && st.peers_connected === 0 && st.download_speed_bps === 0) {
+              torrentDeadTicksRef.current += 1
+              if (torrentDeadTicksRef.current >= 30) {
+                // ~60 s with nobody sharing mid-playback: stop the
+                // torrent behind the error and offer another source
+                // on the detail page (visible when player closes).
+                torrentDeadTicksRef.current = 0
+                void stopTorrentIfActive()
+                setTorrentStartFailed(true)
+                showToast("Peers aren't available right now — try another source")
+              }
+            } else {
+              torrentDeadTicksRef.current = 0
+            }
+          })
+          .catch(() => {})
+      }
+      if (!isAndroid) {
+        getDesktopTracks()
+          .then((t) => setDesktopTracks(t.running ? t : null))
+          .catch(() => {})
       }
     }, 2000)
     return () => {
@@ -1476,49 +1625,68 @@ export default function App() {
       .catch(() => {})
   }, [inTauri, autoUpdate])
 
-  // Load Browse catalog when opening Browse or switching provider.
-  // MovieBox: homepage tab '2' (the only tabId verified in code — the live
-  // tab-operating API is region-blocked from this machine, so no other
-  // trending/popular tab is wired). Other providers: whatever catalog the
-  // backend can genuinely supply (4KHDHub latest, Stremio top); providers
-  // with none (Dramachi) get an honest message, never a silent empty list.
+  // Browse is one merged feed: every enabled provider together,
+  // balanced round-robin, duplicates merged (backend). The Anime
+  // section is the same merge over each provider's real anime
+  // source. Both feeds load once and stay cached while swiping
+  // between sections; the search provider switcher is unaffected.
   useEffect(() => {
     if (page !== 'browse') return
     if (!inTauri) {
-      setBrowseItems(mockToCatalog())
-      setBrowsePage(1)
-      setBrowseHasMore(false)
-      setBrowseNotice(null)
+      if (!browseLoadedRef.current) {
+        browseLoadedRef.current = true
+        setBrowseItems(mockToCatalog())
+        setBrowseHasMore(false)
+        setAnimeItems(mockToCatalog())
+        setAnimeLoaded(true)
+        setAnimeHasMore(false)
+      }
       return
     }
     let cancelled = false
-    setBrowseLoading(true)
-    setBrowsePage(1)
-    setBrowseHasMore(true)
-    setBrowseNotice(null)
-    if (provider === 'moviebox') {
-      getHomepageCatalog('2', 1)
+    const STALE_MS = 30 * 60 * 1000
+    if (browseFilter === 'anime') {
+      if (animeLoaded && Date.now() - animeLoadedAtRef.current < STALE_MS) return
+      if (animeLoaded) setAnimeLoaded(false)
+      setAnimeLoading(true)
+      setAnimeNotice(null)
+      getMergedBrowseCatalog(1, true)
         .then((items) => {
           if (cancelled) return
-          setBrowseItems(items)
-          setBrowseHasMore(items.length > 0)
+          setAnimeItems(items)
+          setAnimePage(1)
+          setAnimeHasMore(items.length > 0)
+          setAnimeLoaded(true)
+          animeLoadedAtRef.current = Date.now()
         })
         .catch((e) => {
-          if (!cancelled) showToast(String(e))
+          if (cancelled) return
+          setAnimeItems([])
+          setAnimeHasMore(false)
+          setAnimeLoaded(true)
+          setAnimeNotice(String(e))
         })
         .finally(() => {
-          if (!cancelled) setBrowseLoading(false)
+          if (!cancelled) setAnimeLoading(false)
         })
-    } else {
-      getProviderBrowseCatalog(provider)
+    } else if (
+      !browseLoadedRef.current ||
+      Date.now() - browseLoadedAtRef.current >= STALE_MS
+    ) {
+      browseLoadedRef.current = true
+      setBrowseLoading(true)
+      setBrowseNotice(null)
+      getMergedBrowseCatalog(1, false)
         .then((items) => {
           if (cancelled) return
           setBrowseItems(items)
-          // Single-page catalogs: 4KHDHub latest list, Stremio top catalog.
-          setBrowseHasMore(false)
+          setBrowsePage(1)
+          setBrowseHasMore(items.length > 0)
+          browseLoadedAtRef.current = Date.now()
         })
         .catch((e) => {
           if (cancelled) return
+          browseLoadedRef.current = false
           setBrowseItems([])
           setBrowseHasMore(false)
           setBrowseNotice(String(e))
@@ -1530,23 +1698,48 @@ export default function App() {
     return () => {
       cancelled = true
     }
-  }, [page, provider, inTauri])
+  }, [page, browseFilter, animeLoaded, inTauri])
 
-  // Load more Browse pages (MovieBox tab '2' only). Appends page 2+ and
-  // stops when a page comes back empty or repeats what we already have.
+  // One-time swipe hint for new users + per-section scroll restore.
+  useEffect(() => {
+    if (page !== 'browse') return
+    try {
+      if (!localStorage.getItem('moviebox_browse_swipe_hint_seen')) {
+        setShowSwipeHint(true)
+      }
+    } catch {
+      // ignore
+    }
+    const saved = browseScrollRef.current[browseFilter] ?? 0
+    const raf = requestAnimationFrame(() => {
+      document.querySelector('main')?.scrollTo({ top: saved })
+    })
+    return () => cancelAnimationFrame(raf)
+  }, [page, browseFilter])
+
+  // Load the next merged page for the current feed (All or Anime).
+  // Stops when a page comes back empty or repeats what we have.
   const loadMoreBrowse = () => {
-    if (provider !== 'moviebox' || browseLoadingMore || !browseHasMore) return
-    const nextPage = browsePage + 1
+    const anime = browseFilter === 'anime'
+    if (browseLoadingMore || !(anime ? animeHasMore : browseHasMore)) return
+    const nextPage = (anime ? animePage : browsePage) + 1
     setBrowseLoadingMore(true)
-    getHomepageCatalog('2', nextPage)
+    getMergedBrowseCatalog(nextPage, anime)
       .then((items) => {
-        setBrowseItems((prev) => {
-          const seen = new Set(prev.map((i) => `${i.id.provider}:${i.id.value}`))
-          const fresh = items.filter((i) => !seen.has(`${i.id.provider}:${i.id.value}`))
-          if (fresh.length === 0) setBrowseHasMore(false)
+        const setItems = anime ? setAnimeItems : setBrowseItems
+        const setHasMore = anime ? setAnimeHasMore : setBrowseHasMore
+        setItems((prev) => {
+          const seen = new Set(
+            prev.map((i) => `${i.id.provider}:${i.id.value}:${i.title.toLowerCase()}`),
+          )
+          const fresh = items.filter(
+            (i) => !seen.has(`${i.id.provider}:${i.id.value}:${i.title.toLowerCase()}`),
+          )
+          if (fresh.length === 0) setHasMore(false)
           return [...prev, ...fresh]
         })
-        if (items.length === 0) setBrowseHasMore(false)
+        if (items.length === 0) setHasMore(false)
+        else if (anime) setAnimePage(nextPage)
         else setBrowsePage(nextPage)
       })
       .catch((e) => showToast(String(e)))
@@ -1559,7 +1752,7 @@ export default function App() {
   // Load page-specific live data
   useEffect(() => {
     if (!inTauri) return
-    if (page === 'history' || page === 'settings' || (page === 'browse' && browseFilter === 'history')) {
+    if (page === 'history' || page === 'settings') {
       getHistory()
         .then(setHistoryItems)
         .catch(() => {})
@@ -2148,10 +2341,30 @@ export default function App() {
   // On mobile data with a big file, or when the in-app stream can't
   // start, the magnet opens in a torrent app instead — the old
   // behaviour, never a dead end.
+  // Large-file mobile-data note: a small quiet toast only — never a
+  // dialog, never blocks. Over 3 GB on mobile data; Wi-Fi, unknown
+  // network, unknown size, or 3 GB and under stays silent.
+  const notifyLargeOnMobileData = (sizeBytes: number | null) => {
+    const WARN_BYTES = 3 * 1024 * 1024 * 1024
+    if (!isAndroid || sizeBytes === null || sizeBytes <= WARN_BYTES) return
+    void getNetworkType().then((type) => {
+      if (type === 'cellular') {
+        showToast(`Mobile data · ${formatBytes(sizeBytes)} file`)
+      }
+    })
+  }
+
   const startInAppTorrent = async (
     magnet: string,
     sizeBytes: number | null,
     noExternalFallback = false,
+    choice?: {
+      fileIdx?: number | null
+      season?: number | null
+      episode?: number | null
+      durationSeconds?: number | null
+      resumeSeconds?: number | null
+    },
   ) => {
     if (!inTauri) return null
     const smallEnoughForMobileData =
@@ -2174,9 +2387,13 @@ export default function App() {
       }
     }
     torrentStartCancelledRef.current = false
+    setTorrentStartFailed(false)
+    setTorrentReady(false)
+    setTorrentBackgroundBoth(false)
+    setTorrentTitle(details?.title ?? '')
     setTorrentStarting(true)
     try {
-      const info = await startTorrentStream(magnet)
+      const info = await startTorrentStream(magnet, choice)
       if (torrentStartCancelledRef.current) {
         setTorrentStarting(false)
         void stopTorrentStream().catch(() => {})
@@ -2188,10 +2405,19 @@ export default function App() {
     } catch (e) {
       setTorrentStarting(false)
       if (torrentStartCancelledRef.current) return null
-      // No peers: hand back to the caller, which tries the next best
-      // source in-app instead of dumping the user into a torrent app.
-      if (noExternalFallback && String(e).includes('No peers yet')) {
-        return 'no-peers' as const
+      // No peers within the countdown: clean sorry page with
+      // Try again / another source — no dump into a torrent app.
+      if (String(e).includes('No peers yet')) {
+        setTorrentStartFailed(true)
+        return null
+      }
+      // Plain refusals (archive source, not enough space) read as-is.
+      if (
+        String(e).includes("can't play") ||
+        String(e).includes('Not enough space')
+      ) {
+        showToast(String(e))
+        return null
       }
       showToast(`Couldn't start the in-app stream (${e}) — opening in a torrent app instead`)
       await handleOpenMagnet(magnet)
@@ -2262,6 +2488,20 @@ export default function App() {
         showToast('No playable stream sources available')
         return
       }
+      // Quiet mobile-data note (first attempt only). A huge torrent
+      // on mobile data is diverted to a torrent app below, so it
+      // needs no note.
+      if (
+        recovery.sameTries === 0 &&
+        recovery.triedUrls.length === 0 &&
+        !(
+          isTorrentRelease(rel) &&
+          rel.size_bytes !== null &&
+          rel.size_bytes > MOBILE_FRIENDLY_MAX_BYTES
+        )
+      ) {
+        notifyLargeOnMobileData(rel.size_bytes)
+      }
       // Torrent release: never send a magnet to the built-in player.
       // Play it inside MovieBox (in-app torrent stream) — over Wi-Fi,
       // or over mobile data when the file is mobile-friendly sized.
@@ -2301,19 +2541,26 @@ export default function App() {
               window.setTimeout(attempt, 600)
             }
           : null
+        torrentRetryRef.current = () => void handlePlay(rel, false, true)
         const info = await startInAppTorrent(
           rel.mirrors[0]?.resolver_url ?? '',
           rel.size_bytes,
           !!nextBest,
+          {
+            fileIdx: rel.file_idx,
+            season: selectedSeason,
+            episode: selectedEpisode,
+            durationSeconds: parseDurationSeconds(item.duration),
+            resumeSeconds: computeResumeSeconds(prov, id, selectedSeason, selectedEpisode),
+          },
         )
-        if (info === 'no-peers' && nextBest) {
-          showToast('No peers yet — trying next source')
-          if (nextBest.owner) handlePickCandidateRelease(nextBest.owner, nextBest.rel)
-          await handlePlay(nextBest.rel, false, true)
-          return
-        }
-        if (!info || info === 'no-peers') return
+        if (!info) return
+        await awaitTorrentPlayGate()
+        if (torrentStartCancelledRef.current) return
         directUrl = info.stream_url
+        if (info.subtitle_url && !activeSub) {
+          activeSub = { url: info.subtitle_url, name: 'Torrent subtitles' }
+        }
       }
       // Preview-only title: never silently auto-play the 15-min preview.
       // The user must tap "Play preview anyway" in the inline warning
@@ -2511,12 +2758,23 @@ export default function App() {
       // exists, and startInAppTorrent falls back to the torrent app
       // when the in-app stream can't start.
       if (isTorrentRelease(nextRel)) {
+        torrentRetryRef.current = () => playAdjacentEpisode(offset)
         const info = await startInAppTorrent(
           nextRel.mirrors[0]?.resolver_url ?? '',
           nextRel.size_bytes,
+          false,
+          {
+            fileIdx: nextRel.file_idx,
+            season: target.se,
+            episode: target.ep,
+            durationSeconds: parseDurationSeconds(item.duration),
+          },
         )
-        if (!info || info === 'no-peers') return
+        if (!info) return
+        await awaitTorrentPlayGate()
+        if (torrentStartCancelledRef.current) return
         nextDirectUrl = info.stream_url
+        torrentSubtitleUrlRef.current = info.subtitle_url
       }
       // Never silently auto-play a preview-only next episode — this path
       // is also the in-player auto-next. Leave the warning on the detail
@@ -2539,7 +2797,7 @@ export default function App() {
         episode: target.ep,
         release: nextDirectUrl ? null : nextRel,
         direct_url: nextDirectUrl,
-        subtitle_url: nextSub?.url ?? null,
+        subtitle_url: nextSub?.url ?? torrentSubtitleUrlRef.current ?? null,
         resume_seconds: null,
         next_season: following?.se ?? null,
         next_episode: following?.ep ?? null,
@@ -2664,6 +2922,9 @@ export default function App() {
           onConfirm: () => void handleDownload(rel),
         })
       }
+    }
+    if (recovery.sameTries === 0 && recovery.triedUrls.length === 0) {
+      notifyLargeOnMobileData(rel.size_bytes)
     }
     // A preview copy is only 15 minutes — never file it as the full
     // movie without the user knowing.
@@ -3234,7 +3495,7 @@ export default function App() {
         return
       }
       if (e.key === 'Escape') {
-        if (confirmAction) setConfirmAction(null)
+        if (confirmAction) { confirmAction.onCancel?.(); setConfirmAction(null) }
         else if (magnetNoApp) setMagnetNoApp(false)
         else if (drawerOpen) setDrawerOpen(false)
         else if (selectedCatalog) closeDetail()
@@ -3253,8 +3514,6 @@ export default function App() {
           browseInputRef.current?.blur()
           setBrowseSearchOpen(false)
           setBrowseQuery('')
-        } else if (page === 'browse' && browseFilter === 'history') {
-          setBrowseFilter('all')
         }
       }
     }
@@ -3287,14 +3546,15 @@ export default function App() {
         })),
       )
     }
+    const feed = browseFilter === 'anime' ? animeItems : browseItems
     return byQuery(
-      browseItems.filter((item) => {
+      feed.filter((item) => {
         if (browseFilter === 'movie') return item.media_type === 'movie'
         if (browseFilter === 'series') return item.media_type === 'series'
         return true
       }),
     )
-  }, [browseItems, browseFilter, favorites, browseQuery, browseSearchResults])
+  }, [browseItems, animeItems, browseFilter, favorites, browseQuery, browseSearchResults])
 
   const isFavorited = Boolean(
     selectedCatalog &&
@@ -3351,10 +3611,9 @@ export default function App() {
       mobileSearchActive ||
       browseSearchOpen ||
       (page === 'settings' && settingsView !== 'main') ||
-      // History (Settings page or Browse filter): Back must return to
-      // Settings / Browse, not close the app.
-      page === 'history' ||
-      (page === 'browse' && browseFilter === 'history')
+      // History (Settings page): Back must return to Settings,
+      // not close the app.
+      page === 'history'
     if (trapped && !backTrapRef.current) {
       window.history.pushState({ movieboxTrap: true }, '')
       backTrapRef.current = true
@@ -3376,7 +3635,7 @@ export default function App() {
       backTrapRef.current = false
       // Collapse the topmost layer; the effect above re-arms the trap if
       // another layer is still open after this one closes.
-      if (confirmAction) setConfirmAction(null)
+      if (confirmAction) { confirmAction.onCancel?.(); setConfirmAction(null) }
       else if (magnetNoApp) setMagnetNoApp(false)
       else if (drawerOpen) setDrawerOpen(false)
       else if (selectedCatalog) closeDetail()
@@ -3390,8 +3649,6 @@ export default function App() {
         browseInputRef.current?.blur()
         setBrowseSearchOpen(false)
         setBrowseQuery('')
-      } else if (page === 'browse' && browseFilter === 'history') {
-        setBrowseFilter('all')
       }
     }
     window.addEventListener('popstate', onPopState)
@@ -3602,6 +3859,11 @@ export default function App() {
 
       {/* Main Content Area */}
       <main
+        onScroll={(e) => {
+          if (page === 'browse' && !selectedCatalog) {
+            browseScrollRef.current[browseFilter] = e.currentTarget.scrollTop
+          }
+        }}
         className={`flex-1 overflow-y-auto overflow-x-clip px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] sm:pt-0 relative z-10 ${
           mobileSearchActive ? 'pb-3 sm:pb-10' : 'pb-[calc(8.5rem+env(safe-area-inset-bottom))] sm:pb-10'
         }`}
@@ -4097,6 +4359,126 @@ export default function App() {
                       </div>
                     )}
 
+
+                    {/* Desktop embedded player controls: real mpv track
+                        list via IPC (bundled mpv in AppImage/exe, system
+                        mpv fallback). Audio/captions switch live. */}
+                    {!isAndroid && playerPolling && desktopTracks?.running && (
+                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 space-y-3">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-xs font-medium text-white">
+                            Now playing{desktopTracks.bundled ? ' · built-in player' : ''}
+                          </span>
+                          <span className="text-xs text-[#8A8F98]">
+                            {formatClock(desktopTracks.position_seconds)}
+                            {desktopTracks.duration_seconds > 0
+                              ? ` / ${formatClock(desktopTracks.duration_seconds)}`
+                              : ''}
+                          </span>
+                          <div className="ml-auto flex items-center gap-1.5">
+                            <button
+                              onClick={() => void desktopPlayerControl('seek', -10).catch(() => {})}
+                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-xs text-white transition-colors"
+                            >
+                              -10s
+                            </button>
+                            <button
+                              onClick={() => void desktopPlayerControl('toggle-pause').catch(() => {})}
+                              className="h-8 px-3 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                            >
+                              {desktopTracks.paused ? 'Play' : 'Pause'}
+                            </button>
+                            <button
+                              onClick={() => void desktopPlayerControl('seek', 10).catch(() => {})}
+                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-xs text-white transition-colors"
+                            >
+                              +10s
+                            </button>
+                            <button
+                              onClick={() => void desktopPlayerControl('volume-down').catch(() => {})}
+                              aria-label="Volume down"
+                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-xs text-white transition-colors"
+                            >
+                              Vol -
+                            </button>
+                            <span className="text-xs text-[#8A8F98] w-9 text-center">
+                              {Math.round(desktopTracks.volume)}%
+                            </span>
+                            <button
+                              onClick={() => void desktopPlayerControl('volume-up').catch(() => {})}
+                              aria-label="Volume up"
+                              className="h-8 px-3 rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-xs text-white transition-colors"
+                            >
+                              Vol +
+                            </button>
+                          </div>
+                        </div>
+                        {desktopTracks.audio.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] uppercase tracking-wide text-[#8A8F98] mr-1">
+                              Audio
+                            </span>
+                            {desktopTracks.audio.map((t) => (
+                              <button
+                                key={t.id}
+                                onClick={() =>
+                                  void desktopPlayerControl('set-audio', t.id)
+                                    .then(() => getDesktopTracks().then(setDesktopTracks))
+                                    .catch((e) => showToast(String(e)))
+                                }
+                                className={`h-8 px-3 rounded-full text-xs transition-colors ${
+                                  t.selected
+                                    ? 'bg-white text-[#08090A] font-medium'
+                                    : 'bg-white/[0.07] text-white hover:bg-white/[0.13]'
+                                }`}
+                              >
+                                {trackLanguageLabel(t)}
+                                {t.channels ? ` · ${t.channels >= 6 ? '5.1' : t.channels === 2 ? 'Stereo' : `${t.channels}ch`}` : ''}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                        {desktopTracks.subtitles.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-[11px] uppercase tracking-wide text-[#8A8F98] mr-1">
+                              Captions
+                            </span>
+                            <button
+                              onClick={() =>
+                                void desktopPlayerControl('set-subtitle', -1)
+                                  .then(() => getDesktopTracks().then(setDesktopTracks))
+                                  .catch((e) => showToast(String(e)))
+                              }
+                              className={`h-8 px-3 rounded-full text-xs transition-colors ${
+                                desktopTracks.subtitles.every((t) => !t.selected)
+                                  ? 'bg-white text-[#08090A] font-medium'
+                                  : 'bg-white/[0.07] text-white hover:bg-white/[0.13]'
+                              }`}
+                            >
+                              Off
+                            </button>
+                            {desktopTracks.subtitles.map((t) => (
+                              <button
+                                key={t.id}
+                                onClick={() =>
+                                  void desktopPlayerControl('set-subtitle', t.id)
+                                    .then(() => getDesktopTracks().then(setDesktopTracks))
+                                    .catch((e) => showToast(String(e)))
+                                }
+                                className={`h-8 px-3 rounded-full text-xs transition-colors ${
+                                  t.selected
+                                    ? 'bg-white text-[#08090A] font-medium'
+                                    : 'bg-white/[0.07] text-white hover:bg-white/[0.13]'
+                                }`}
+                              >
+                                {trackLanguageLabel(t)}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
                     {previewOnly && !previewAcked && !streamsLoading && (
                       <div className="mt-4 rounded-[14px] border border-amber-400/30 bg-amber-400/[0.08] px-4 py-3 flex flex-wrap items-center gap-3">
                         <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0" />
@@ -4502,17 +4884,51 @@ export default function App() {
               {...PAGE_TRANSITION}
               className="max-w-6xl mx-auto pt-8 space-y-6"
               onTouchStart={(e) => {
-                browseTouchStartY.current = e.touches[0]?.clientY ?? null
+                const t = e.touches[0]
+                browseTouchStart.current = t
+                  ? { x: t.clientX, y: t.clientY, t: Date.now() }
+                  : null
               }}
               onTouchEnd={(e) => {
-                // Swipe down at the top of the page opens the search bar —
-                // the swipe only opens the bar, it never fires a search.
-                const startY = browseTouchStartY.current
-                browseTouchStartY.current = null
-                if (startY === null || browseSearchOpen) return
-                const dy = (e.changedTouches[0]?.clientY ?? startY) - startY
+                // Horizontal intent lock (like the player gestures):
+                // a clear sideways thumb swipe turns the section page
+                // (All → Movies → Series → Anime → Live TV, swipe
+                // back returns); anything mostly vertical is scroll
+                // and never switches. Swipe down at the top still
+                // opens search.
+                const start = browseTouchStart.current
+                browseTouchStart.current = null
+                const end = e.changedTouches[0]
+                if (!start || !end || selectedCatalog) return
+                const dx = end.clientX - start.x
+                const dy = end.clientY - start.y
+                const dt = Date.now() - start.t
+                if (
+                  dt < 700 &&
+                  Math.abs(dx) > 64 &&
+                  Math.abs(dx) > Math.abs(dy) * 1.8 &&
+                  !(e.target as HTMLElement).closest('input, textarea')
+                ) {
+                  const sections: BrowseFilter[] = [
+                    'all',
+                    'movie',
+                    'series',
+                    'anime',
+                    'live',
+                  ]
+                  const idx = sections.indexOf(browseFilter)
+                  const next = idx + (dx < 0 ? 1 : -1)
+                  if (idx >= 0 && next >= 0 && next < sections.length) {
+                    if (showSwipeHint) dismissSwipeHint()
+                    setBrowseSwipeDir(dx < 0 ? 1 : -1)
+                    setBrowseFilter(sections[next])
+                    setBrowseFilterOpen(false)
+                  }
+                  return
+                }
+                if (browseSearchOpen) return
                 const mainEl = document.querySelector('main')
-                if (dy > 60 && (!mainEl || mainEl.scrollTop <= 0)) {
+                if (dy > 60 && Math.abs(dy) > Math.abs(dx) && (!mainEl || mainEl.scrollTop <= 0)) {
                   setBrowseSearchOpen(true)
                 }
               }}
@@ -4543,10 +4959,10 @@ export default function App() {
                       ? 'Movies'
                       : browseFilter === 'series'
                         ? 'Series'
-                        : browseFilter === 'live'
-                          ? 'Live TV'
-                          : browseFilter === 'history'
-                            ? 'History'
+                        : browseFilter === 'anime'
+                          ? 'Anime'
+                          : browseFilter === 'live'
+                            ? 'Live TV'
                             : 'All'}
                   </span>
                   <ChevronDown
@@ -4574,9 +4990,9 @@ export default function App() {
                           onChange={(e) => {
                             const v = e.target.value
                             setBrowseQuery(v)
-                            // Searching always searches the catalog, not
-                            // History / Live TV.
-                            if (v && (browseFilter === 'history' || browseFilter === 'live')) {
+                            // Searching always searches all sources,
+                            // not the Live TV / Anime section.
+                            if (v && (browseFilter === 'anime' || browseFilter === 'live')) {
                               setBrowseFilter('all')
                             }
                           }}
@@ -4615,6 +5031,7 @@ export default function App() {
                         { id: 'all', label: 'All' },
                         { id: 'movie', label: 'Movies' },
                         { id: 'series', label: 'Series' },
+                        { id: 'anime', label: 'Anime' },
                         { id: 'live', label: 'Live TV' },
                       ] as const
                     ).map((tab) => {
@@ -4623,6 +5040,18 @@ export default function App() {
                         <button
                           key={tab.id}
                           onClick={() => {
+                            const sections: BrowseFilter[] = [
+                              'all',
+                              'movie',
+                              'series',
+                              'anime',
+                              'live',
+                            ]
+                            setBrowseSwipeDir(
+                              sections.indexOf(tab.id) >= sections.indexOf(browseFilter)
+                                ? 1
+                                : -1,
+                            )
                             setBrowseFilter(tab.id)
                             setBrowseFilterOpen(false)
                           }}
@@ -4640,55 +5069,40 @@ export default function App() {
                 )}
               </AnimatePresence>
 
-              {browseFilter === 'history' ? (
-                <div className="space-y-3">
-                  {selectedHistoryKeys.length > 0 && (
-                    <div className="flex items-center justify-end gap-3 px-1">
-                      <span className="font-mono text-[11px] text-white">
-                        {selectedHistoryKeys.length} selected
-                      </span>
-                      <button
-                        onClick={deleteSelectedHistory}
-                        title="Delete selected history"
-                        aria-label="Delete selected history"
-                        className="w-8 h-8 rounded-full liquid-glass-pill text-white hover:text-rose-300 flex items-center justify-center transition-colors"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => setSelectedHistoryKeys([])}
-                        className="text-xs text-[#8A8F98] hover:text-white transition-colors"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                  )}
-                  <LiquidGlass radius={26} bezelWidth={18} refract>
-                    <div className="divide-y divide-white/[0.06] max-h-[60vh] overflow-y-auto">
-                      {historyItems.map((item) => {
-                        const k = historyKeyOf(item)
-                        return (
-                          <HistoryItemRow
-                            key={`browse-${k}`}
-                            item={item}
-                            selectionMode={selectedHistoryKeys.length > 0}
-                            selected={selectedHistoryKeys.includes(k)}
-                            compact
-                            onOpen={() => openHistoryEntry(item)}
-                            onLongPress={() => startHistorySelection(item)}
-                            onToggleSelect={() => toggleHistorySelection(item)}
-                          />
-                        )
-                      })}
-                      {historyItems.length === 0 && (
-                        <p className="text-xs text-[#8A8F98] text-center py-8">
-                          No watch history yet — anything you play shows up here.
-                        </p>
-                      )}
-                    </div>
-                  </LiquidGlass>
-                </div>
-              ) : browseFilter === 'live' ? (
+              <AnimatePresence>
+                {showSwipeHint && (
+                  <motion.button
+                    key="swipe-hint"
+                    initial={{ opacity: 0, y: 16, scale: 0.96 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 10, scale: 0.97 }}
+                    transition={SPRING_SOFT}
+                    onClick={dismissSwipeHint}
+                    aria-label="Dismiss swipe hint"
+                    className="fixed left-1/2 -translate-x-1/2 bottom-28 z-40 liquid-glass-pill rounded-full pl-4 pr-5 py-3 flex items-center gap-3 shadow-2xl"
+                  >
+                    <motion.span
+                      animate={{ x: [-5, 5, -5] }}
+                      transition={{ duration: 1.6, repeat: Infinity, ease: 'easeInOut' }}
+                      className="text-white text-base leading-none"
+                      aria-hidden
+                    >
+                      ⇄
+                    </motion.span>
+                    <span className="text-xs text-white whitespace-nowrap">
+                      Swipe to switch Movies · Series · Anime
+                    </span>
+                  </motion.button>
+                )}
+              </AnimatePresence>
+
+              <motion.div
+                key={browseFilter}
+                initial={{ opacity: 0, x: browseSwipeDir * 28 }}
+                animate={{ opacity: 1, x: 0 }}
+                transition={SPRING_SOFT}
+              >
+              {browseFilter === 'live' ? (
                 <div className="space-y-4">
                   <form onSubmit={handleAddM3u} className="flex gap-2">
                     <div className="flex-1">
@@ -4772,7 +5186,7 @@ export default function App() {
                     </div>
                   </LiquidGlass>
                 </div>
-              ) : browseLoading || (browseSearching && browseQuery.trim()) ? (
+              ) : browseLoading || animeLoading || (browseSearching && browseQuery.trim()) ? (
               /* Bug 6: a real loading state — skeleton cards + text, so the
                  page never sits blank while the catalog loads. */
               <div className="space-y-4">
@@ -4793,10 +5207,9 @@ export default function App() {
                     ? `No results for “${browseQuery.trim()}”.`
                     : browseFilter === 'favorites'
                       ? 'No favorites yet.'
-                      : browseNotice ??
-                        (provider !== 'moviebox'
-                          ? `Browse catalog is only available for MovieBox. Use Home Search or switch provider to MovieBox.`
-                          : 'No catalog items available.')}
+                      : browseFilter === 'anime'
+                        ? (animeNotice ?? 'No anime found right now.')
+                        : (browseNotice ?? 'No catalog items available.')}
                 </p>
               </LiquidGlass>
               ) : (
@@ -4838,11 +5251,11 @@ export default function App() {
                 ))}
               </div>
               {!browseQuery.trim() &&
-                provider === 'moviebox' &&
                 (browseFilter === 'all' ||
                   browseFilter === 'movie' ||
-                  browseFilter === 'series') &&
-                browseHasMore && (
+                  browseFilter === 'series' ||
+                  browseFilter === 'anime') &&
+                (browseFilter === 'anime' ? animeHasMore : browseHasMore) && (
                   <div className="flex justify-center pt-2">
                     <button
                       onClick={loadMoreBrowse}
@@ -4859,21 +5272,7 @@ export default function App() {
               </>
               )}
 
-              {/* Floating History button, bottom-right inside Browse. */}
-              <button
-                onClick={() =>
-                  setBrowseFilter(browseFilter === 'history' ? 'all' : 'history')
-                }
-                aria-label="Watch history"
-                title="Watch history"
-                className={`fixed bottom-24 right-4 z-40 w-11 h-11 rounded-full flex items-center justify-center shadow-2xl transition-colors ${
-                  browseFilter === 'history'
-                    ? 'bg-white text-[#08090A]'
-                    : 'liquid-glass-pill text-white'
-                }`}
-              >
-                <Clock className="w-5 h-5" />
-              </button>
+              </motion.div>
             </motion.div>
           ) : page === 'history' ? (
             /* History Page */
@@ -6232,6 +6631,21 @@ export default function App() {
                           Katson, under the Apache License 2.0 (full text below).
                         </SettingsNote>
                       </SettingsSection>
+                      <SettingsSection title="Desktop player">
+                        <SettingsNote>
+                          The Linux and Windows apps bundle the mpv media
+                          player (mpv.io) as a separate program, controlled
+                          by MovieBox. mpv is licensed under the GNU General
+                          Public License v2 or later (with parts under the
+                          LGPL v2.1 or later); its bundled FFmpeg libraries
+                          are under the LGPL v2.1 or later (some builds GPL
+                          v3). Source code: github.com/mpv-player/mpv and
+                          ffmpeg.org — a written offer for the corresponding
+                          source of the bundled binaries is available from
+                          the MovieBox project page. The Android app does
+                          not include mpv.
+                        </SettingsNote>
+                      </SettingsSection>
                       <SettingsSection title="Audio decoding">
                         <SettingsNote>
                           Sound formats many phones cannot decode in hardware (DTS,
@@ -6469,101 +6883,144 @@ export default function App() {
         )}
       </AnimatePresence>
 
-      {/* Torrent start: live progress, never a frozen screen. Short
-          stage words only; peers/speed/buffered/elapsed move every
-          second. Transform/opacity animation only (cheap on weak
-          phones), no backdrop blur. */}
+      {/* Torrent start: clean countdown page (user design
+          2026-12-12). Big 15 → 0, no progress bar, no peer/network
+          numbers. Ready sooner = plays at once; countdown over =
+          sorry page with Try again. */}
       <AnimatePresence>
-        {torrentStarting && (
+        {((torrentStarting && !torrentBackground) || torrentStartFailed) && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
             className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 px-6"
+            onClick={() => {
+              // Backdrop tap closes the plate; buffering continues
+              // in the background behind the mini pill.
+              if (!torrentStartFailed) setTorrentBackgroundBoth(true)
+              else setTorrentStartFailed(false)
+            }}
           >
             <motion.div
               initial={{ opacity: 0, y: 14, scale: 0.97 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
               exit={{ opacity: 0, y: 10, scale: 0.97 }}
               transition={SPRING_SNAPPY}
-              className="w-full max-w-xs rounded-[26px] bg-[#141518] border border-white/[0.1] p-6 shadow-2xl"
+              className="w-full max-w-sm rounded-[28px] bg-[#101114]/95 backdrop-blur-xl border border-white/[0.1] p-7 shadow-2xl text-center"
+              onClick={(e) => e.stopPropagation()}
             >
-              {(() => {
-                const st = torrentStartStatus
-                const downloaded = st?.downloaded_bytes ?? 0
-                const speed = st?.download_speed_bps ?? 0
-                const peers = st?.peers_connected ?? 0
-                const peersSeen = st?.peers_seen ?? 0
-                const fileSize = st?.file_size_bytes ?? null
-                const noPeers =
-                  torrentStartElapsed >= 12 && peers === 0 && downloaded === 0
-                // Backend launches the player after an ~8 MB start
-                // buffer; % is of that buffer (and of the file below).
-                const bufferTarget = Math.min(
-                  fileSize ?? 8 * 1024 * 1024,
-                  8 * 1024 * 1024,
-                )
-                const pct = Math.min(
-                  100,
-                  Math.floor((downloaded / Math.max(bufferTarget, 1)) * 100),
-                )
-                const stage = noPeers
-                  ? 'No peers yet'
-                  : pct >= 100
-                    ? 'Almost ready…'
-                    : downloaded > 0 || speed > 0
-                      ? 'Buffering video…'
-                      : 'Finding peers…'
-                const fill = Math.min(1, downloaded / Math.max(bufferTarget, 1))
-                return (
-                  <>
-                    <div className="flex items-center gap-2">
-                      <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                      <p className="text-sm font-medium text-white">{stage}</p>
-                      <span className="ml-auto font-mono text-[11px] text-[#8A8F98] tabular-nums">
-                        {torrentStartElapsed}s
-                      </span>
-                    </div>
-                    <p className="mt-4 font-mono text-3xl font-semibold text-white tabular-nums">
-                      {pct}
-                      <span className="text-sm text-[#8A8F98]">%</span>
-                      <span className="ml-2 text-sm font-normal text-[#8A8F98]">
-                        {(downloaded / (1024 * 1024)).toFixed(1)} MB
-                        {fileSize ? ` / ${formatBytes(fileSize)}` : ''}
-                      </span>
-                    </p>
-                    <div className="relative mt-3 h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
-                      <div
-                        className="absolute inset-0 origin-left rounded-full bg-white transition-transform duration-500 ease-linear"
-                        style={{ transform: `scaleX(${Math.max(fill, 0.03)})` }}
-                      />
-                      <div className="absolute inset-0 poster-shimmer" />
-                    </div>
-                    <p className="mt-3 font-mono text-[11px] text-[#8A8F98] tabular-nums">
-                      {peers} peers
-                      {peersSeen > peers ? ` (${peersSeen} seen)` : ''} ·{' '}
-                      {formatBytes(speed)}/s
-                    </p>
-                    {torrentNextSource && torrentStartElapsed >= 12 && (
-                      <button
-                        onClick={() => torrentTryAnotherRef.current?.()}
-                        className="mt-4 w-full h-10 rounded-full bg-white text-[#08090A] text-xs font-medium hover:bg-zinc-200 active:scale-[0.98] transition"
-                      >
-                        Try another source · {torrentNextSource}
-                      </button>
-                    )}
+              {torrentStartFailed || torrentWaitExpired ? (
+                <>
+                  <p className="text-sm font-medium text-white leading-relaxed">
+                    Sorry, peers aren't available right now.
+                  </p>
+                  <p className="mt-1 text-xs text-[#8A8F98]">Try again later.</p>
+                  {torrentWaitExpired && !torrentStartFailed && (
                     <button
-                      onClick={cancelTorrentStart}
-                      className="mt-5 w-full h-10 rounded-full border border-white/[0.12] text-xs text-white hover:bg-white/[0.06] active:scale-[0.98] transition"
+                      onClick={() => {
+                        setTorrentWaitExpired(false)
+                        setTorrentCountdownRound((r) => r + 1)
+                      }}
+                      className="mt-6 w-full h-12 rounded-full bg-white text-[#08090A] text-sm font-medium hover:bg-zinc-200 active:scale-[0.98] transition"
                     >
-                      Cancel
+                      Wait longer
                     </button>
-                  </>
-                )
-              })()}
+                  )}
+                  <button
+                    onClick={() => {
+                      setTorrentStartFailed(false)
+                      setTorrentWaitExpired(false)
+                      cancelTorrentStart()
+                      window.setTimeout(() => torrentRetryRef.current?.(), 600)
+                    }}
+                    className="mt-3 w-full h-12 rounded-full border border-white/[0.14] text-sm text-white hover:bg-white/[0.06] active:scale-[0.98] transition"
+                  >
+                    Try again
+                  </button>
+                  {torrentNextSource && (
+                    <button
+                      onClick={() => {
+                        setTorrentStartFailed(false)
+                        setTorrentWaitExpired(false)
+                        cancelTorrentStart()
+                        torrentTryAnotherRef.current?.()
+                      }}
+                      className="mt-3 w-full h-12 rounded-full border border-white/[0.14] text-sm text-white hover:bg-white/[0.06] active:scale-[0.98] transition"
+                    >
+                      Try another source · {torrentNextSource}
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setTorrentStartFailed(false)
+                      cancelTorrentStart()
+                    }}
+                    className="mt-2 w-full h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
+                  >
+                    Cancel torrent
+                  </button>
+                </>
+              ) : (
+                <>
+                  <p className="text-xs text-[#8A8F98]">Starting video…</p>
+                  <AnimatePresence mode="popLayout">
+                    <motion.p
+                      key={Math.max(0, 15 - torrentStartElapsed)}
+                      initial={{ opacity: 0, y: 10, scale: 0.94 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: -10, scale: 0.94 }}
+                      transition={{ duration: 0.25 }}
+                      className="mt-2 font-mono text-7xl font-semibold text-white tabular-nums"
+                    >
+                      {Math.max(0, 15 - torrentStartElapsed)}
+                    </motion.p>
+                  </AnimatePresence>
+                  <button
+                    onClick={() => setTorrentBackgroundBoth(true)}
+                    className="mt-6 w-full h-12 rounded-full bg-white text-[#08090A] text-sm font-medium hover:bg-zinc-200 active:scale-[0.98] transition"
+                  >
+                    Browse while waiting
+                  </button>
+                  <button
+                    onClick={cancelTorrentStart}
+                    className="mt-3 w-full h-11 rounded-full text-sm text-[#8A8F98] hover:text-white transition-colors"
+                  >
+                    Cancel
+                  </button>
+                </>
+              )}
             </motion.div>
           </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Background buffering pill: tap to return / play when ready. */}
+      <AnimatePresence>
+        {torrentBackground && torrentStarting && (
+          <motion.button
+            key="torrent-pill"
+            initial={{ opacity: 0, y: 16 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 12 }}
+            transition={SPRING_SOFT}
+            onClick={() => {
+              if (torrentReady) {
+                torrentPlayGateRef.current?.()
+              } else {
+                setTorrentBackgroundBoth(false)
+              }
+            }}
+            className="fixed left-1/2 -translate-x-1/2 bottom-28 z-40 liquid-glass-pill rounded-full pl-4 pr-5 py-3 flex items-center gap-2.5 shadow-2xl max-w-[92vw]"
+          >
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${torrentReady ? 'bg-emerald-400' : 'bg-white animate-pulse'}`}
+            />
+            <span className="text-xs text-white truncate">
+              {torrentReady ? 'Ready to play' : 'Buffering in background'}
+              {torrentTitle ? ` · ${torrentTitle}` : ''}
+            </span>
+          </motion.button>
         )}
       </AnimatePresence>
 
@@ -6639,7 +7096,10 @@ export default function App() {
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
             className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 px-4 pb-8"
-            onClick={() => setConfirmAction(null)}
+            onClick={() => {
+              confirmAction.onCancel?.()
+              setConfirmAction(null)
+            }}
           >
             <motion.div
               initial={{ opacity: 0, y: 16, scale: 0.97 }}
@@ -6663,7 +7123,10 @@ export default function App() {
                   {confirmAction.confirmLabel}
                 </button>
                 <button
-                  onClick={() => setConfirmAction(null)}
+                  onClick={() => {
+                    confirmAction.onCancel?.()
+                    setConfirmAction(null)
+                  }}
                   className="h-9 rounded-full text-xs text-[#8A8F98] hover:text-white transition-colors"
                 >
                   Cancel
