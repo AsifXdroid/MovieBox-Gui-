@@ -221,6 +221,8 @@ pub fn parse_releases(
             filename: filename.clone(),
             mirrors: Vec::new(),
             resource_id: None,
+            file_idx: None,
+            seeders: None,
         });
         for mirror in mirrors {
             if !release
