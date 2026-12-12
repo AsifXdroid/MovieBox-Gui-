@@ -247,6 +247,15 @@ pub struct Release {
     pub mirrors: Vec<SourceMirror>,
     #[serde(default)]
     pub resource_id: Option<String>,
+    /// File index inside a multi-file torrent (Torrentio `fileIdx`).
+    /// Carried to the torrent engine so a season pack plays/downloads
+    /// the chosen episode, not the largest file.
+    #[serde(default)]
+    pub file_idx: Option<usize>,
+    /// Torrent seeder count when the source reports it (Torrentio
+    /// title). None = unknown, never invented.
+    #[serde(default)]
+    pub seeders: Option<u32>,
 }
 impl Release {
     pub fn is_multi_resolution(&self) -> bool {
@@ -329,6 +338,32 @@ impl Release {
                 .iter()
                 .any(|m| m.label.contains("[Torrent]"))
     }
+}
+
+/// Small set of well-known public trackers. Torrentio magnets carry
+/// only hash+name, so peer discovery leans entirely on DHT; appending
+/// trackers finds peers faster and more reliably. No-op when the
+/// magnet already has trackers.
+pub fn append_public_trackers(magnet: &str) -> String {
+    if !magnet.starts_with("magnet:?") || magnet.contains("&tr=") || magnet.contains("?tr=") {
+        return magnet.to_string();
+    }
+    const TRACKERS: &[&str] = &[
+        "udp://tracker.opentrackr.org:1337/announce",
+        "udp://open.tracker.cl:1337/announce",
+        "udp://tracker.openbittorrent.com:6969/announce",
+        "udp://exodus.desync.com:6969/announce",
+        "udp://tracker.torrent.eu.org:451/announce",
+    ];
+    let mut out = magnet.to_string();
+    for tracker in TRACKERS {
+        out.push_str("&tr=");
+        out.push_str(
+            &percent_encoding::utf8_percent_encode(tracker, percent_encoding::NON_ALPHANUMERIC)
+                .to_string(),
+        );
+    }
+    out
 }
 
 /// Why the switcher left the preferred provider (design Part 3 §1).
@@ -597,6 +632,8 @@ mod tests {
             episode: None,
             mirrors: Vec::new(),
             resource_id: None,
+            file_idx: None,
+            seeders: None,
         };
 
         assert_eq!(make_release(Some("4K")).resolution_u64(), 2160);
@@ -627,6 +664,8 @@ mod tests {
                 .into_iter()
                 .collect(),
             resource_id: None,
+            file_idx: None,
+            seeders: None,
         };
 
         // Preview DASH URL.
