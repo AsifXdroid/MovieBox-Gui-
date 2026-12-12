@@ -84,9 +84,37 @@ export interface SubtitleOption {
   url: string
 }
 
+export interface SwitchCandidate {
+  provider: ProviderKind
+  details: MediaDetails
+  releases: Release[]
+  confidence: number
+}
+
+export interface NoProviderInfo {
+  checked: ProviderKind[]
+  preview_only: boolean
+  unreachable: ProviderKind[]
+  unchecked?: ProviderKind[]
+}
+
 export interface StreamsResponse {
   releases: Release[]
   subtitles: SubtitleOption[]
+  /** Provider actually serving these releases — may differ from the requested one after a switch. */
+  served_by: ProviderKind
+  /** Provider-scoped subject id on served_by; play_media must use this id. */
+  served_id?: string | null
+  /** Provider the switch moved away from, when a switch happened. */
+  switched_from?: ProviderKind | null
+  /** "preview_only" | "no_streams" | "preferred_unreachable", when switched. */
+  switch_reason?: string | null
+  /** Other providers where a match was found during the switch. */
+  alternatives: SwitchCandidate[]
+  /** Best match scored 0.70–0.89: never auto-played; ask once inline. */
+  pending_candidate?: SwitchCandidate | null
+  /** Set when no provider has a playable full-length copy (§6 states). */
+  no_provider?: NoProviderInfo | null
 }
 
 export interface UiHistoryItem {
@@ -156,6 +184,8 @@ export interface UiSettings {
   auto_update: boolean
   /** Epoch seconds of the last update check (0 = never). */
   last_update_check: number
+  /** Automatic provider switching (design Part 3 §5). Defaults to true. */
+  auto_switch: boolean
 }
 
 // --- In-app updates (Android first) -------------------------------------
@@ -215,6 +245,12 @@ export async function getHomepageCatalog(tabId = '2', page = 1): Promise<Catalog
   return invoke<CatalogItem[]>('get_homepage_catalog', { tabId, page })
 }
 
+/** Browse catalog for a non-MovieBox provider (4KHDHub latest, Stremio top, …).
+ *  Rejects with an honest message for providers with no browsable catalog. */
+export async function getProviderBrowseCatalog(provider: string): Promise<CatalogItem[]> {
+  return invoke<CatalogItem[]>('get_provider_browse_catalog', { provider })
+}
+
 export async function getMediaDetails(provider: string, id: string): Promise<MediaDetails> {
   return invoke<MediaDetails>('get_media_details', { provider, id })
 }
@@ -225,6 +261,12 @@ export async function getEpisodeStreams(
   season: number,
   episode: number,
   siblingIds: string[] = [],
+  opts: {
+    title?: string | null
+    year?: string | null
+    mediaType?: string | null
+    autoSwitch?: boolean | null
+  } = {},
 ): Promise<StreamsResponse> {
   return invoke<StreamsResponse>('get_episode_streams', {
     provider,
@@ -232,6 +274,66 @@ export async function getEpisodeStreams(
     season,
     episode,
     siblingIds,
+    title: opts.title ?? null,
+    year: opts.year ?? null,
+    mediaType: opts.mediaType ?? null,
+    autoSwitch: opts.autoSwitch ?? null,
+  })
+}
+
+/** All matches for a title across the fallback providers — no auto-play. */
+export async function findAlternatives(
+  title: string,
+  year: string | null,
+  mediaType: string,
+  season: number,
+  episode: number,
+): Promise<SwitchCandidate[]> {
+  return invoke<SwitchCandidate[]>('find_alternatives', {
+    title,
+    year: year ?? null,
+    mediaType,
+    season,
+    episode,
+  })
+}
+
+/** Per-title provider pin ("Always use X for this title"). */
+export async function setProviderPin(
+  title: string,
+  year: string | null,
+  mediaType: string,
+  provider: string,
+): Promise<void> {
+  return invoke<void>('set_provider_pin', {
+    title,
+    year: year ?? null,
+    mediaType,
+    provider,
+  })
+}
+
+export async function clearProviderPin(
+  title: string,
+  year: string | null,
+  mediaType: string,
+): Promise<void> {
+  return invoke<void>('clear_provider_pin', {
+    title,
+    year: year ?? null,
+    mediaType,
+  })
+}
+
+export async function getProviderPin(
+  title: string,
+  year: string | null,
+  mediaType: string,
+): Promise<string | null> {
+  return invoke<string | null>('get_provider_pin', {
+    title,
+    year: year ?? null,
+    mediaType,
   })
 }
 
@@ -256,9 +358,15 @@ export async function savePlayerPrefs(prefs: PlayerPrefs): Promise<void> {
 
 export interface PlayerState {
   position_seconds: number
+  /** Real media length from the player (0 = unknown yet). */
+  duration_seconds: number
   next_requested: boolean
   prev_requested: boolean
   ended: boolean
+  /** Android player closed (backed out / next / prev). Desktop: false. */
+  closed: boolean
+  /** "Up next" countdown running — keep polling for next_requested. */
+  auto_next_pending: boolean
 }
 
 export async function getPlayerState(): Promise<PlayerState> {
@@ -306,6 +414,7 @@ export async function playMedia(req: {
   auto_next?: boolean
   captions_enabled?: boolean
   caption_theme?: string
+  caption_size?: number
   brightness?: number
   volume?: number
   speed?: number
@@ -313,6 +422,52 @@ export async function playMedia(req: {
   all_releases?: Release[] | null
 }): Promise<string> {
   return invoke<string>('play_media', { req })
+}
+
+// --- Chunk 3: Stremio addon presets, debrid keys, magnet intents ---------
+// UiAddon deliberately has NO debrid key field: the backend keeps the key
+// inside the manifest URL in addons_config.json and only ever reports
+// which provider (if any) is set, via debrid_provider.
+export interface UiAddon {
+  manifest_url: string
+  name: string
+  version: string | null
+  description: string | null
+  enabled: boolean
+  provides_stream: boolean
+  provides_catalog: boolean
+  provides_meta: boolean
+  debrid_provider: string | null
+  is_core: boolean
+}
+
+export async function getAddons(): Promise<UiAddon[]> {
+  return invoke<UiAddon[]>('get_addons')
+}
+
+export async function installAddonPreset(preset: string): Promise<UiAddon[]> {
+  return invoke<UiAddon[]>('install_addon_preset', { preset })
+}
+
+export async function setAddonDebrid(
+  manifestUrl: string,
+  provider: string,
+  key: string,
+): Promise<UiAddon[]> {
+  return invoke<UiAddon[]>('set_addon_debrid', { manifestUrl, provider, key })
+}
+
+export async function removeAddon(manifestUrl: string): Promise<UiAddon[]> {
+  return invoke<UiAddon[]>('remove_addon', { manifestUrl })
+}
+
+export async function openMagnet(magnetUri: string): Promise<string> {
+  return invoke<string>('open_magnet', { magnetUri })
+}
+
+// Bug 4: open an https link outside the app (e.g. a Play Store page).
+export async function openExternalUrl(url: string): Promise<void> {
+  return invoke<void>('open_external_url', { url })
 }
 
 export async function startDownload(req: {
@@ -364,9 +519,12 @@ export async function removeHistoryItem(
   season: number,
   episode: number,
 ): Promise<void> {
+  // Tauri v2 command args are camelCase on the JS side by default —
+  // `subject_id` here made every delete reject (missing `subjectId`),
+  // so the entry came straight back. Keep this camelCase.
   return invoke<void>('remove_history_item', {
     provider,
-    subject_id: subjectId,
+    subjectId,
     season,
     episode,
   })
@@ -396,8 +554,14 @@ export async function saveSettings(
   defaultPlayer: string,
   activeProvider: string,
   downloadDir?: string,
+  autoSwitch?: boolean,
 ): Promise<void> {
-  return invoke<void>('save_settings', { defaultPlayer, activeProvider, downloadDir })
+  return invoke<void>('save_settings', {
+    defaultPlayer,
+    activeProvider,
+    downloadDir,
+    autoSwitch: autoSwitch ?? null,
+  })
 }
 
 export async function checkAppUpdate(forced = false): Promise<AppUpdateInfo> {
@@ -438,4 +602,99 @@ export function formatBytes(bytes: number | null | undefined): string {
     idx++
   }
   return `${val.toFixed(idx >= 2 ? 2 : 0)} ${units[idx]}`
+}
+
+// --- Tester-only preview channel (muse branch) ---------------------------
+// Build-time gate: true only in muse preview builds, where the preview
+// workflow sets VITE_MOVIEBOX_PREVIEW=1 before `npm run build`. The
+// release workflow never sets it, so release installs never see the
+// tester section. Do not gate on version strings.
+export const IS_PREVIEW_BUILD: boolean =
+  (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+    ?.VITE_MOVIEBOX_PREVIEW === '1'
+
+export interface PreviewBuildInfo {
+  run_number: number
+  run_id: number
+  head_sha: string
+  created_at: string
+  artifact_id: number | null
+  artifact_name: string | null
+  artifact_size_bytes: number | null
+  needs_token: boolean
+  run_url: string | null
+}
+
+/** Latest successful muse preview build. Token is optional for the check
+ * (the run list is public) but required to download the artifact. */
+export async function checkPreviewBuild(token?: string | null): Promise<PreviewBuildInfo> {
+  return invoke<PreviewBuildInfo>('check_preview_build', { token: token ?? null })
+}
+
+/** Download a preview artifact zip and extract the APK inside. Returns the
+ * APK path — install it with installAppUpdate. Emits
+ * `preview-download-progress` events while downloading. */
+export async function downloadPreviewBuild(
+  token: string,
+  artifactId: number,
+): Promise<DownloadedUpdate> {
+  return invoke<DownloadedUpdate>('download_preview_build', {
+    token,
+    artifactId,
+  })
+}
+
+export async function getPreviewToken(): Promise<string | null> {
+  return invoke<string | null>('get_preview_token')
+}
+
+export async function savePreviewToken(token: string): Promise<void> {
+  return invoke<void>('save_preview_token', { token })
+}
+
+export async function clearPreviewToken(): Promise<void> {
+  return invoke<void>('clear_preview_token')
+}
+
+// --- In-app torrent streaming (librqbit engine, Spike A) -----------------
+export interface TorrentStreamInfo {
+  stream_url: string
+  file_name: string
+  file_size_bytes: number
+  info_hash: string
+}
+
+export interface TorrentStreamStatus {
+  active: boolean
+  file_name: string | null
+  file_size_bytes: number | null
+  downloaded_bytes: number
+  download_speed_bps: number
+  upload_speed_bps: number
+  peers_connected: number
+  peers_seen: number
+  /** "initializing" | "live" | "paused" | "error" | "idle" */
+  state: string
+}
+
+/** Start streaming a magnet in-app. One stream at a time; starting a new
+ * one stops (and deletes) any active stream. Check isWifiConnected first —
+ * in-app torrent streaming is Wi-Fi only. */
+export async function startTorrentStream(magnet: string): Promise<TorrentStreamInfo> {
+  return invoke<TorrentStreamInfo>('start_torrent_stream', { magnet })
+}
+
+/** Stop the active in-app stream and delete everything it downloaded. */
+export async function stopTorrentStream(): Promise<void> {
+  return invoke<void>('stop_torrent_stream')
+}
+
+export async function getTorrentStreamStatus(): Promise<TorrentStreamStatus> {
+  return invoke<TorrentStreamStatus>('get_torrent_stream_status')
+}
+
+/** True when the device is on Wi-Fi (Android, via the PlayerPlugin).
+ * Desktop always returns true. */
+export async function isWifiConnected(): Promise<boolean> {
+  return invoke<boolean>('is_wifi_connected')
 }
