@@ -463,11 +463,6 @@ pub fn stream_item_to_release(
     season: usize,
     episode: usize,
 ) -> Option<Release> {
-    let url = stream.url.as_ref()?.trim();
-    if !crate::net::is_http_url(url) {
-        return None;
-    }
-
     let stream_name_str = stream.name.as_deref().unwrap_or_default();
     let title_str = stream.title.as_deref().unwrap_or_default();
     let desc_str = stream.description.as_deref().unwrap_or_default();
@@ -502,50 +497,108 @@ pub fn stream_item_to_release(
         .unwrap_or_else(|| format!("{addon_name} Stream"));
 
     let filename = crate::providers::models::clean_stream_text(&raw_filename);
-    let raw_source_label =
-        detect_stream_host(addon_name, stream_name_str, title_str, desc_str, url);
-    let source_label = crate::providers::models::clean_stream_text(&raw_source_label);
     let language = language.map(|l| crate::providers::models::clean_stream_text(&l));
 
+    // Stream target: prefer a direct HTTP(S) URL when the addon gives one
+    // (debrid links flow through the existing HTTP path unchanged). When
+    // there is no HTTP URL but an infoHash is present — the Torrentio
+    // case, every stream — build a magnet link instead of dropping the
+    // stream. The magnet carries the filename as `dn=` (percent-encoded);
+    // `fileIdx` cannot go in a magnet URI (no standard parameter), which
+    // is fine for movies / single-file torrents and falls back to the
+    // external app's file picker for multi-file torrents. An item with
+    // neither a URL nor an infoHash is still dropped.
+    enum StreamTarget {
+        Http(String),
+        Magnet(String),
+    }
+    let target = match stream
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        Some(u) if crate::net::is_http_url(u) => StreamTarget::Http(u.to_string()),
+        _ => match stream
+            .info_hash
+            .as_deref()
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+        {
+            Some(hash) => {
+                let dn = percent_encoding::utf8_percent_encode(
+                    &filename,
+                    percent_encoding::NON_ALPHANUMERIC,
+                )
+                .to_string();
+                StreamTarget::Magnet(format!("magnet:?xt=urn:btih:{hash}&dn={dn}"))
+            }
+            None => return None,
+        },
+    };
+
+    let (resolver_url, direct_file, source_label) = match &target {
+        StreamTarget::Http(url) => {
+            let raw_source_label =
+                detect_stream_host(addon_name, stream_name_str, title_str, desc_str, url);
+            (
+                url.clone(),
+                true,
+                crate::providers::models::clean_stream_text(&raw_source_label),
+            )
+        }
+        StreamTarget::Magnet(magnet) => (
+            magnet.clone(),
+            false,
+            // Distinct label so the UI can badge it "Torrent" and never
+            // offer it to the built-in player. Release::is_torrent() also
+            // keys off the magnet: scheme, so the badge survives even if
+            // the label is ever re-cleaned.
+            format!("{addon_name} [Torrent]"),
+        ),
+    };
+
     let mut headers = Vec::new();
-    if let Some(hints) = &stream.behavior_hints {
-        const ALLOWED_HEADERS: &[&str] = &[
-            "user-agent",
-            "referer",
-            "origin",
-            "range",
-            "x-forwarded-for",
-            "accept",
-            "accept-language",
-        ];
+    if matches!(target, StreamTarget::Http(_)) {
+        if let Some(hints) = &stream.behavior_hints {
+            const ALLOWED_HEADERS: &[&str] = &[
+                "user-agent",
+                "referer",
+                "origin",
+                "range",
+                "x-forwarded-for",
+                "accept",
+                "accept-language",
+            ];
 
-        let mut candidate_map = std::collections::HashMap::new();
+            let mut candidate_map = std::collections::HashMap::new();
 
-        if let Some(hdr_map) = &hints.headers {
-            for (k, v) in hdr_map {
-                candidate_map.insert(k.clone(), v.clone());
-            }
-        }
-
-        if let Some(proxy_val) = &hints.proxy_headers {
-            if let Some(req_map) = proxy_val.get("request").and_then(|v| v.as_object()) {
-                for (k, v) in req_map {
-                    if let Some(s) = v.as_str() {
-                        candidate_map.insert(k.clone(), s.to_string());
-                    }
-                }
-            } else if let Some(direct_map) = proxy_val.as_object() {
-                for (k, v) in direct_map {
-                    if let Some(s) = v.as_str() {
-                        candidate_map.insert(k.clone(), s.to_string());
-                    }
+            if let Some(hdr_map) = &hints.headers {
+                for (k, v) in hdr_map {
+                    candidate_map.insert(k.clone(), v.clone());
                 }
             }
-        }
 
-        for (k, v) in candidate_map {
-            if ALLOWED_HEADERS.contains(&k.to_ascii_lowercase().as_str()) {
-                headers.push((k, v));
+            if let Some(proxy_val) = &hints.proxy_headers {
+                if let Some(req_map) = proxy_val.get("request").and_then(|v| v.as_object()) {
+                    for (k, v) in req_map {
+                        if let Some(s) = v.as_str() {
+                            candidate_map.insert(k.clone(), s.to_string());
+                        }
+                    }
+                } else if let Some(direct_map) = proxy_val.as_object() {
+                    for (k, v) in direct_map {
+                        if let Some(s) = v.as_str() {
+                            candidate_map.insert(k.clone(), s.to_string());
+                        }
+                    }
+                }
+            }
+
+            for (k, v) in candidate_map {
+                if ALLOWED_HEADERS.contains(&k.to_ascii_lowercase().as_str()) {
+                    headers.push((k, v));
+                }
             }
         }
     }
@@ -561,15 +614,20 @@ pub fn stream_item_to_release(
         episode: if episode > 0 { Some(episode) } else { None },
         mirrors: vec![SourceMirror {
             label: source_label,
-            resolver_url: url.to_string(),
+            resolver_url,
             headers,
-            direct_file: true,
+            direct_file,
         }],
         resource_id: None,
     })
 }
 
 pub fn release_to_playback_source(release: &Release) -> Option<PlaybackSource> {
+    // A magnet is not a playable URL: never turn a torrent release into a
+    // PlaybackSource, or a future caller could feed it to a player.
+    if release.is_torrent() {
+        return None;
+    }
     let mirror = release.mirrors.first()?;
     Some(PlaybackSource {
         provider: ProviderKind::Addons,
@@ -770,5 +828,70 @@ mod tests {
             header_map.get("user-agent").map(String::as_str),
             Some("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
         );
+    }
+
+    // Chunk 3: Torrentio-style stream items carry infoHash and no url.
+    // They must become magnet Releases (never dropped, never HTTP).
+    #[test]
+    fn test_stream_item_with_info_hash_and_no_url_becomes_magnet_release() {
+        let json_str = r#"{
+            "name": "Torrentio\n💾 2.5 GB",
+            "title": "Tenet.2020.1080p.BluRay.x264.mkv\n💾 2.5 GB",
+            "infoHash": "0123456789abcdef0123456789abcdef01234567",
+            "fileIdx": 0
+        }"#;
+        let stream_item: StreamItem = serde_json::from_str(json_str).expect("parse stream item");
+        assert_eq!(
+            stream_item.info_hash.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        assert_eq!(stream_item.file_idx, Some(0));
+
+        let release =
+            stream_item_to_release("Torrentio", &stream_item, 0, 0).expect("build release");
+        assert!(release.is_torrent());
+        let mirror = &release.mirrors[0];
+        assert!(mirror.resolver_url.starts_with(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn="
+        ));
+        // The filename travels as dn=, percent-encoded (no raw spaces).
+        assert!(mirror.resolver_url.contains("dn=Tenet"));
+        assert!(!mirror.resolver_url.contains(' '));
+        assert!(!mirror.direct_file);
+        assert!(mirror.label.contains("[Torrent]"));
+        assert!(mirror.headers.is_empty());
+        // A magnet release must never become a PlaybackSource.
+        assert!(release_to_playback_source(&release).is_none());
+    }
+
+    #[test]
+    fn test_stream_item_with_neither_url_nor_info_hash_is_dropped() {
+        let json_str = r#"{
+            "name": "Dead Addon",
+            "title": "Nothing here"
+        }"#;
+        let stream_item: StreamItem = serde_json::from_str(json_str).expect("parse stream item");
+        assert!(stream_item_to_release("Dead", &stream_item, 0, 0).is_none());
+    }
+
+    #[test]
+    fn test_stream_item_prefers_http_url_over_info_hash() {
+        // A debrid-backed Torrentio stream carries both: the HTTP link wins
+        // so it plays in-app through the existing HTTP path.
+        let json_str = r#"{
+            "name": "Torrentio",
+            "title": "Tenet.2020.1080p.mkv",
+            "url": "https://debrid.example.com/stream.mp4",
+            "infoHash": "0123456789abcdef0123456789abcdef01234567"
+        }"#;
+        let stream_item: StreamItem = serde_json::from_str(json_str).expect("parse stream item");
+        let release =
+            stream_item_to_release("Torrentio", &stream_item, 0, 0).expect("build release");
+        assert!(!release.is_torrent());
+        assert_eq!(
+            release.mirrors[0].resolver_url,
+            "https://debrid.example.com/stream.mp4"
+        );
+        assert!(release.mirrors[0].direct_file);
     }
 }
