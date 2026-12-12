@@ -36,7 +36,7 @@ use crate::app_update::{github_client, github_download_client, DownloadedUpdate}
 pub const PREVIEW_OWNER: &str = "AsifXdroid";
 pub const PREVIEW_REPO: &str = "MovieBox-Gui-";
 pub const PREVIEW_WORKFLOW: &str = "android-preview.yml";
-pub const PREVIEW_ARTIFACT_PREFIX: &str = "moviebox-muse-preview-";
+pub const PREVIEW_ARTIFACT_PREFIX: &str = "playora-muse-preview-";
 
 /// File holding the tester's GitHub token, inside the app config dir.
 fn token_path() -> Result<PathBuf, String> {
@@ -116,11 +116,7 @@ pub struct PreviewBuildInfo {
     pub run_url: Option<String>,
 }
 
-fn github_get(
-    client: &reqwest::Client,
-    url: &str,
-    token: Option<&str>,
-) -> reqwest::RequestBuilder {
+fn github_get(client: &reqwest::Client, url: &str, token: Option<&str>) -> reqwest::RequestBuilder {
     let req = client
         .get(url)
         .header("Accept", "application/vnd.github+json");
@@ -141,8 +137,7 @@ fn github_status_error(resp: &reqwest::Response, had_token: bool) -> String {
         return "That token doesn't work — check it and try again (it needs Actions: Read on this repo)"
             .to_string();
     }
-    if status == reqwest::StatusCode::FORBIDDEN
-        || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
     {
         let rate_limited = resp
             .headers()
@@ -192,7 +187,9 @@ pub async fn check_preview_build(token: Option<String>) -> Result<PreviewBuildIn
                     && r["conclusion"].as_str() == Some("success")
             })
         })
-        .ok_or_else(|| "No successful preview build found yet — the build may still be running".to_string())?;
+        .ok_or_else(|| {
+            "No successful preview build found yet — the build may still be running".to_string()
+        })?;
     let run_id = run["id"].as_u64().unwrap_or(0);
     let run_number = run["run_number"].as_u64().unwrap_or(0);
     let head_sha = run["head_sha"]
@@ -267,7 +264,8 @@ pub async fn check_preview_build(token: Option<String>) -> Result<PreviewBuildIn
 
 fn preview_cache_dir() -> Result<PathBuf, String> {
     let dir = moviebox_tui::config::cache_dir().join("previews");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create preview cache dir: {e}"))?;
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("failed to create preview cache dir: {e}"))?;
     Ok(dir)
 }
 
@@ -330,14 +328,14 @@ pub async fn download_preview_build(
     }
     drop(file);
 
-    // The artifact zip holds a single APK (MovieBox-Android-*-muse.apk).
+    // The artifact zip holds a single APK (Playora-Android-*-muse.apk).
     let zip_bytes = tokio::fs::read(&zip_path)
         .await
         .map_err(|e| format!("failed to read preview file: {e}"))?;
     let extract = tokio::task::spawn_blocking(move || -> Result<(String, u64), String> {
         let cursor = Cursor::new(zip_bytes);
-        let mut archive =
-            zip::ZipArchive::new(cursor).map_err(|e| format!("Preview file is not a valid zip: {e}"))?;
+        let mut archive = zip::ZipArchive::new(cursor)
+            .map_err(|e| format!("Preview file is not a valid zip: {e}"))?;
         for i in 0..archive.len() {
             let mut entry = archive
                 .by_index(i)
@@ -349,11 +347,7 @@ pub async fn download_preview_build(
             if !name.to_ascii_lowercase().ends_with(".apk") || entry.is_dir() {
                 continue;
             }
-            let filename = name
-                .rsplit('/')
-                .next()
-                .unwrap_or(&name)
-                .to_string();
+            let filename = name.rsplit('/').next().unwrap_or(&name).to_string();
             let dir = preview_cache_dir()?;
             let out_path = dir.join(&filename);
             let mut out = std::fs::File::create(&out_path)
@@ -368,11 +362,7 @@ pub async fn download_preview_build(
     .map_err(|e| format!("Preview extraction failed: {e}"))??;
     let _ = tokio::fs::remove_file(&zip_path).await;
     let (path, bytes) = extract;
-    let filename = path
-        .rsplit('/')
-        .next()
-        .unwrap_or("preview.apk")
-        .to_string();
+    let filename = path.rsplit('/').next().unwrap_or("preview.apk").to_string();
     Ok(DownloadedUpdate {
         path,
         bytes,
@@ -386,7 +376,7 @@ mod tests {
 
     #[test]
     fn artifact_prefix_matches_preview_uploads() {
-        assert!("moviebox-muse-preview-9".starts_with(PREVIEW_ARTIFACT_PREFIX));
-        assert!(!"moviebox-muse-preview".starts_with(PREVIEW_ARTIFACT_PREFIX));
+        assert!("playora-muse-preview-9".starts_with(PREVIEW_ARTIFACT_PREFIX));
+        assert!(!"playora-muse-preview".starts_with(PREVIEW_ARTIFACT_PREFIX));
     }
 }

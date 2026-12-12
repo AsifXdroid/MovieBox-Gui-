@@ -5,7 +5,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use futures::StreamExt;
-use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE};
+use reqwest::header::{
+    ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, IF_RANGE, RANGE,
+};
 use reqwest::Client;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -224,7 +226,10 @@ fn rewrite_manifest(body: &str, port: u16, token: &str, upstream_url: &str) -> S
     // Rewrite HLS playlists line-by-line (including #EXT-X-KEY / #EXT-X-MAP URI="...");
     // leave MPD XML namespaces untouched because MPD segments resolve relative to /p/<token>/index.mpd.
     let is_hls = upstream_url.to_ascii_lowercase().contains(".m3u8")
-        || body.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U");
+        || body
+            .trim_start_matches('\u{feff}')
+            .trim_start()
+            .starts_with("#EXTM3U");
     if is_hls {
         if let Ok(base) = Url::parse(upstream_url) {
             let mut fixed = String::with_capacity(body.len() + 256);
@@ -289,14 +294,21 @@ async fn handle_connection(
     }
 
     // 1. Subtitles (.srt/.ass -> WebVTT)
-    if let Some(token) = path_only.strip_prefix("/sub/").and_then(|s| s.strip_suffix(".vtt")) {
+    if let Some(token) = path_only
+        .strip_prefix("/sub/")
+        .and_then(|s| s.strip_suffix(".vtt"))
+    {
         let entry = entries.write().await.get_and_touch(token);
         let Some(entry) = entry else {
-            writer.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await?;
+            writer
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await?;
             return Ok(());
         };
         let Some(sub_url) = entry.subtitle_url else {
-            writer.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await?;
+            writer
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await?;
             return Ok(());
         };
 
@@ -317,15 +329,13 @@ async fn handle_connection(
     }
 
     // 2. Resolve /p/<token>/<subpath?query> or /u/<token>/<scheme>/<rest?query>
-    let resolved: Option<(String, StreamEntry)> = if let Some(rest) = raw_target.strip_prefix("/p/") {
+    let resolved: Option<(String, StreamEntry)> = if let Some(rest) = raw_target.strip_prefix("/p/")
+    {
         if let Some((token, rel_path)) = rest.split_once('/') {
             let entry = entries.write().await.get_and_touch(token);
             entry.and_then(|e| {
                 let base = Url::parse(&e.url).ok()?;
-                let base_name = base
-                    .path_segments()
-                    .and_then(|s| s.last())
-                    .unwrap_or("");
+                let base_name = base.path_segments().and_then(|s| s.last()).unwrap_or("");
                 let target_url = if rel_path.split('?').next().unwrap_or("") == base_name
                     && !rel_path.contains('/')
                 {
@@ -333,7 +343,13 @@ async fn handle_connection(
                 } else {
                     base.join(rel_path).ok()?.to_string()
                 };
-                Some((token.to_string(), StreamEntry { url: target_url, ..e }))
+                Some((
+                    token.to_string(),
+                    StreamEntry {
+                        url: target_url,
+                        ..e
+                    },
+                ))
             })
         } else {
             None
@@ -349,7 +365,13 @@ async fn handle_connection(
                 } else {
                     return None;
                 };
-                Some((token.to_string(), StreamEntry { url: target_url, ..e }))
+                Some((
+                    token.to_string(),
+                    StreamEntry {
+                        url: target_url,
+                        ..e
+                    },
+                ))
             })
         } else {
             None
@@ -359,7 +381,9 @@ async fn handle_connection(
     };
 
     let Some((token, entry)) = resolved else {
-        writer.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n").await?;
+        writer
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await?;
         return Ok(());
     };
 
@@ -504,7 +528,11 @@ fn convert_to_vtt(raw: &str) -> String {
     if trimmed.starts_with("WEBVTT") {
         return trimmed.to_string();
     }
-    if trimmed.contains("[Script Info]") || trimmed.lines().any(|l| l.trim_start().starts_with("Dialogue:")) {
+    if trimmed.contains("[Script Info]")
+        || trimmed
+            .lines()
+            .any(|l| l.trim_start().starts_with("Dialogue:"))
+    {
         let mut out = String::from("WEBVTT\n\n");
         for line in trimmed.lines() {
             let l = line.trim();
@@ -581,7 +609,9 @@ mod tests {
             "abc",
             "https://origin.example.com/stream/playlist?sig=123",
         );
-        assert!(out.contains("URI=\"http://127.0.0.1:8080/u/abc/https/origin.example.com/stream/keys/enc.key\""));
+        assert!(out.contains(
+            "URI=\"http://127.0.0.1:8080/u/abc/https/origin.example.com/stream/keys/enc.key\""
+        ));
         assert!(out.contains("URI=\"http://127.0.0.1:8080/u/abc/https/cdn.example.com/init.mp4\""));
         assert!(out.contains("http://127.0.0.1:8080/u/abc/https/origin.example.com/stream/seg1.ts"));
     }
