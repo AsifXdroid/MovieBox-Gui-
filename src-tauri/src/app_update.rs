@@ -26,9 +26,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use moviebox_tui::config;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
 #[cfg(target_os = "android")]
 use tauri::Manager;
+use tauri::{AppHandle, Emitter};
 
 /// GitHub repo that publishes the GUI releases. Do NOT point this at
 /// mesamirh/MovieBox-Tui - that repo ships the TUI binary, not this app.
@@ -147,11 +147,25 @@ pub fn save_update_settings(auto_update: bool) -> Result<UpdateSettings, String>
     })
 }
 
-fn github_client() -> Result<reqwest::Client, String> {
+pub(crate) fn github_client() -> Result<reqwest::Client, String> {
     moviebox_tui::net::http_client_builder_base()
         .user_agent("MovieBox-GUI")
         .timeout(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10))
+        .build()
+        .map_err(|e| format!("HTTP client: {e}"))
+}
+
+/// Client for downloading a whole APK / preview zip. NO total timeout:
+/// the 30s cap above killed every update download partway on a slow
+/// connection (and retry restarted from zero). A read timeout still
+/// fails a truly stalled connection — 60s with no bytes at all — while
+/// a slow-but-moving download is allowed to finish.
+pub(crate) fn github_download_client() -> Result<reqwest::Client, String> {
+    moviebox_tui::net::http_client_builder_base()
+        .user_agent("MovieBox-GUI")
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
         .build()
         .map_err(|e| format!("HTTP client: {e}"))
 }
@@ -166,7 +180,11 @@ struct SelectedAsset {
 
 fn arch_matches(name_lower: &str, arch: &str) -> bool {
     match arch {
-        "x86_64" => name_lower.contains("amd64") || name_lower.contains("x86_64") || name_lower.contains("x64"),
+        "x86_64" => {
+            name_lower.contains("amd64")
+                || name_lower.contains("x86_64")
+                || name_lower.contains("x64")
+        }
         "aarch64" => name_lower.contains("arm64") || name_lower.contains("aarch64"),
         _ => true,
     }
@@ -174,8 +192,18 @@ fn arch_matches(name_lower: &str, arch: &str) -> bool {
 
 fn has_conflicting_arch(name_lower: &str, arch: &str) -> bool {
     match arch {
-        "x86_64" => name_lower.contains("arm64") || name_lower.contains("aarch64") || name_lower.contains("armv7"),
-        "aarch64" => name_lower.contains("amd64") || name_lower.contains("x86_64") || name_lower.contains("x64") || name_lower.contains("i686") || name_lower.contains("i386"),
+        "x86_64" => {
+            name_lower.contains("arm64")
+                || name_lower.contains("aarch64")
+                || name_lower.contains("armv7")
+        }
+        "aarch64" => {
+            name_lower.contains("amd64")
+                || name_lower.contains("x86_64")
+                || name_lower.contains("x64")
+                || name_lower.contains("i686")
+                || name_lower.contains("i386")
+        }
         _ => false,
     }
 }
@@ -189,7 +217,9 @@ fn find_asset_by_ext<'a>(
     assets
         .iter()
         .find(|a| {
-            let Some(n) = a["name"].as_str() else { return false };
+            let Some(n) = a["name"].as_str() else {
+                return false;
+            };
             let nl = n.to_ascii_lowercase();
             nl.ends_with(&ext_lower) && arch_matches(&nl, arch)
         })
@@ -258,10 +288,7 @@ fn select_release_asset(
             (".msi", "installer"),
             (".zip", "installer"),
         ],
-        "macos" => vec![
-            (".dmg", "installer"),
-            (".app.tar.gz", "installer"),
-        ],
+        "macos" => vec![(".dmg", "installer"), (".app.tar.gz", "installer")],
         _ => vec![],
     };
 
@@ -334,9 +361,7 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
         });
     }
 
-    let url = format!(
-        "https://api.github.com/repos/{UPDATE_OWNER}/{UPDATE_REPO}/releases/latest"
-    );
+    let url = format!("https://api.github.com/repos/{UPDATE_OWNER}/{UPDATE_REPO}/releases/latest");
     let client = github_client()?;
     let resp = client
         .get(&url)
@@ -345,8 +370,11 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
         .await
         .map_err(|e| format!("GitHub request failed: {e}"))?;
     let status = resp.status();
-    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
-        return Err(format!("GitHub API rate limited ({status}) - try again later"));
+    if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::TOO_MANY_REQUESTS
+    {
+        return Err(format!(
+            "GitHub API rate limited ({status}) - try again later"
+        ));
     }
     if status == reqwest::StatusCode::NOT_FOUND {
         return Err("No GitHub Release published for MovieBox-Gui- yet".to_string());
@@ -364,7 +392,8 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
     let release_url = item["html_url"].as_str().map(|s| s.to_string());
 
     let running_appimage = std::env::var_os("APPIMAGE").is_some();
-    let is_debian = cfg!(target_os = "linux") && std::path::Path::new("/etc/debian_version").exists();
+    let is_debian =
+        cfg!(target_os = "linux") && std::path::Path::new("/etc/debian_version").exists();
     let selected = item["assets"].as_array().and_then(|assets| {
         select_release_asset(
             assets,
@@ -426,8 +455,7 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
 
 fn update_cache_dir() -> Result<PathBuf, String> {
     let dir = config::cache_dir().join("updates");
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("failed to create update cache dir: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create update cache dir: {e}"))?;
     Ok(dir)
 }
 
@@ -449,7 +477,9 @@ pub async fn download_app_update(
     let parsed = url::Url::parse(&apk_url).map_err(|e| format!("bad update URL: {e}"))?;
     let host = parsed.host_str().unwrap_or("");
     if !is_allowed_github_download_host(host) {
-        return Err(format!("refusing update download from unexpected host: {host}"));
+        return Err(format!(
+            "refusing update download from unexpected host: {host}"
+        ));
     }
     let filename = parsed
         .path_segments()
@@ -462,7 +492,9 @@ pub async fn download_app_update(
     let tmp_path = dir.join(format!("{filename}.part"));
     let final_path = dir.join(&filename);
 
-    let client = github_client()?;
+    // Download client (no total timeout) — a 75 MB APK on slow Wi-Fi
+    // takes far longer than the API client's 30s cap.
+    let client = github_download_client()?;
     let resp = client
         .get(&apk_url)
         .send()
@@ -584,7 +616,10 @@ pub async fn download_app_update(
 /// - Desktop: replaces & restarts a running Linux AppImage, or launches the
 ///   platform installer (`.deb`/`.rpm`/`.exe`/`.msi`/`.dmg`).
 #[tauri::command]
-pub async fn install_app_update(app: AppHandle, path: String) -> Result<InstallUpdateResult, String> {
+pub async fn install_app_update(
+    app: AppHandle,
+    path: String,
+) -> Result<InstallUpdateResult, String> {
     let p = PathBuf::from(&path);
     if !p.exists() {
         return Err("Downloaded update not found - download it again".to_string());
@@ -757,7 +792,8 @@ mod tests {
             json!({ "name": "MovieBox_0.2.2_amd64.AppImage", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_amd64.AppImage", "size": 200 }),
             json!({ "name": "MovieBox_0.2.2_amd64.deb", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_amd64.deb", "size": 100 }),
         ];
-        let picked = select_release_asset(&assets, "0.2.2", "linux", "x86_64", false, true).unwrap();
+        let picked =
+            select_release_asset(&assets, "0.2.2", "linux", "x86_64", false, true).unwrap();
         assert_eq!(picked.name, "MovieBox_0.2.2_amd64.deb");
         assert_eq!(picked.install_mode, "installer");
     }
@@ -768,7 +804,8 @@ mod tests {
             json!({ "name": "MovieBox_0.2.2_x64-setup.exe", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_x64-setup.exe", "size": 300 }),
             json!({ "name": "MovieBox_0.2.2_aarch64.dmg", "browser_download_url": "https://github.com/a/b/releases/download/v0.2.2/MovieBox_0.2.2_aarch64.dmg", "size": 400 }),
         ];
-        let win = select_release_asset(&assets, "0.2.2", "windows", "x86_64", false, false).unwrap();
+        let win =
+            select_release_asset(&assets, "0.2.2", "windows", "x86_64", false, false).unwrap();
         assert_eq!(win.name, "MovieBox_0.2.2_x64-setup.exe");
         let mac = select_release_asset(&assets, "0.2.2", "macos", "aarch64", false, false).unwrap();
         assert_eq!(mac.name, "MovieBox_0.2.2_aarch64.dmg");
