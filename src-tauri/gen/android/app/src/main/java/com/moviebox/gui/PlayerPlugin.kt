@@ -264,8 +264,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
   // a dedicated torrent-streaming app can. So a magnet Release is handed to
   // Android's chooser instead of ExoPlayer. When no app handles the magnet:
   // scheme the chooser cannot open, and the frontend shows the graceful
-  // "no torrent app" message (install one, or add a debrid key to play
-  // in-app). The <queries> magnet intent in AndroidManifest.xml is what
+  // "no torrent app" message (install one to play the torrent). The <queries> magnet intent in AndroidManifest.xml is what
   // lets resolveActivity() see torrent apps on Android 11+; the
   // ActivityNotFoundException catch is the backstop when it cannot.
   @Command
@@ -285,7 +284,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
         res.put("status", "no_app")
         res.put(
           "message",
-          "No torrent app installed — install one, or add a debrid key to play inside the app",
+          "No torrent app installed — install one to play this torrent",
         )
         invoke.resolve(res)
         return
@@ -303,7 +302,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       res.put("status", "no_app")
       res.put(
         "message",
-        "No torrent app installed — install one, or add a debrid key to play inside the app",
+        "No torrent app installed — install one to play this torrent",
       )
       invoke.resolve(res)
     } catch (e: Exception) {
