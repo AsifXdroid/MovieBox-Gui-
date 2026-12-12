@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::models::BrowseMetrics;
 use crate::providers::Provider;
+use crate::providers::ReleaseProvider;
 use crate::providers::bdix::circleftp::CircleFtpClient;
 use crate::providers::bdix::dhakaflix::client::DhakaFlixClient;
 use crate::providers::fourkhdhub::FourKHdHubClient;
@@ -16,7 +17,6 @@ use crate::providers::models::{
     CatalogItem, MediaDetails, MediaType, NoProviderInfo, ProviderError, ProviderKind, Release,
     SwitchCandidate, SwitchOutcome, SwitchReason,
 };
-use crate::providers::ReleaseProvider;
 use crate::providers::moviebox::client::MovieBoxClient;
 
 #[derive(Clone)]
@@ -89,6 +89,119 @@ impl Default for MovieBoxService {
     }
 }
 
+fn search_provider_priority(provider: ProviderKind) -> usize {
+    match provider {
+        ProviderKind::MovieBox => 0,
+        ProviderKind::Addons => 1,
+        ProviderKind::Dramachi => 2,
+        ProviderKind::FourKHdHub => 3,
+        ProviderKind::BdixCircleFtp | ProviderKind::BdixDhakaFlix => 4,
+    }
+}
+
+fn catalog_year(item: &CatalogItem) -> Option<i32> {
+    item.year.as_deref().and_then(|year| {
+        year.chars().collect::<Vec<_>>().windows(4).find_map(|w| {
+            let text: String = w.iter().collect();
+            text.parse::<i32>()
+                .ok()
+                .filter(|y| (1900..=2100).contains(y))
+        })
+    })
+}
+
+/// Merge per-provider search hits into one ranked list. Same normalised
+/// title + type + compatible year is one card (provider count boosts it:
+/// a title found everywhere is the one the user meant); the card keeps
+/// the richest metadata (poster/year/seasons filled from any provider).
+fn merge_search_results(
+    query: &str,
+    grouped: Vec<(ProviderKind, Vec<CatalogItem>)>,
+) -> Vec<CatalogItem> {
+    struct Entry {
+        item: CatalogItem,
+        providers: Vec<ProviderKind>,
+        first_index: usize,
+    }
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut index = 0usize;
+    for (provider, items) in grouped {
+        for item in items {
+            let norm = normalize_title(&item.title);
+            let year = catalog_year(&item);
+            let existing = entries.iter_mut().find(|entry| {
+                normalize_title(&entry.item.title) == norm
+                    && entry.item.media_type == item.media_type
+                    && match (catalog_year(&entry.item), year) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => true,
+                    }
+            });
+            match existing {
+                Some(entry) => {
+                    if !entry.providers.contains(&provider) {
+                        entry.providers.push(provider);
+                    }
+                    if search_provider_priority(provider)
+                        < search_provider_priority(entry.item.id.provider)
+                    {
+                        let poster = entry.item.poster_url.take();
+                        let old_year = entry.item.year.take();
+                        let seasons = entry.item.season_count;
+                        entry.item = item;
+                        if entry.item.poster_url.is_none() {
+                            entry.item.poster_url = poster;
+                        }
+                        if entry.item.year.is_none() {
+                            entry.item.year = old_year;
+                        }
+                        if entry.item.season_count.is_none() {
+                            entry.item.season_count = seasons;
+                        }
+                    } else {
+                        if entry.item.poster_url.is_none() {
+                            entry.item.poster_url = item.poster_url;
+                        }
+                        if entry.item.year.is_none() {
+                            entry.item.year = item.year;
+                        }
+                        if entry.item.season_count.is_none() {
+                            entry.item.season_count = item.season_count;
+                        }
+                    }
+                }
+                None => entries.push(Entry {
+                    item,
+                    providers: vec![provider],
+                    first_index: index,
+                }),
+            }
+            index += 1;
+        }
+    }
+    let norm_query = normalize_title(query);
+    let match_rank = |item: &CatalogItem| {
+        let norm = normalize_title(&item.title);
+        if norm == norm_query {
+            0
+        } else if norm.starts_with(&norm_query) {
+            1
+        } else if norm.contains(&norm_query) {
+            2
+        } else {
+            3
+        }
+    };
+    entries.sort_by(|a, b| {
+        match_rank(&a.item)
+            .cmp(&match_rank(&b.item))
+            .then_with(|| b.providers.len().cmp(&a.providers.len()))
+            .then_with(|| catalog_year(&b.item).cmp(&catalog_year(&a.item)))
+            .then_with(|| a.first_index.cmp(&b.first_index))
+    });
+    entries.into_iter().map(|entry| entry.item).collect()
+}
+
 impl MovieBoxService {
     pub fn new() -> Self {
         let http_client = crate::net::http_client_builder()
@@ -156,6 +269,70 @@ impl MovieBoxService {
             ProviderKind::Addons => Provider::search(&self.addon_client, query, page).await,
             ProviderKind::Dramachi => Provider::search(&self.dramachi_client, query, page).await,
         }
+    }
+
+    /// One search across every enabled non-BDIX provider (MovieBox,
+    /// 4KHDHub, Dramachi and Stremio addons). Home, Browse and Cmd+K all
+    /// call this through `search_media`, so the same query returns the
+    /// same merged results everywhere. Providers run in parallel with a
+    /// per-provider timeout; one slow/down provider never hides the
+    /// others' results. The same title from several providers merges
+    /// into one card — opening it loads every source on the detail page.
+    pub async fn search_all(
+        &self,
+        query: &str,
+        enabled: &[ProviderKind],
+    ) -> Result<Vec<CatalogItem>, ProviderError> {
+        let mut providers: Vec<ProviderKind> = Vec::new();
+        for provider in enabled {
+            if provider.is_bdix() || providers.contains(provider) {
+                continue;
+            }
+            if *provider == ProviderKind::Addons
+                && !crate::config::load_addons()
+                    .iter()
+                    .any(|a| a.enabled && (a.provides_catalog || a.provides_meta))
+            {
+                continue;
+            }
+            providers.push(*provider);
+        }
+        if providers.is_empty() {
+            return Ok(Vec::new());
+        }
+        let searches = providers.iter().copied().map(|provider| async move {
+            let result = tokio::time::timeout(
+                Duration::from_secs(6),
+                self.search_typed(provider, query, 1),
+            )
+            .await;
+            let result = match result {
+                Ok(result) => result,
+                Err(_) => Err(ProviderError::Network(format!(
+                    "{} search timed out",
+                    provider.label()
+                ))),
+            };
+            (provider, result)
+        });
+        let mut grouped: Vec<(ProviderKind, Vec<CatalogItem>)> = Vec::new();
+        let mut first_error: Option<ProviderError> = None;
+        for (provider, result) in futures::future::join_all(searches).await {
+            match result {
+                Ok(items) => grouped.push((provider, items)),
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e);
+                    }
+                }
+            }
+        }
+        if grouped.is_empty() {
+            return Err(first_error.unwrap_or_else(|| {
+                ProviderError::Unavailable("Search is unavailable".to_string())
+            }));
+        }
+        Ok(merge_search_results(query, grouped))
     }
 
     pub async fn fetch_addon_catalog(
@@ -258,16 +435,15 @@ impl MovieBoxService {
             }
             ProviderKind::Addons => {
                 let addons = crate::config::load_addons();
-                let (rels, errs) =
-                    crate::providers::addons::aggregate_streams(
-                        &self.addon_client,
-                        &addons,
-                        id,
-                        season,
-                        episode,
-                        season > 0 || episode > 0,
-                    )
-                    .await;
+                let (rels, errs) = crate::providers::addons::aggregate_streams(
+                    &self.addon_client,
+                    &addons,
+                    id,
+                    season,
+                    episode,
+                    season > 0 || episode > 0,
+                )
+                .await;
                 if rels.is_empty() && !errs.is_empty() {
                     return Err(ProviderError::Unavailable(errs.join("; ")));
                 }
@@ -337,9 +513,10 @@ impl MovieBoxService {
         if details.seasons.is_empty() {
             return true;
         }
-        details.seasons.iter().any(|s| {
-            s.number == season && s.episodes.iter().any(|e| e.number == episode)
-        })
+        details
+            .seasons
+            .iter()
+            .any(|s| s.number == season && s.episodes.iter().any(|e| e.number == episode))
     }
 
     fn cached_match(
@@ -443,13 +620,11 @@ impl MovieBoxService {
         episode: usize,
         is_series: bool,
     ) -> Option<SwitchCandidate> {
-        let details = tokio::time::timeout(
-            DETAILS_TIMEOUT,
-            self.details_typed(provider, subject_id),
-        )
-        .await
-        .ok()?
-        .ok()?;
+        let details =
+            tokio::time::timeout(DETAILS_TIMEOUT, self.details_typed(provider, subject_id))
+                .await
+                .ok()?
+                .ok()?;
         if is_series && !Self::has_requested_episode(&details, season, episode) {
             return None;
         }
@@ -516,21 +691,19 @@ impl MovieBoxService {
             return Ok(None);
         };
         let subject_id = hit.id.value.clone();
-        let details = match tokio::time::timeout(
-            DETAILS_TIMEOUT,
-            self.details_typed(provider, &subject_id),
-        )
-        .await
-        {
-            Ok(Ok(d)) => d,
-            Ok(Err(e)) => return Err(e),
-            Err(_) => {
-                return Err(ProviderError::Network(format!(
-                    "{} details timed out",
-                    provider.label()
-                )));
-            }
-        };
+        let details =
+            match tokio::time::timeout(DETAILS_TIMEOUT, self.details_typed(provider, &subject_id))
+                .await
+            {
+                Ok(Ok(d)) => d,
+                Ok(Err(e)) => return Err(e),
+                Err(_) => {
+                    return Err(ProviderError::Network(format!(
+                        "{} details timed out",
+                        provider.label()
+                    )));
+                }
+            };
         if is_series && !Self::has_requested_episode(&details, season, episode) {
             return Ok(None);
         }
@@ -792,7 +965,11 @@ impl MovieBoxService {
         let deadline = Instant::now() + SWITCH_BUDGET;
         let is_series = media_type == MediaType::Series || season > 0 || episode > 0;
         let mut order: Vec<ProviderKind> = vec![ProviderKind::MovieBox];
-        order.extend(Self::fallback_order(media_type, ProviderKind::MovieBox, enabled));
+        order.extend(Self::fallback_order(
+            media_type,
+            ProviderKind::MovieBox,
+            enabled,
+        ));
         // fallback_order excludes the preferred (MovieBox) from its own
         // list, so the combined order is MovieBox + type order, deduped.
         let mut out: Vec<SwitchCandidate> = Vec::new();
@@ -1375,5 +1552,66 @@ mod tests {
             subtitle_extension_from_url("https://cdn.example.com/subs/unknown?format=text"),
             "srt"
         );
+    }
+    #[test]
+    fn test_merge_search_results_merges_same_title_across_providers() {
+        let item = |provider: ProviderKind,
+                    id: &str,
+                    title: &str,
+                    year: Option<&str>,
+                    poster: Option<&str>| CatalogItem {
+            id: crate::providers::models::ProviderMediaId {
+                provider,
+                value: id.to_string(),
+            },
+            title: title.to_string(),
+            media_type: MediaType::Movie,
+            year: year.map(str::to_string),
+            poster_url: poster.map(str::to_string),
+            season_count: None,
+        };
+        let merged = merge_search_results(
+            "Black Clover",
+            vec![
+                (
+                    ProviderKind::FourKHdHub,
+                    vec![item(
+                        ProviderKind::FourKHdHub,
+                        "4k1",
+                        "Black Clover: Sword of the Wizard King",
+                        Some("2023"),
+                        None,
+                    )],
+                ),
+                (
+                    ProviderKind::MovieBox,
+                    vec![
+                        item(
+                            ProviderKind::MovieBox,
+                            "mb1",
+                            "Black Clover: Sword of the Wizard King",
+                            Some("2023"),
+                            Some("poster.jpg"),
+                        ),
+                        item(ProviderKind::MovieBox, "mb2", "Black Clover", None, None),
+                    ],
+                ),
+                (
+                    ProviderKind::Dramachi,
+                    vec![item(
+                        ProviderKind::Dramachi,
+                        "d1",
+                        "Black Clover: Sword of the Wizard King (2023)",
+                        None,
+                        None,
+                    )],
+                ),
+            ],
+        );
+        assert_eq!(merged.len(), 2);
+        // Exact title match leads; the merged card keeps MovieBox metadata.
+        assert_eq!(merged[0].title, "Black Clover");
+        assert_eq!(merged[1].id.provider, ProviderKind::MovieBox);
+        assert_eq!(merged[1].poster_url.as_deref(), Some("poster.jpg"));
     }
 }
