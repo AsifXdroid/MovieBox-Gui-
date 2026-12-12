@@ -1306,7 +1306,7 @@ impl App {
                         if !blocked_addons.is_empty() {
                             sender
                                 .send(Action::SetStatus(format!(
-                                    "Warning: Blocked {} torrent streams. HTTP only.",
+                                    "Warning: {} returned streams with no playable link (no HTTP URL, no torrent info).",
                                     blocked_addons.join(", ")
                                 )))
                                 .ok();
