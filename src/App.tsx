@@ -1380,6 +1380,20 @@ export default function App() {
   // Desktop embedded player (bundled mpv via IPC): real track list +
   // position, polled while playback runs. Null on Android / idle.
   const [desktopTracks, setDesktopTracks] = useState<DesktopPlayerTracks | null>(null)
+  // Desktop player loading: true from Play until mpv reports real
+  // playback (running, not buffering, duration or position known).
+  // If 30 s pass without that, the player never came up — clear the
+  // loader and show a plain error + Retry instead of a stuck spinner.
+  // mpv only: VLC has its own window and no IPC snapshot.
+  const [desktopStarting, setDesktopStarting] = useState(false)
+  const [desktopStartFailed, setDesktopStartFailed] = useState(false)
+  const desktopStartingRef = useRef(false)
+  const markDesktopStarting = () => {
+    if (isAndroid || player !== 'mpv') return
+    desktopStartingRef.current = true
+    setDesktopStarting(true)
+    setDesktopStartFailed(false)
+  }
 
   // In-app torrent streaming: true while a torrent stream feeds the
   // player. The ref mirrors the state for the polling interval, which
@@ -1997,7 +2011,19 @@ export default function App() {
       }
       if (!isAndroid) {
         getDesktopTracks()
-          .then((t) => setDesktopTracks(t.running ? t : null))
+          .then((t) => {
+            setDesktopTracks(t.running ? t : null)
+            // First real playback: running, not buffering, and a
+            // duration or position is known — the loading state ends.
+            if (
+              t.running &&
+              !t.buffering &&
+              (t.duration_seconds > 0 || t.position_seconds > 0)
+            ) {
+              desktopStartingRef.current = false
+              setDesktopStarting(false)
+            }
+          })
           .catch(() => {})
       }
     }, 2000)
@@ -2007,12 +2033,37 @@ export default function App() {
     }
   }, [playerPolling, selectedCatalog, isAndroid])
 
+  // Desktop player never came up: after 30 s of "Starting video…",
+  // stop waiting and say so plainly with a Retry — never a stuck
+  // spinner. The ref guards against a newer launch that already
+  // cleared the state while this timer was pending.
+  useEffect(() => {
+    if (!desktopStarting) return
+    const timer = window.setTimeout(() => {
+      if (!desktopStartingRef.current) return
+      desktopStartingRef.current = false
+      setDesktopStarting(false)
+      setDesktopStartFailed(true)
+    }, 30_000)
+    return () => window.clearTimeout(timer)
+  }, [desktopStarting])
+
+  // Player polling stopped (closed / ended / detail left): the
+  // desktop loading state ends with it.
+  useEffect(() => {
+    if (!playerPolling) {
+      desktopStartingRef.current = false
+      setDesktopStarting(false)
+    }
+  }, [playerPolling])
+
   // Never leave player polling running after the detail view closes.
   // Closing the detail also stops any torrent stream (its cache is
   // deleted with it) so a stream never keeps running unseen.
   useEffect(() => {
     if (!selectedCatalog) {
       setPlayerPolling(false)
+      setDesktopStartFailed(false)
       if (torrentActiveRef.current) void stopTorrentIfActive()
     }
   }, [selectedCatalog])
@@ -3054,6 +3105,7 @@ export default function App() {
         }
         androidLastSavedRef.current = 0
         setPlayerPolling(true)
+        markDesktopStarting()
       }
     } catch (e) {
       // If the player failed to launch after the torrent stream started,
@@ -3251,6 +3303,7 @@ export default function App() {
         }
         androidLastSavedRef.current = 0
         setPlayerPolling(true)
+        markDesktopStarting()
       }
     } catch (e) {
       if (nextDirectUrl) {
@@ -4869,6 +4922,41 @@ export default function App() {
                     )}
 
 
+                    {/* Desktop player loading: from Play until mpv
+                        reports real playback. Before this, tapping Play
+                        on desktop showed nothing at all while mpv
+                        spawned, connected and buffered — the panel only
+                        appears once a snapshot is running. Same card
+                        styling as the panel, small pill loader only. */}
+                    {!isAndroid && playerPolling && desktopStarting && (
+                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3">
+                        <PillLoader label="Starting video…" />
+                      </div>
+                    )}
+
+                    {/* Desktop player never came up (30 s): plain words
+                        + Retry, never a stuck spinner. Retry re-runs the
+                        same launch; Dismiss just clears this row. */}
+                    {!isAndroid && playerPolling && desktopStartFailed && !desktopStarting && (
+                      <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
+                        <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
+                          The player didn’t start — check your connection, then try again.
+                        </p>
+                        <button
+                          onClick={() => void handlePlay()}
+                          className="h-8 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium transition-colors"
+                        >
+                          Retry
+                        </button>
+                        <button
+                          onClick={() => setDesktopStartFailed(false)}
+                          className="h-8 px-4 rounded-full bg-white/[0.07] hover:bg-white/[0.13] text-xs text-white transition-colors"
+                        >
+                          Dismiss
+                        </button>
+                      </div>
+                    )}
+
                     {/* Desktop embedded player controls: real mpv track
                         list via IPC (bundled mpv in AppImage/exe, system
                         mpv fallback). Audio/captions switch live. */}
@@ -4884,6 +4972,12 @@ export default function App() {
                               ? ` / ${formatClock(desktopTracks.duration_seconds)}`
                               : ''}
                           </span>
+                          {/* Mid-play stall / seek refill: mpv reports
+                              buffering via IPC — show the same small
+                              pill instead of a frozen clock. */}
+                          {desktopTracks.buffering && (
+                            <PillLoader inline label="Loading…" />
+                          )}
                           <div className="ml-auto flex items-center gap-1.5">
                             <button
                               onClick={() => void desktopPlayerControl('seek', -10).catch(() => {})}
