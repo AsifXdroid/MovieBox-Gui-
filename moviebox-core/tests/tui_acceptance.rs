@@ -66,6 +66,8 @@ async fn test_playback_resolves_subtitle_popup_when_selected_release_lacks_resou
             direct_file: true,
         }],
         resource_id: None, // No resource_id on 1080p stream
+        file_idx: None,
+        seeders: None,
     };
 
     let r2 = Release {
@@ -84,6 +86,8 @@ async fn test_playback_resolves_subtitle_popup_when_selected_release_lacks_resou
             direct_file: true,
         }],
         resource_id: Some("ep2-resource-id-789".to_string()),
+        file_idx: None,
+        seeders: None,
     };
 
     app.state_mut().selected_resources = vec![r1, r2];
