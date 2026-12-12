@@ -1348,6 +1348,8 @@ mod tests {
             episode: None,
             mirrors: vec![],
             resource_id: None,
+            file_idx: None,
+            seeders: None,
         }];
         app.state.resource_list_state.select(Some(0));
 
