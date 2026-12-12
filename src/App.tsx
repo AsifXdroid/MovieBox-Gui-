@@ -116,7 +116,6 @@ import {
   SettingsSubHeader,
   SettingsSwitch,
 } from './components/SettingsList'
-import { ContinueWatchingRow } from './components/ContinueWatchingRow'
 import { DiscoveryRow } from './components/DiscoveryRow'
 
 type Page = 'home' | 'browse' | 'history' | 'live' | 'downloads' | 'settings'
@@ -191,8 +190,8 @@ const sortReleasesForDisplay = (rels: Release[]): Release[] =>
     const bPreview = isPreviewRelease(b) ? 1 : 0
     if (aPreview !== bPreview) return aPreview - bPreview
     if (aBig === 0) {
-      const q = qualityRank(b.quality) - qualityRank(a.quality)
-      if (q !== 0) return q
+      const score = sourceScore(b) - sourceScore(a)
+      if (score !== 0) return score
     }
     const aSize = a.size_bytes ?? Number.MAX_SAFE_INTEGER
     const bSize = b.size_bytes ?? Number.MAX_SAFE_INTEGER
@@ -298,14 +297,18 @@ const sourceMeta = (rels: Release[], d: MediaDetails | null): string => {
 // equal quality/size because they start instantly.
 const sourceScore = (r: Release): number => {
   let score = isPreviewRelease(r) ? 0 : 100000
-  score += qualityRank(r.quality) * 10
+  // Phone-first: 1080p is the sweet spot. 4K only edges ahead when its
+  // size is also phone-friendly; an 11 GB file never beats a 3 GB 1080p.
+  score += Math.min(qualityRank(r.quality), 1080) * 10
+  if (qualityRank(r.quality) > 1080) score += 200
   if (!isTorrentRelease(r)) score += 500
+  if (r.language?.toLowerCase().includes('hindi')) score += 700
   const size = r.size_bytes
   if (size !== null && size > 0) {
     const gb = size / (1024 * 1024 * 1024)
-    if (gb >= 1.5 && gb <= 5) score += 800
-    else if (gb < 1.5) score += 300
-    else score -= Math.min(4000, (gb - 5) * 120)
+    if (gb >= 1.5 && gb <= 5) score += 1400
+    else if (gb < 1.5) score += 500
+    else score -= Math.min(6000, (gb - 5) * 300)
   }
   return score
 }
@@ -555,8 +558,8 @@ function AllSourcesCompare({
           </div>
         )
       })}
-      {loading && candidates.length === 0 && (
-        <p className="text-xs text-[#8A8F98] px-0.5 py-1">Checking other providers…</p>
+      {loading && (
+        <p className="text-xs text-[#8A8F98] px-0.5 py-1">Checking all sources…</p>
       )}
       {!loading && candidates.length === 0 && (
         <p className="text-xs text-[#8A8F98] px-0.5 py-1">
@@ -704,10 +707,13 @@ export default function App() {
   const [page, setPage] = useState<Page>('home')
   const [browseFilter, setBrowseFilter] = useState<BrowseFilter>('all')
   // Browse search (design change): a magnifier icon that expands into a
-  // bar on tap or swipe-down; it filters the loaded catalog locally, so
-  // opening it never fires a network request.
+  // bar on tap or swipe-down. It runs the SAME unified all-sources
+  // search as Home, so both pages return identical results.
   const [browseSearchOpen, setBrowseSearchOpen] = useState(false)
   const [browseQuery, setBrowseQuery] = useState('')
+  const [browseSearchResults, setBrowseSearchResults] = useState<CatalogItem[]>([])
+  const [browseSearching, setBrowseSearching] = useState(false)
+  const browseSearchSeqRef = useRef(0)
   const browseInputRef = useRef<HTMLInputElement>(null)
   const [browseFocused, setBrowseFocused] = useState(false)
   // Browse filters are folded into one tap-to-expand control.
@@ -849,6 +855,8 @@ export default function App() {
     useState<TorrentStreamStatus | null>(null)
   const [torrentStartElapsed, setTorrentStartElapsed] = useState(0)
   const torrentStartCancelledRef = useRef(false)
+  const [torrentNextSource, setTorrentNextSource] = useState<string | null>(null)
+  const torrentTryAnotherRef = useRef<(() => void) | null>(null)
 
   // Chunk 3: installed Stremio addons (Settings → Stream Addons).
   const [addons, setAddons] = useState<UiAddon[]>([])
@@ -966,21 +974,6 @@ export default function App() {
   // history remove/clear actions. All history surfaces below read the same
   // historyItems state, so removing here stays in sync everywhere.
   const lastWatched = historyItems[0] ?? null
-
-  // Continue Watching shelf (Home): same `is_in_progress` semantics as
-  // history.rs — watched >= 30s and < 90% of a known duration, not completed.
-  const inProgressItems = useMemo(
-    () =>
-      historyItems.filter(
-        (h) =>
-          !h.completed &&
-          h.progress_seconds >= 30 &&
-          h.duration_seconds != null &&
-          h.duration_seconds > 0 &&
-          h.progress_seconds < h.duration_seconds * 0.9,
-      ),
-    [historyItems],
-  )
 
   const handleResumeLast = () => {
     if (!lastWatched) return
@@ -1158,12 +1151,14 @@ export default function App() {
       .catch(() => {})
   }, [inTauri])
 
-  // Sources drawer + detail-page provider picker: lazily fetch
-  // per-source alternatives + the per-title pin when either opens (not
-  // on every stream load — choosing a provider is where the "better
-  // 1080p elsewhere" upgrade lives, as a choice).
+  // All sources, eagerly: as soon as a title's streams land, fetch
+  // every other provider's preferred options in the background so the
+  // detail page already holds Torrentio / Dramachi / MovieBox /
+  // 4KHDHub together — no provider-to-provider switching to compare.
+  // (Before, this only ran when the picker/drawer opened, so the user
+  // saw one provider and had to go hunting for the rest.)
   useEffect(() => {
-    if ((!drawerOpen && pickerOpen !== 'provider') || !details || !inTauri) return
+    if (!details || !inTauri || streamsLoading) return
     let cancelled = false
     setDrawerAltLoading(true)
     findAlternatives(
@@ -1175,7 +1170,10 @@ export default function App() {
     )
       .then((found) => {
         if (cancelled) return
-        setDrawerAlternatives(found.filter((c) => c.provider !== servedBy))
+        // Keep every candidate; providerOptions filters out whichever
+        // provider is currently serving, so switching keeps the old
+        // provider in the list.
+        setDrawerAlternatives(found)
       })
       .catch(() => {})
       .finally(() => {
@@ -1189,10 +1187,20 @@ export default function App() {
     return () => {
       cancelled = true
     }
-    // Intentionally only on open: the alternatives belong to the title /
-    // episode that was showing when the drawer/picker opened.
+    // Title/episode identity only: servedBy changes on an in-place
+    // source pick and must not refetch (or clear) the compare list.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [drawerOpen, pickerOpen])
+  }, [
+    details?.id.provider,
+    details?.id.value,
+    details?.title,
+    details?.year,
+    details?.media_type,
+    selectedSeason,
+    selectedEpisode,
+    streamsLoading,
+    inTauri,
+  ])
 
   // While a torrent starts, poll its live status twice a second and
   // tick elapsed seconds — the overlay numbers always move.
@@ -1439,7 +1447,7 @@ export default function App() {
   }
 
   // Design change: no Featured rows on Home — the row and its fetch are
-  // gone, so Home is just the logo, the search bar and Continue Watching.
+  // gone, so Home is just the logo and the search bar.
 
   // Load page-specific live data
   useEffect(() => {
@@ -1492,7 +1500,7 @@ export default function App() {
     }
     const seq = ++homeSearchSeqRef.current
     setHomeSearching(true)
-    searchMedia(q, provider)
+    searchMedia(q)
       .then((res) => {
         if (seq === homeSearchSeqRef.current) setHomeResults(res)
       })
@@ -1521,15 +1529,9 @@ export default function App() {
       executeHomeSearch(q)
       return
     }
-    // Instant local matches from the already-loaded catalog, so the list
-    // never sits empty while the network search runs — and stale results
-    // from the last query are cleared at once. The network result
-    // replaces these when it arrives (same seq guard as executeHomeSearch).
-    setHomeResults(
-      browseItemsRef.current
-        .filter((i) => i.title.toLowerCase().includes(q.toLowerCase()))
-        .slice(0, 10),
-    )
+    // Same unified search as Browse — no local-catalog shortcut, or the
+    // two pages would show different results for the same query.
+    setHomeResults([])
     setHomeSearching(true)
     homeDebounceRef.current = window.setTimeout(() => {
       homeDebounceRef.current = null
@@ -1541,7 +1543,7 @@ export default function App() {
         homeDebounceRef.current = null
       }
     }
-  }, [homeQuery, provider, inTauri])
+  }, [homeQuery, inTauri])
 
   useEffect(() => {
     setHomeIndex(0)
@@ -1551,6 +1553,40 @@ export default function App() {
     const el = homeListRef.current?.children[homeIndex] as HTMLElement | undefined
     el?.scrollIntoView({ block: 'nearest' })
   }, [homeIndex])
+
+  // Browse search: identical unified all-sources search to Home.
+  useEffect(() => {
+    const q = browseQuery.trim()
+    if (!q) {
+      browseSearchSeqRef.current += 1
+      setBrowseSearchResults([])
+      setBrowseSearching(false)
+      return
+    }
+    if (!inTauri) {
+      setBrowseSearchResults(
+        mockToCatalog().filter((m) => m.title.toLowerCase().includes(q.toLowerCase())),
+      )
+      setBrowseSearching(false)
+      return
+    }
+    const seq = ++browseSearchSeqRef.current
+    setBrowseSearchResults([])
+    setBrowseSearching(true)
+    const timer = window.setTimeout(() => {
+      searchMedia(q)
+        .then((res) => {
+          if (seq === browseSearchSeqRef.current) setBrowseSearchResults(res)
+        })
+        .catch((e) => {
+          if (seq === browseSearchSeqRef.current) showToast(String(e))
+        })
+        .finally(() => {
+          if (seq === browseSearchSeqRef.current) setBrowseSearching(false)
+        })
+    }, 350)
+    return () => window.clearTimeout(timer)
+  }, [browseQuery, inTauri])
 
   // Debounced Cmd+K search with stale-response cancellation
   useEffect(() => {
@@ -1571,7 +1607,7 @@ export default function App() {
     const seq = ++cmdSearchSeqRef.current
     setCmdSearching(true)
     const timer = setTimeout(() => {
-      searchMedia(q, provider)
+      searchMedia(q)
         .then((res) => {
           if (seq === cmdSearchSeqRef.current) setCmdResults(res)
         })
@@ -1581,7 +1617,7 @@ export default function App() {
         })
     }, 300)
     return () => clearTimeout(timer)
-  }, [cmdQuery, cmdOpen, provider, inTauri])
+  }, [cmdQuery, cmdOpen, inTauri])
 
   useEffect(() => {
     setCmdIndex(0)
@@ -1687,6 +1723,7 @@ export default function App() {
     setSwitchReason(null)
     setSwitchNote(null)
     setAlternatives([])
+    setDrawerAlternatives([])
     setPendingCandidate(null)
     setNoProvider(null)
     // Live §4 status line: the backend emits the §1 trigger first ("Only
@@ -1967,7 +2004,11 @@ export default function App() {
   // On mobile data with a big file, or when the in-app stream can't
   // start, the magnet opens in a torrent app instead — the old
   // behaviour, never a dead end.
-  const startInAppTorrent = async (magnet: string, sizeBytes: number | null) => {
+  const startInAppTorrent = async (
+    magnet: string,
+    sizeBytes: number | null,
+    noExternalFallback = false,
+  ) => {
     if (!inTauri) return null
     const smallEnoughForMobileData =
       sizeBytes !== null && sizeBytes <= MOBILE_FRIENDLY_MAX_BYTES
@@ -2003,14 +2044,23 @@ export default function App() {
     } catch (e) {
       setTorrentStarting(false)
       if (torrentStartCancelledRef.current) return null
+      // No peers: hand back to the caller, which tries the next best
+      // source in-app instead of dumping the user into a torrent app.
+      if (noExternalFallback && String(e).includes('No peers yet')) {
+        return 'no-peers' as const
+      }
       showToast(`Couldn't start the in-app stream (${e}) — opening in a torrent app instead`)
       await handleOpenMagnet(magnet)
       return null
     }
   }
 
-  const handlePlay = async (releaseOverride?: Release | null, allowPreview = false) => {
-    if (launchingPlayerRef.current || detailsLoading) return
+  const handlePlay = async (
+    releaseOverride?: Release | null,
+    allowPreview = false,
+    internal = false,
+  ) => {
+    if ((!internal && launchingPlayerRef.current) || detailsLoading) return
     let rel = releaseOverride ?? selectedRelease
     if (!details) {
       if (selectedCatalog) showToast('Details are still unavailable — try reopening this title')
@@ -2068,8 +2118,51 @@ export default function App() {
       // Big files on mobile data, or a stream that can't start, open
       // in a torrent app instead (startInAppTorrent handles it).
       if (isTorrentRelease(rel)) {
-        const info = await startInAppTorrent(rel.mirrors[0]?.resolver_url ?? '', rel.size_bytes)
-        if (!info) return
+        // Next best source across every provider, ready if this
+        // torrent has no peers — auto-try it, and offer it in the
+        // loading overlay while waiting.
+        const pools: { owner: SwitchCandidate | null; rel: Release }[] = [
+          ...allReleases.map((r) => ({ owner: null, rel: r })),
+          ...[...alternatives, ...drawerAlternatives]
+            .filter((c) => c.provider !== prov)
+            .flatMap((c) => c.releases.map((r) => ({ owner: c, rel: r }))),
+        ]
+        const currentUrl = rel.mirrors[0]?.resolver_url
+        const nextBest = pools
+          .filter((x) => x.rel.mirrors[0]?.resolver_url !== currentUrl)
+          .sort((a, b) => sourceScore(b.rel) - sourceScore(a.rel))[0]
+        setTorrentNextSource(
+          nextBest
+            ? `${providerLabel(nextBest.owner?.provider ?? prov)} · ${nextBest.rel.quality ?? 'Auto'}`
+            : null,
+        )
+        torrentTryAnotherRef.current = nextBest
+          ? () => {
+              cancelTorrentStart()
+              let tries = 0
+              const attempt = () => {
+                if (!launchingPlayerRef.current || tries++ > 10) {
+                  if (nextBest.owner) handlePickCandidateRelease(nextBest.owner, nextBest.rel)
+                  void handlePlay(nextBest.rel, false, true)
+                } else {
+                  window.setTimeout(attempt, 500)
+                }
+              }
+              window.setTimeout(attempt, 600)
+            }
+          : null
+        const info = await startInAppTorrent(
+          rel.mirrors[0]?.resolver_url ?? '',
+          rel.size_bytes,
+          !!nextBest,
+        )
+        if (info === 'no-peers' && nextBest) {
+          showToast('No peers yet — trying next source')
+          if (nextBest.owner) handlePickCandidateRelease(nextBest.owner, nextBest.rel)
+          await handlePlay(nextBest.rel, false, true)
+          return
+        }
+        if (!info || info === 'no-peers') return
         directUrl = info.stream_url
       }
       // Preview-only title: never silently auto-play the 15-min preview.
@@ -2181,6 +2274,8 @@ export default function App() {
     const streamSeq = ++streamSeqRef.current
     const item = details
     launchingPlayerRef.current = true
+    setTorrentNextSource(null)
+    torrentTryAnotherRef.current = null
     setSelectedSeason(target.se)
     setSelectedEpisode(target.ep)
     setPreviewAcked(false)
@@ -2222,7 +2317,7 @@ export default function App() {
           nextRel.mirrors[0]?.resolver_url ?? '',
           nextRel.size_bytes,
         )
-        if (!info) return
+        if (!info || info === 'no-peers') return
         nextDirectUrl = info.stream_url
       }
       // Never silently auto-play a preview-only next episode — this path
@@ -2318,12 +2413,8 @@ export default function App() {
       showToast('Select a stream source first')
       return
     }
-    // Torrent sources can't download here — say so now, not minutes
-    // later as a failed download.
-    if (isTorrentRelease(rel)) {
-      showToast('Torrent sources can’t be downloaded — pick a non-torrent source, or play it instead')
-      return
-    }
+    // Torrent sources download in-app now (same engine as streaming)
+    // — no refusal, progress shows in Downloads like any other file.
     const start = async () => {
       try {
         const isSeries = details.media_type === 'series' || details.seasons.length > 0
@@ -2336,6 +2427,7 @@ export default function App() {
           release: rel,
         })
         showToast(`Download started: ${item.title}`)
+        setPage('downloads')
       } catch (e) {
         showToast(String(e))
       }
@@ -2938,9 +3030,16 @@ export default function App() {
   }, [cmdOpen, cmdResults, cmdIndex, drawerOpen, selectedCatalog, page, settingsView, isMobileViewport, homeFocused, keyboardOpen, homeQuery, browseSearchOpen, browseFilter, magnetNoApp, confirmAction])
 
   const filteredBrowseItems = useMemo(() => {
-    // Browse search filters the already-loaded catalog locally — typing
-    // never fires a network request.
+    // A Browse query shows the unified all-sources search results (the
+    // exact same list Home shows); the type filter still applies.
     const q = browseQuery.trim().toLowerCase()
+    if (q && browseFilter !== 'favorites') {
+      return browseSearchResults.filter((item) => {
+        if (browseFilter === 'movie') return item.media_type === 'movie'
+        if (browseFilter === 'series') return item.media_type === 'series'
+        return true
+      })
+    }
     const byQuery = (items: CatalogItem[]) =>
       q ? items.filter((i) => i.title.toLowerCase().includes(q)) : items
     if (browseFilter === 'favorites') {
@@ -2962,7 +3061,7 @@ export default function App() {
         return true
       }),
     )
-  }, [browseItems, browseFilter, favorites, browseQuery])
+  }, [browseItems, browseFilter, favorites, browseQuery, browseSearchResults])
 
   const isFavorited = Boolean(
     selectedCatalog &&
@@ -3261,13 +3360,13 @@ export default function App() {
       {/* Main Content Area */}
       <main
         className={`flex-1 overflow-y-auto overflow-x-clip px-4 sm:px-6 pt-[max(1rem,env(safe-area-inset-top))] sm:pt-0 relative z-10 ${
-          mobileSearchActive ? 'pb-3 sm:pb-10' : 'pb-24 sm:pb-10'
+          mobileSearchActive ? 'pb-3 sm:pb-10' : 'pb-[calc(8.5rem+env(safe-area-inset-bottom))] sm:pb-10'
         }`}
       >
         <AnimatePresence mode="wait">
           {selectedCatalog ? (
             /* Detail View */
-            <motion.div key={viewKey} {...PAGE_TRANSITION} className="max-w-4xl w-full min-w-0 mx-auto pt-8">
+            <motion.div key={viewKey} {...PAGE_TRANSITION} className="max-w-4xl w-full min-w-0 mx-auto pt-8 pb-10 sm:pb-0">
               <button
                 onClick={closeDetail}
                 className="text-xs text-[#8A8F98] hover:text-white mb-6 inline-flex items-center gap-1.5 transition-colors"
@@ -3396,7 +3495,13 @@ export default function App() {
                       <div className="mt-6 rounded-[18px] border border-white/[0.1] bg-white/[0.03] px-3 py-1 min-w-0 max-w-full overflow-hidden">
                         <PickerRow
                           label="All sources"
-                          value={`Playing from ${providerLabel(servedBy)}`}
+                          value={
+                            drawerAltLoading
+                              ? 'Checking all sources…'
+                              : providerOptions.length > 0
+                                ? `${providerOptions.length + 1} sources · Playing from ${providerLabel(servedBy)}`
+                                : `Playing from ${providerLabel(servedBy)}`
+                          }
                           open={pickerOpen === 'provider'}
                           onToggle={() =>
                             setPickerOpen(pickerOpen === 'provider' ? null : 'provider')
@@ -3542,6 +3647,37 @@ export default function App() {
                         )}
                       </div>
                     )}
+
+                    {(() => {
+                      const best = bestOverallRelease([
+                        releases,
+                        ...providerOptions.map((c) => c.releases),
+                      ])
+                      if (!best || best === selectedRelease) return null
+                      const owner = providerOptions.find((c) =>
+                        c.releases.includes(best),
+                      )
+                      return (
+                        <button
+                          onClick={() => {
+                            if (owner) handlePickCandidateRelease(owner, best)
+                            else setSelectedRelease(best)
+                          }}
+                          className="mt-4 w-full text-left rounded-[14px] border border-emerald-400/25 bg-emerald-400/[0.07] px-4 py-3 flex items-center gap-3 hover:bg-emerald-400/[0.12] transition-colors"
+                        >
+                          <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-400/15 text-emerald-300 shrink-0">
+                            Best
+                          </span>
+                          <span className="flex-1 min-w-0 text-xs text-emerald-100/90 truncate">
+                            {providerLabel(owner?.provider ?? servedBy)} ·{' '}
+                            {best.quality ?? 'Auto'} · {formatBytes(best.size_bytes)}
+                            {best.language ? ` · ${best.language}` : ''}
+                            {isTorrentRelease(best) ? ' · Torrent' : ''}
+                          </span>
+                          <span className="text-[11px] text-emerald-300 shrink-0">Use</span>
+                        </button>
+                      )
+                    })()}
 
                     <div className="flex flex-wrap items-center gap-2.5 mt-7 min-w-0 max-w-full">
                       <motion.button
@@ -4107,24 +4243,6 @@ export default function App() {
                 )}
               </AnimatePresence>
 
-              <AnimatePresence>
-                {!homeQuery.trim() && !mobileSearchActive && inProgressItems.length > 0 && (
-                  <motion.div
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: 6 }}
-                    transition={SPRING_SNAPPY}
-                    className="w-full mt-8"
-                  >
-                    <ContinueWatchingRow
-                      items={inProgressItems}
-                      onOpen={openHistoryEntry}
-                      onSeeAll={() => navigateTo('history')}
-                    />
-                  </motion.div>
-                )}
-              </AnimatePresence>
-
             </motion.div>
           ) : page === 'browse' ? (
             /* Browse Page */
@@ -4211,7 +4329,7 @@ export default function App() {
                               setBrowseFilter('all')
                             }
                           }}
-                          placeholder="Search this catalog..."
+                          placeholder="Search all sources..."
                           className="flex-1 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
                         />
                         <button
@@ -4401,11 +4519,11 @@ export default function App() {
                     </div>
                   </LiquidGlass>
                 </div>
-              ) : browseLoading ? (
+              ) : browseLoading || (browseSearching && browseQuery.trim()) ? (
               /* Bug 6: a real loading state — skeleton cards + text, so the
                  page never sits blank while the catalog loads. */
               <div className="space-y-4">
-                <p className="text-xs text-[#8A8F98]">Loading…</p>
+                <p className="text-xs text-[#8A8F98]">{browseSearching && browseQuery.trim() ? 'Searching all sources…' : 'Loading…'}</p>
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
                   {Array.from({ length: 10 }).map((_, i) => (
                     <div
@@ -4466,7 +4584,8 @@ export default function App() {
                   </motion.button>
                 ))}
               </div>
-              {provider === 'moviebox' &&
+              {!browseQuery.trim() &&
+                provider === 'moviebox' &&
                 (browseFilter === 'all' ||
                   browseFilter === 'movie' ||
                   browseFilter === 'series') &&
@@ -4679,12 +4798,6 @@ export default function App() {
               className="max-w-5xl mx-auto pt-8 space-y-8"
             >
               {/* Active Queue */}
-              {isAndroid && (
-                <p className="text-xs text-[#8A8F98]">
-                  Downloads keep going in the background and save to
-                  Download/MovieBox — visible in your file manager.
-                </p>
-              )}
               {downloads.length > 0 && (
                 <section className="space-y-3">
                   <div className="flex items-center justify-between">
@@ -6128,17 +6241,28 @@ export default function App() {
                 const downloaded = st?.downloaded_bytes ?? 0
                 const speed = st?.download_speed_bps ?? 0
                 const peers = st?.peers_connected ?? 0
-                const ready = !!st?.file_name
-                const stage = ready
-                  ? 'Almost ready…'
-                  : downloaded > 0 || speed > 0
-                    ? 'Downloading…'
-                    : 'Finding peers…'
-                // Fill toward a ~16 MB start buffer, capped below full
-                // until playback actually launches.
-                const fill = ready
-                  ? 1
-                  : Math.min(0.92, downloaded / (16 * 1024 * 1024))
+                const peersSeen = st?.peers_seen ?? 0
+                const fileSize = st?.file_size_bytes ?? null
+                const noPeers =
+                  torrentStartElapsed >= 12 && peers === 0 && downloaded === 0
+                // Backend launches the player after an ~8 MB start
+                // buffer; % is of that buffer (and of the file below).
+                const bufferTarget = Math.min(
+                  fileSize ?? 8 * 1024 * 1024,
+                  8 * 1024 * 1024,
+                )
+                const pct = Math.min(
+                  100,
+                  Math.floor((downloaded / Math.max(bufferTarget, 1)) * 100),
+                )
+                const stage = noPeers
+                  ? 'No peers yet'
+                  : pct >= 100
+                    ? 'Almost ready…'
+                    : downloaded > 0 || speed > 0
+                      ? 'Buffering video…'
+                      : 'Finding peers…'
+                const fill = Math.min(1, downloaded / Math.max(bufferTarget, 1))
                 return (
                   <>
                     <div className="flex items-center gap-2">
@@ -6149,8 +6273,12 @@ export default function App() {
                       </span>
                     </div>
                     <p className="mt-4 font-mono text-3xl font-semibold text-white tabular-nums">
-                      {(downloaded / (1024 * 1024)).toFixed(1)}
-                      <span className="text-sm text-[#8A8F98]"> MB</span>
+                      {pct}
+                      <span className="text-sm text-[#8A8F98]">%</span>
+                      <span className="ml-2 text-sm font-normal text-[#8A8F98]">
+                        {(downloaded / (1024 * 1024)).toFixed(1)} MB
+                        {fileSize ? ` / ${formatBytes(fileSize)}` : ''}
+                      </span>
                     </p>
                     <div className="relative mt-3 h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
                       <div
@@ -6160,8 +6288,18 @@ export default function App() {
                       <div className="absolute inset-0 poster-shimmer" />
                     </div>
                     <p className="mt-3 font-mono text-[11px] text-[#8A8F98] tabular-nums">
-                      {peers} peers · {formatBytes(speed)}/s
+                      {peers} peers
+                      {peersSeen > peers ? ` (${peersSeen} seen)` : ''} ·{' '}
+                      {formatBytes(speed)}/s
                     </p>
+                    {torrentNextSource && torrentStartElapsed >= 12 && (
+                      <button
+                        onClick={() => torrentTryAnotherRef.current?.()}
+                        className="mt-4 w-full h-10 rounded-full bg-white text-[#08090A] text-xs font-medium hover:bg-zinc-200 active:scale-[0.98] transition"
+                      >
+                        Try another source · {torrentNextSource}
+                      </button>
+                    )}
                     <button
                       onClick={cancelTorrentStart}
                       className="mt-5 w-full h-10 rounded-full border border-white/[0.12] text-xs text-white hover:bg-white/[0.06] active:scale-[0.98] transition"
