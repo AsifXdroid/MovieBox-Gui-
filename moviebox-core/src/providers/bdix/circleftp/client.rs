@@ -277,6 +277,8 @@ impl CircleFtpClient {
                                             direct_file: true,
                                         }],
                                         resource_id: None,
+                                        file_idx: None,
+                                        seeders: None,
                                     });
                                 }
                             }
@@ -313,6 +315,8 @@ impl CircleFtpClient {
                         direct_file: true,
                     }],
                     resource_id: None,
+                    file_idx: None,
+                    seeders: None,
                 });
             }
         }
