@@ -1201,6 +1201,8 @@ mod tests {
                 direct_file: true,
             }],
             resource_id: Some("98765".to_string()),
+            file_idx: None,
+            seeders: None,
         }];
         app.state.resource_list_state.select(Some(0));
 
@@ -1228,6 +1230,8 @@ mod tests {
             episode: None,
             mirrors: vec![],
             resource_id: None,
+            file_idx: None,
+            seeders: None,
         }];
         app.state.resource_list_state.select(Some(0));
 
@@ -1314,6 +1318,8 @@ mod tests {
                 direct_file: true,
             }],
             resource_id: Some("12345".to_string()),
+            file_idx: None,
+            seeders: None,
         }];
         app.state.resource_list_state.select(Some(0));
 
@@ -1358,6 +1364,8 @@ mod tests {
                     direct_file: true,
                 }],
                 resource_id: Some("123".to_string()),
+                file_idx: None,
+                seeders: None,
             },
             Release {
                 provider: ProviderKind::MovieBox,
@@ -1375,6 +1383,8 @@ mod tests {
                     direct_file: true,
                 }],
                 resource_id: Some("123".to_string()),
+                file_idx: None,
+                seeders: None,
             },
             Release {
                 provider: ProviderKind::MovieBox,
@@ -1392,6 +1402,8 @@ mod tests {
                     direct_file: true,
                 }],
                 resource_id: Some("123".to_string()),
+                file_idx: None,
+                seeders: None,
             },
         ];
 

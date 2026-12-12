@@ -1845,6 +1845,8 @@ mod tests {
                     direct_file: false,
                 }],
                 resource_id: None,
+                file_idx: None,
+                seeders: None,
             },
             Release {
                 provider: ProviderKind::FourKHdHub,
@@ -1862,6 +1864,8 @@ mod tests {
                     direct_file: false,
                 }],
                 resource_id: None,
+                file_idx: None,
+                seeders: None,
             },
         ];
 
@@ -2088,6 +2092,8 @@ mod tests {
                 episode: None,
                 mirrors: vec![],
                 resource_id: None,
+                file_idx: None,
+                seeders: None,
             },
             Release {
                 provider: ProviderKind::FourKHdHub,
@@ -2100,6 +2106,8 @@ mod tests {
                 episode: None,
                 mirrors: vec![],
                 resource_id: None,
+                file_idx: None,
+                seeders: None,
             },
             Release {
                 provider: ProviderKind::FourKHdHub,
@@ -2112,6 +2120,8 @@ mod tests {
                 episode: None,
                 mirrors: vec![],
                 resource_id: None,
+                file_idx: None,
+                seeders: None,
             },
         ];
 

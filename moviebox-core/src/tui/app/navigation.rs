@@ -1116,6 +1116,8 @@ mod tests {
                 direct_file: true,
             }],
             resource_id: None,
+            file_idx: None,
+            seeders: None,
         };
         let r2 = Release {
             provider: ProviderKind::MovieBox,
@@ -1133,6 +1135,8 @@ mod tests {
                 direct_file: true,
             }],
             resource_id: Some("ep2-resource-id-999".to_string()),
+            file_idx: None,
+            seeders: None,
         };
 
         app.state.selected_resources = vec![r1, r2];
