@@ -90,9 +90,6 @@ use tokio::task::JoinHandle;
 
 use crate::AppState;
 
-/// How long `start_torrent_stream` waits for magnet metadata (DHT /
-/// tracker resolve) before giving up. Well-seeded magnets usually
-/// resolve in seconds; the timeout only bounds the worst case.
 /// Backend start deadline. The UI countdown is 15 s, but the
 /// session stays alive behind the sorry screen so "Wait longer"
 /// resumes buffering where it left off (another 15 s, repeatable).
@@ -109,9 +106,8 @@ const READ_CHUNK: usize = 64 * 1024;
 const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "avi", "mov", "m4v", "ts", "m2ts"];
 
 /// Torrent currently starting (metadata/peers resolving), before its
-/// session is stored in AppState. The loading overlay polls status
-/// during this phase — without this it would see "idle" for the whole
-/// peer-finding wait, exactly when visible progress matters most.
+/// session is stored in AppState, so status/stop see it during the
+/// peer-finding wait instead of reporting idle.
 fn pending_handle() -> &'static Mutex<Option<Arc<ManagedTorrent>>> {
     static PENDING: OnceLock<Mutex<Option<Arc<ManagedTorrent>>>> = OnceLock::new();
     PENDING.get_or_init(|| Mutex::new(None))
@@ -545,7 +541,7 @@ impl TorrentStreamSession {
         // no file list and nothing to play.
         // Poll the metadata wait so Cancel reacts at once and a swarm
         // with literally nobody in it fails plainly ("No peers yet")
-        // after a bounded wait instead of spinning for two minutes.
+        // at the backend deadline instead of spinning forever.
         loop {
             if start_cancelled(generation) {
                 return Err("Cancelled".to_string());
@@ -614,12 +610,9 @@ impl TorrentStreamSession {
             .await
             .map_err(|e| format!("Could not select stream file: {e:#}"))?;
 
-        // Initial buffer BEFORE launching the player. Returning right
-        // after metadata (the old behaviour) handed the wait to the
-        // player's bare spinner — no %, no speed, no peers, felt
-        // stuck. Now the overlay's real numbers cover the whole wait:
-        // launch once ~8 MB (or the whole small file) is in, sooner if
-        // data is flowing, and fail plainly if nobody shows up.
+        // Initial buffer BEFORE launching the player, inside the
+        // UI's 15 s countdown (Wait longer / background buffering
+        // extend the wait; the backend deadline bounds it).
         {
             // Bitrate-aware start buffer inside the 15 s countdown.
             let target = start_buffer_target(file_len, duration_seconds);

@@ -377,89 +377,6 @@ async fn search_media(
         .map_err(|e| e.user_message(kind))
 }
 
-#[tauri::command]
-async fn get_homepage_catalog(
-    state: State<'_, AppState>,
-    tab_id: Option<String>,
-    page: Option<usize>,
-) -> Result<Vec<CatalogItem>, String> {
-    let tab = tab_id.unwrap_or_else(|| "2".to_string());
-    let pg = page.unwrap_or(1);
-    let (items, _) = state.service.homepage(&tab, pg).await?;
-    Ok(items)
-}
-
-/// Browse catalog for a non-MovieBox provider — whatever that provider can
-/// genuinely supply, no faked rows:
-/// - 4KHDHub has no catalog endpoint, but its front page (empty search) is a
-///   real latest-releases listing that the existing search parser already
-///   handles (verified live 2026-12-10: 18 cards).
-/// - Addons: the installed catalog addons' "top" catalog (the same catalog id
-///   the Addons search path already uses; Cinemeta top verified live:
-///   50 movies + 50 series).
-/// - Dramachi (and anything else) has no browsable catalog — its search
-///   rejects an empty query by design and it exposes no homepage/trending
-///   endpoint — so this returns an honest error for the UI to show instead
-///   of a blank page.
-#[tauri::command]
-async fn get_provider_browse_catalog(
-    state: State<'_, AppState>,
-    provider: String,
-) -> Result<Vec<CatalogItem>, String> {
-    let kind = parse_provider(Some(&provider));
-    match kind {
-        ProviderKind::MovieBox => {
-            let (items, _) = state.service.homepage("2", 1).await?;
-            Ok(items)
-        }
-        ProviderKind::FourKHdHub => state
-            .service
-            .search_typed(kind, "", 1)
-            .await
-            .map_err(|e| e.user_message(kind)),
-        ProviderKind::Addons => {
-            let catalog_addons: Vec<_> = config::load_addons()
-                .into_iter()
-                .filter(|a| a.enabled && a.provides_catalog)
-                .collect();
-            if catalog_addons.is_empty() {
-                return Err(
-                    "No catalog addon enabled — install Cinemeta from Settings to browse Stremio."
-                        .to_string(),
-                );
-            }
-            let mut combined: Vec<CatalogItem> = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            for addon in &catalog_addons {
-                for r#type in ["movie", "series"] {
-                    if let Ok(items) = state
-                        .service
-                        .fetch_addon_catalog(&addon.manifest_url, r#type, "top")
-                        .await
-                    {
-                        for item in items {
-                            if seen.insert(item.id.clone()) {
-                                combined.push(item);
-                            }
-                        }
-                    }
-                }
-            }
-            if combined.is_empty() {
-                return Err(
-                    "Could not load the Stremio catalog — check the connection and try again."
-                        .to_string(),
-                );
-            }
-            Ok(combined)
-        }
-        _ => Err(format!(
-            "Browse isn't available for {} yet — use Search, or switch provider to MovieBox.",
-            kind.label()
-        )),
-    }
-}
-
 /// Merged Browse feed: every enabled provider together, balanced
 /// round-robin, duplicates merged into one card. `anime` selects each
 /// provider's real anime source (Dramachi category filter, 4KHDHub
@@ -3345,8 +3262,6 @@ pub fn run() {
     builder
         .invoke_handler(tauri::generate_handler![
             search_media,
-            get_homepage_catalog,
-            get_provider_browse_catalog,
             get_merged_browse_catalog,
             get_media_details,
             get_episode_streams,
