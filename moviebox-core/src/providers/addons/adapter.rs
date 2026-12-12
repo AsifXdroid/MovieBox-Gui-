@@ -534,8 +534,8 @@ pub fn stream_item_to_release(
     let filename = crate::providers::models::clean_stream_text(&raw_filename);
     let language = language.map(|l| crate::providers::models::clean_stream_text(&l));
 
-    // Stream target: prefer a direct HTTP(S) URL when the addon gives one
-    // (debrid links flow through the existing HTTP path unchanged). When
+    // Stream target: prefer a direct HTTP(S) URL when the addon gives one.
+    // When
     // there is no HTTP URL but an infoHash is present — the Torrentio
     // case, every stream — build a magnet link instead of dropping the
     // stream. The magnet carries the filename as `dn=` (percent-encoded);
@@ -915,12 +915,12 @@ mod tests {
 
     #[test]
     fn test_stream_item_prefers_http_url_over_info_hash() {
-        // A debrid-backed Torrentio stream carries both: the HTTP link wins
+        // A Torrentio stream carrying both: the HTTP link wins
         // so it plays in-app through the existing HTTP path.
         let json_str = r#"{
             "name": "Torrentio",
             "title": "Tenet.2020.1080p.mkv",
-            "url": "https://debrid.example.com/stream.mp4",
+            "url": "https://example.com/stream.mp4",
             "infoHash": "0123456789abcdef0123456789abcdef01234567"
         }"#;
         let stream_item: StreamItem = serde_json::from_str(json_str).expect("parse stream item");
@@ -929,7 +929,7 @@ mod tests {
         assert!(!release.is_torrent());
         assert_eq!(
             release.mirrors[0].resolver_url,
-            "https://debrid.example.com/stream.mp4"
+            "https://example.com/stream.mp4"
         );
         assert!(release.mirrors[0].direct_file);
     }
