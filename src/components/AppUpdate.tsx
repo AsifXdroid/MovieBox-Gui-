@@ -1,5 +1,5 @@
-import { useId } from 'react'
-import { Download, ExternalLink, RefreshCw } from 'lucide-react'
+import { useId, useState } from 'react'
+import { ChevronDown, Download, ExternalLink, RefreshCw } from 'lucide-react'
 import { AppUpdateInfo, formatBytes } from '../api/moviebox'
 import { LiquidGlass } from './LiquidGlass'
 
@@ -105,7 +105,7 @@ export interface AppUpdateCardProps {
 }
 
 /** True when `latest` is a newer version than `current` (simple semver). */
-function isNewerVersion(latest: string, current: string): boolean {
+export function isNewerVersion(latest: string, current: string): boolean {
   const a = latest.split('.').map((n) => parseInt(n, 10) || 0)
   const b = current.split('.').map((n) => parseInt(n, 10) || 0)
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
@@ -338,5 +338,104 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
         {status && <p className="text-[11px] text-zinc-300">{status}</p>}
       </div>
     </LiquidGlass>
+  )
+}
+
+/** Release notes -> bullet points only (no headings/markdown prose). */
+function noteBullets(notes: string): string[] {
+  return notes
+    .split(/\r?\n/)
+    .map((l) => l.trim().replace(/^[-*•]\s+/, '').replace(/\*\*/g, '').trim())
+    .filter((l) => l && !l.startsWith('#') && !/^what'?s changed/i.test(l))
+    .slice(0, 8)
+}
+
+export interface UpdateNotificationPopupProps {
+  currentVersion: string
+  info: AppUpdateInfo
+  downloading: boolean
+  downloadProgress: number
+  installing: boolean
+  needsInstallPermission: boolean
+  /** Preview-only test render: shows a clear TEST badge. Never set for
+   * a real update. */
+  testMode?: boolean
+  onIgnore: () => void
+  onUpdate: () => void
+  onOpenInstallSettings: () => void
+}
+
+/**
+ * Small top overlay shown once per app open when a newer release exists.
+ * Independent overlay: no backdrop, background UI stays fully usable.
+ */
+export function UpdateNotificationPopup(props: UpdateNotificationPopupProps) {
+  const [expanded, setExpanded] = useState(false)
+  const bullets = noteBullets(props.info.notes ?? '')
+  const busy = props.downloading || props.installing
+  return (
+    <div className="fixed top-[max(0.75rem,env(safe-area-inset-top))] inset-x-3 sm:inset-x-auto sm:right-6 sm:w-[380px] z-50 pointer-events-none flex justify-center sm:block">
+      <div className="pointer-events-auto w-full max-w-[420px] rounded-[22px] liquid-glass-pill border border-white/[0.14] shadow-[0_18px_50px_rgba(0,0,0,0.55)] px-4 py-3.5 space-y-2.5">
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <p className="text-sm font-medium text-white">
+              New release available
+              {props.testMode && (
+                <span className="ml-2 align-middle rounded-full bg-amber-400/20 border border-amber-300/40 px-2 py-0.5 text-[10px] font-semibold tracking-wide text-amber-200">
+                  TEST
+                </span>
+              )}
+            </p>
+            <p className="text-xs text-[#8A8F98] mt-0.5">
+              v{props.currentVersion} → v{props.info.latest_version}
+              {props.info.apk_size ? ` · ${formatBytes(props.info.apk_size)}` : ''}
+            </p>
+          </div>
+          {bullets.length > 0 && (
+            <button
+              type="button"
+              aria-label={expanded ? 'Hide changes' : 'Show changes'}
+              aria-expanded={expanded}
+              onClick={() => setExpanded((v) => !v)}
+              className="w-8 h-8 rounded-full liquid-glass-pill flex items-center justify-center shrink-0"
+            >
+              <ChevronDown className={`w-4 h-4 transition-transform ${expanded ? 'rotate-180' : ''}`} />
+            </button>
+          )}
+        </div>
+        {expanded && bullets.length > 0 && (
+          <ul className="text-xs text-zinc-200 space-y-1 pl-4 list-disc max-h-40 overflow-y-auto">
+            {bullets.map((b, i) => (
+              <li key={i} className="break-words">{b}</li>
+            ))}
+          </ul>
+        )}
+        {props.downloading && (
+          <div>
+            <div className="flex justify-between font-mono text-[10px] text-[#8A8F98] mb-1">
+              <span>Downloading…</span>
+              <span>{props.downloadProgress >= 0 ? `${Math.round(props.downloadProgress * 100)}%` : ''}</span>
+            </div>
+            <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+              <div className="h-full bg-white rounded-full transition-all duration-300" style={{ width: `${Math.max(0, Math.min(1, props.downloadProgress)) * 100}%` }} />
+            </div>
+          </div>
+        )}
+        <div className="flex gap-2">
+          <button onClick={props.onIgnore} disabled={busy} className="h-10 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 disabled:opacity-50">
+            Ignore
+          </button>
+          <button onClick={props.onUpdate} disabled={busy} className="h-10 px-5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60">
+            {busy ? <MiniPopcorn /> : <Download className="w-3.5 h-3.5" />}
+            {props.installing ? 'Installing…' : props.downloading ? 'Downloading…' : 'Update'}
+          </button>
+          {props.needsInstallPermission && (
+            <button onClick={props.onOpenInstallSettings} className="h-10 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100">
+              Allow installs
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
   )
 }
