@@ -1,4 +1,4 @@
-//! Cross-platform in-app updates for the MovieBox GUI (Android + Desktop).
+//! Cross-platform in-app updates for the Playora GUI (Android + Desktop).
 //!
 //! How it works:
 //!   1. `check_app_update` asks the GitHub Releases API for the latest
@@ -40,7 +40,7 @@ pub const CHECK_THROTTLE_SECS: u64 = 6 * 60 * 60;
 
 /// Release asset produced by `.github/workflows/android-release.yml` and `.github/workflows/desktop-release.yml`.
 pub fn expected_apk_name(version: &str) -> String {
-    format!("MovieBox-Android-{version}.apk")
+    format!("Playora-Android-{version}.apk")
 }
 
 fn now_secs() -> u64 {
@@ -149,7 +149,7 @@ pub fn save_update_settings(auto_update: bool) -> Result<UpdateSettings, String>
 
 pub(crate) fn github_client() -> Result<reqwest::Client, String> {
     moviebox_tui::net::http_client_builder_base()
-        .user_agent("MovieBox-GUI")
+        .user_agent("Playora")
         .timeout(std::time::Duration::from_secs(30))
         .connect_timeout(std::time::Duration::from_secs(10))
         .build()
@@ -163,7 +163,7 @@ pub(crate) fn github_client() -> Result<reqwest::Client, String> {
 /// a slow-but-moving download is allowed to finish.
 pub(crate) fn github_download_client() -> Result<reqwest::Client, String> {
     moviebox_tui::net::http_client_builder_base()
-        .user_agent("MovieBox-GUI")
+        .user_agent("Playora")
         .connect_timeout(std::time::Duration::from_secs(15))
         .read_timeout(std::time::Duration::from_secs(60))
         .build()
@@ -679,7 +679,7 @@ pub async fn install_app_update(
                 });
                 return Ok(InstallUpdateResult {
                     status: "restarting".to_string(),
-                    message: "AppImage updated — restarting MovieBox…".to_string(),
+                    message: "AppImage updated — restarting Playora…".to_string(),
                 });
             }
             std::process::Command::new(&p)
@@ -734,7 +734,7 @@ pub async fn install_app_update(
             .map_err(|e| format!("Failed to open installer: {e}"))?;
         Ok(InstallUpdateResult {
             status: "launched".to_string(),
-            message: "Opened disk image — drag MovieBox to Applications to finish".to_string(),
+            message: "Opened disk image — drag Playora to Applications to finish".to_string(),
         })
     }
 }
