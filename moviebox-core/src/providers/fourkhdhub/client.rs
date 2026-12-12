@@ -54,6 +54,14 @@ impl FourKHdHubError {
     }
 }
 
+/// Best verified fallback mirror: seekable first, then lowest score.
+fn pick_fallback<T>(
+    mut fallbacks: Vec<(bool, u8, String, String, T)>,
+) -> Option<(bool, u8, String, String, T)> {
+    fallbacks.sort_by_key(|(is_seekable, score, _, _, _)| (!*is_seekable, *score));
+    fallbacks.into_iter().next()
+}
+
 type PageCache = std::sync::Arc<std::sync::Mutex<Option<(String, std::time::Instant, String)>>>;
 
 #[derive(Clone)]
@@ -155,7 +163,7 @@ impl FourKHdHubClient {
                             .map(|url| vec![(url, mirror_label, mirror_headers)])
                     }
                 };
-                tokio::time::timeout(std::time::Duration::from_millis(7000), fetch)
+                tokio::time::timeout(std::time::Duration::from_millis(12000), fetch)
                     .await
                     .map_err(|_| {
                         FourKHdHubError::NoPlayableMirror("mirror resolver timed out".into())
@@ -240,9 +248,7 @@ impl FourKHdHubClient {
                 "no working mirror links extracted".into(),
             ));
         }
-        fallbacks
-            .sort_by_key(|(is_seekable, resolved_score, _, _, _)| (!*is_seekable, *resolved_score));
-        if let Some((_, _, playable_url, label, headers)) = fallbacks.into_iter().next() {
+        if let Some((_, _, playable_url, label, headers)) = pick_fallback(fallbacks) {
             log::info!(
                 "4KHDHub fallback mirror playable: {label} ({})",
                 crate::logging::sanitize_url(&playable_url)
@@ -340,7 +346,21 @@ impl FourKHdHubClient {
                 for (name, value) in headers {
                     wrapped_request = wrapped_request.header(name, value);
                 }
-                let wrapped_response = wrapped_request.send().await?.error_for_status()?;
+                // Slow network is not a dead link: if probing the wrapped
+                // file times out, hand the wrapped URL to the player as a
+                // last-resort fallback instead of failing the mirror.
+                // (2026-12-12: pixel->google chain exceeded the old 3.5s
+                // budget on mobile data; manual retry then worked.)
+                let wrapped_response = match tokio::time::timeout(
+                    std::time::Duration::from_millis(4000),
+                    wrapped_request.send(),
+                )
+                .await
+                {
+                    Ok(Ok(response)) => response.error_for_status()?,
+                    Ok(Err(e)) => return Err(e.into()),
+                    Err(_) => return Ok((wrapped, false)),
+                };
                 is_seekable = wrapped_response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
                 final_url = wrapped_response.url().clone();
                 hubcloud::validate_playback_url(final_url.as_str())?;
@@ -379,10 +399,10 @@ impl FourKHdHubClient {
             Ok((final_url.to_string(), is_seekable))
         };
 
-        tokio::time::timeout(std::time::Duration::from_millis(3500), probe)
+        tokio::time::timeout(std::time::Duration::from_millis(8000), probe)
             .await
             .map_err(|_| {
-                FourKHdHubError::NoPlayableMirror("mirror preflight probe timed out (3.5s)".into())
+                FourKHdHubError::NoPlayableMirror("mirror preflight probe timed out (8s)".into())
             })?
     }
 
@@ -476,24 +496,55 @@ mod tests {
                 .is_err()
         );
 
-        let mut candidates = [
+        let candidates = vec![
             (
                 false,
                 0_u8,
-                "https://r2.dev/unseekable.mkv",
-                "10Gbps Server",
+                "https://r2.dev/unseekable.mkv".into(),
+                "10Gbps".into(),
+                (),
             ),
-            (false, 4_u8, "https://workers.dev/quota.mkv", "HubCloud"),
+            (
+                false,
+                4_u8,
+                "https://workers.dev/quota.mkv".into(),
+                "HubCloud".into(),
+                (),
+            ),
             (
                 true,
                 1_u8,
-                "https://pixeldrain.dev/seekable.mkv",
-                "PixelDrain",
+                "https://pixeldrain.dev/seekable.mkv".into(),
+                "PixelDrain".into(),
+                (),
             ),
         ];
-        candidates.sort_by_key(|(is_seekable, score, _, _)| (!*is_seekable, *score));
-        assert_eq!(candidates[0].2, "https://pixeldrain.dev/seekable.mkv");
-        assert_eq!(candidates[1].2, "https://r2.dev/unseekable.mkv");
-        assert_eq!(candidates[2].2, "https://workers.dev/quota.mkv");
+        // Seekable beats a better-scored unseekable mirror.
+        assert_eq!(
+            pick_fallback(candidates).map(|c| c.2).as_deref(),
+            Some("https://pixeldrain.dev/seekable.mkv")
+        );
+        // Among unseekable mirrors the lowest score wins; empty -> None.
+        let unseekable = vec![
+            (
+                false,
+                4_u8,
+                "https://workers.dev/quota.mkv".into(),
+                "HubCloud".into(),
+                (),
+            ),
+            (
+                false,
+                0_u8,
+                "https://r2.dev/unseekable.mkv".into(),
+                "10Gbps".into(),
+                (),
+            ),
+        ];
+        assert_eq!(
+            pick_fallback(unseekable).map(|c| c.2).as_deref(),
+            Some("https://r2.dev/unseekable.mkv")
+        );
+        assert!(pick_fallback::<()>(Vec::new()).is_none());
     }
 }
