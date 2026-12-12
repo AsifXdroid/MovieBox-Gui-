@@ -156,6 +156,11 @@ pub struct DesktopPlayerTracks {
     pub duration_seconds: f64,
     pub paused: bool,
     pub volume: f64,
+    /// True while mpv is stalled filling its cache or seeking — i.e.
+    /// the video is not actually playing yet. The frontend shows the
+    /// loading pill while this is true; without it, a buffering
+    /// desktop player looked exactly like a dead one.
+    pub buffering: bool,
 }
 
 impl DesktopPlayerTracks {
@@ -169,6 +174,7 @@ impl DesktopPlayerTracks {
             duration_seconds: 0.0,
             paused: false,
             volume: 100.0,
+            buffering: false,
         }
     }
 }
@@ -231,6 +237,21 @@ pub fn snapshot(endpoint: &str, bundled: bool) -> Result<DesktopPlayerTracks, St
         .ok()
         .and_then(|v| v.as_f64())
         .unwrap_or(100.0);
+    // Stalled filling the cache, or mid-seek: the video is not
+    // playing yet even though the process is up and the socket
+    // answers. Both properties are old mpv API (pre-0.34), so the
+    // bundled 0.34 and any system mpv answer them.
+    let paused_for_cache = command_on(
+        &mut reader,
+        serde_json::json!(["get_property", "paused-for-cache"]),
+    )
+    .ok()
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+    let seeking = command_on(&mut reader, serde_json::json!(["get_property", "seeking"]))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     Ok(DesktopPlayerTracks {
         running: true,
         bundled,
@@ -240,6 +261,7 @@ pub fn snapshot(endpoint: &str, bundled: bool) -> Result<DesktopPlayerTracks, St
         duration_seconds: duration,
         paused,
         volume,
+        buffering: paused_for_cache || seeking,
     })
 }
 
