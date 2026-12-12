@@ -947,6 +947,8 @@ mod tests {
                 direct_file: true,
             }],
             resource_id: Some("res1".to_string()),
+            file_idx: None,
+            seeders: None,
         };
         assert_eq!(min_stream_cookie_expiry(&[release]), None);
     }
@@ -975,6 +977,8 @@ mod tests {
                 direct_file: true,
             }],
             resource_id: Some("res1".to_string()),
+            file_idx: None,
+            seeders: None,
         };
         assert_eq!(
             min_stream_cookie_expiry(&[release]),

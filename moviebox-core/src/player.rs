@@ -150,8 +150,37 @@ pub fn command(
     tracker: Option<(&str, &str, usize, usize)>,
     max_height: Option<u64>,
 ) -> Command {
+    command_with_extra_args(
+        kind,
+        url,
+        subtitle,
+        headers,
+        window,
+        resume_seconds,
+        tracker,
+        max_height,
+        &[],
+    )
+}
+
+/// Like `command`, with extra mpv options inserted BEFORE the media URL.
+/// (mpv treats options placed after the file as playlist entries, so
+/// appending --input-ipc-server/--alang after the URL silently does
+/// nothing — verified against mpv 0.37.)
+#[allow(clippy::too_many_arguments)]
+pub fn command_with_extra_args(
+    kind: PlayerKind,
+    url: &str,
+    subtitle: Option<&str>,
+    headers: &[(String, String)],
+    window: Option<(u32, u32)>,
+    resume_seconds: Option<u64>,
+    tracker: Option<(&str, &str, usize, usize)>,
+    max_height: Option<u64>,
+    extra_mpv_args: &[String],
+) -> Command {
     match kind {
-        PlayerKind::Mpv => mpv_command(
+        PlayerKind::Mpv => mpv_command_impl(
             url,
             subtitle,
             headers,
@@ -160,6 +189,7 @@ pub fn command(
             resume_seconds,
             tracker,
             max_height,
+            extra_mpv_args,
         ),
         PlayerKind::Iina => iina_command(
             url,
@@ -447,6 +477,31 @@ fn mpv_command(
     tracker: Option<(&str, &str, usize, usize)>,
     max_height: Option<u64>,
 ) -> Command {
+    mpv_command_impl(
+        url,
+        subtitle,
+        headers,
+        iina,
+        window,
+        resume_seconds,
+        tracker,
+        max_height,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mpv_command_impl(
+    url: &str,
+    subtitle: Option<&str>,
+    headers: &[(String, String)],
+    iina: bool,
+    window: Option<(u32, u32)>,
+    resume_seconds: Option<u64>,
+    tracker: Option<(&str, &str, usize, usize)>,
+    max_height: Option<u64>,
+    extra_args: &[String],
+) -> Command {
     let fallback = if cfg!(target_os = "windows") {
         "mpv.exe"
     } else {
@@ -553,6 +608,9 @@ fn mpv_command(
         command.arg(format!("{opt}={sub_path}"));
     }
 
+    for arg in extra_args {
+        command.arg(arg);
+    }
     if is_flatpak_executable(&executable) && (url.starts_with('/') || url.starts_with("file://")) {
         command.arg("@@").arg(url).arg("@@");
     } else {
@@ -2208,6 +2266,39 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         assert!(args.contains(&"--no-one-instance".to_string()));
         assert!(!args.contains(&"--play-and-exit".to_string()));
+    }
+
+    #[test]
+    fn test_mpv_extra_args_come_before_url() {
+        // mpv ignores options after the file (treats them as playlist
+        // entries); IPC/alang must precede the URL. Verified vs 0.37.
+        let extra = vec![
+            "--input-ipc-server=/tmp/moviebox.sock".to_string(),
+            "--alang=hin,hi,eng,en".to_string(),
+        ];
+        let cmd = command_with_extra_args(
+            PlayerKind::Mpv,
+            "https://example.com/movie.mkv",
+            None,
+            &[],
+            None,
+            None,
+            None,
+            None,
+            &extra,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let url_pos = args
+            .iter()
+            .position(|a| a == "https://example.com/movie.mkv")
+            .expect("url present");
+        for opt in &extra {
+            let pos = args.iter().position(|a| a == opt).expect("extra arg present");
+            assert!(pos < url_pos, "{opt} must come before the URL");
+        }
     }
 
     #[test]
