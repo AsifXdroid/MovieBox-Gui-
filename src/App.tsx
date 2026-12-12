@@ -2203,6 +2203,12 @@ export default function App() {
     releaseOverride?: Release | null,
     allowPreview = false,
     internal = false,
+    // Auto-recovery state (mirror resolution is flaky — 2026-12-12 a
+    // 4KHDHub episode failed twice, then played on the third manual
+    // try; the app must do those retries itself): retry the same
+    // release twice, then fall back to the next best source, and only
+    // then show an error with a Retry button.
+    recovery: { sameTries: number; triedUrls: string[] } = { sameTries: 0, triedUrls: [] },
   ) => {
     if ((!internal && launchingPlayerRef.current) || detailsLoading) return
     let rel = releaseOverride ?? selectedRelease
@@ -2228,9 +2234,9 @@ export default function App() {
     // Declared outside the try so the catch can stop the stream if the
     // player fails to launch after it started.
     let directUrl: string | null = null
+    let allReleases = releases
     try {
       let activeSub = selectedSubtitle
-      let allReleases = releases
       if (!rel) {
         const siblings = item.dubs.map((x) => x.subject_id)
         const streamSeq = ++streamSeqRef.current
@@ -2401,7 +2407,55 @@ export default function App() {
         setTorrentActive(false)
         void stopTorrentStream().catch(() => {})
       }
-      if (detailSeq === detailSeqRef.current) showToast(String(e))
+      if (detailSeq !== detailSeqRef.current) return
+      // Auto-recovery: never dead-end on a flaky mirror. Retry the
+      // same release twice with short backoff, then the next best
+      // source across providers; only then a plain error + Retry.
+      const currentUrl = rel?.mirrors[0]?.resolver_url
+      if (rel && !directUrl && recovery.sameTries < 2) {
+        showToast('Trying again…')
+        await new Promise((r) => window.setTimeout(r, 800 * (recovery.sameTries + 1)))
+        if (detailSeq !== detailSeqRef.current) return
+        await handlePlay(rel, allowPreview, true, {
+          sameTries: recovery.sameTries + 1,
+          triedUrls: recovery.triedUrls,
+        })
+        return
+      }
+      if (rel && !directUrl && recovery.triedUrls.length < 4) {
+        const tried = new Set([...recovery.triedUrls, ...(currentUrl ? [currentUrl] : [])])
+        const pools: { owner: SwitchCandidate | null; rel: Release }[] = [
+          ...allReleases.map((r) => ({ owner: null, rel: r })),
+          ...[...alternatives, ...drawerAlternatives]
+            .filter((c) => c.provider !== prov)
+            .flatMap((c) => c.releases.map((r) => ({ owner: c, rel: r }))),
+        ]
+        const nextBest = pools
+          .filter(
+            (x) =>
+              !tried.has(x.rel.mirrors[0]?.resolver_url ?? '') &&
+              (allowPreview || previewAcked || !isPreviewRelease(x.rel)),
+          )
+          .sort((a, b) => sourceScore(b.rel) - sourceScore(a.rel))[0]
+        if (nextBest) {
+          showToast(
+            `That source didn't work — trying ${providerLabel(nextBest.owner?.provider ?? prov)} ${nextBest.rel.quality ?? ''}`.trim(),
+          )
+          if (nextBest.owner) handlePickCandidateRelease(nextBest.owner, nextBest.rel)
+          else setSelectedRelease(nextBest.rel)
+          await handlePlay(nextBest.rel, allowPreview, true, {
+            sameTries: 0,
+            triedUrls: [...tried],
+          })
+          return
+        }
+      }
+      setConfirmAction({
+        title: "Couldn't play this title",
+        body: `${String(e)} We retried automatically and tried the other sources. Check your connection, then retry.`,
+        confirmLabel: 'Retry',
+        onConfirm: () => void handlePlay(rel, allowPreview),
+      })
     } finally {
       launchingPlayerRef.current = false
       setLaunchingPlayer(false)
@@ -2547,7 +2601,10 @@ export default function App() {
     handlePlayPrevEpisodeRef.current = handlePlayPrevEpisode
   })
 
-  const handleDownload = async (releaseOverride?: Release) => {
+  const handleDownload = async (
+    releaseOverride?: Release,
+    recovery: { sameTries: number; triedUrls: string[] } = { sameTries: 0, triedUrls: [] },
+  ) => {
     if (!inTauri) {
       showToast('Launch via Tauri to download media')
       return
@@ -2573,7 +2630,39 @@ export default function App() {
         showToast(`Download started: ${item.title}`)
         setPage('downloads')
       } catch (e) {
-        showToast(String(e))
+        // Same flaky-mirror recovery as Play: retry twice, then the
+        // next best release, only then a plain error with Retry.
+        if (recovery.sameTries < 2) {
+          showToast('Trying again…')
+          await new Promise((r) => window.setTimeout(r, 800 * (recovery.sameTries + 1)))
+          await handleDownload(rel, { ...recovery, sameTries: recovery.sameTries + 1 })
+          return
+        }
+        const tried = new Set([
+          ...recovery.triedUrls,
+          ...(rel.mirrors[0]?.resolver_url ? [rel.mirrors[0].resolver_url] : []),
+        ])
+        const nextBest =
+          recovery.triedUrls.length < 4
+            ? releases
+                .filter(
+                  (r) =>
+                    !tried.has(r.mirrors[0]?.resolver_url ?? '') && !isPreviewRelease(r),
+                )
+                .sort((a, b) => sourceScore(b) - sourceScore(a))[0]
+            : undefined
+        if (nextBest) {
+          showToast(`That source didn't work — trying ${nextBest.quality ?? 'another source'}`)
+          setSelectedRelease(nextBest)
+          await handleDownload(nextBest, { sameTries: 0, triedUrls: [...tried] })
+          return
+        }
+        setConfirmAction({
+          title: "Couldn't download this title",
+          body: `${String(e)} We retried automatically and tried the other sources. Check your connection, then retry.`,
+          confirmLabel: 'Retry',
+          onConfirm: () => void handleDownload(rel),
+        })
       }
     }
     // A preview copy is only 15 minutes — never file it as the full
