@@ -292,6 +292,121 @@ impl Release {
     pub fn direct_url(&self) -> Option<&str> {
         self.mirrors.first().map(|m| m.resolver_url.as_str())
     }
+
+    /// True when this release is a capped MovieBox preview (a ~15-minute
+    /// `/preview/` DASH stream). The backend tags such releases with
+    /// `" [Preview]"` in the filename and mirror labels (see
+    /// `providers/moviebox/adapt.rs`), so all three signals count here.
+    /// This is the single definition of "preview" — the MovieBox sort, the
+    /// `play_media` quality options and the frontend auto-pick / warning
+    /// all use it, so "preview" can never again mean different things in
+    /// different places.
+    pub fn is_preview(&self) -> bool {
+        self.direct_url()
+            .is_some_and(|u| u.to_ascii_lowercase().contains("/preview/"))
+            || self.filename.contains("[Preview]")
+            || self.mirrors.iter().any(|m| m.label.contains("[Preview]"))
+    }
+
+    /// True when this release is a full-length stream (i.e. not a preview).
+    pub fn is_full_length(&self) -> bool {
+        !self.is_preview()
+    }
+
+    /// True when this release is a torrent (magnet) stream: its mirror URL
+    /// is a `magnet:` URI and/or its mirror label carries `[Torrent]`.
+    /// Such releases must NEVER be handed to ExoPlayer/MPV/VLC — they play
+    /// only via an external torrent app (`open_magnet`) or, with a debrid
+    /// key configured, as the HTTP links Torrentio returns instead.
+    /// This is the single definition of "torrent" — the `play_media`
+    /// quality-options loop, the frontend Play button and the TUI all use
+    /// it, so a magnet can never again silently reach a player.
+    pub fn is_torrent(&self) -> bool {
+        self.direct_url()
+            .is_some_and(|u| u.starts_with("magnet:"))
+            || self
+                .mirrors
+                .iter()
+                .any(|m| m.label.contains("[Torrent]"))
+    }
+}
+
+/// Why the switcher left the preferred provider (design Part 3 §1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwitchReason {
+    /// Every release on the preferred provider is a capped preview.
+    PreviewOnly,
+    /// The preferred provider returned no streams for this episode.
+    NoStreams,
+    /// The preferred provider errored (network / rate-limit / timeout) — it
+    /// is unreachable, not missing, so the switch is a fallback, not a
+    /// verdict that the title is absent there.
+    PreferredUnreachable,
+}
+
+/// One provider's match for a title, with the releases that prove it is
+/// playable. Serialised to the frontend for the "Also available on" drawer
+/// and the inline ambiguous-match confirm.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SwitchCandidate {
+    pub provider: ProviderKind,
+    pub details: MediaDetails,
+    pub releases: Vec<Release>,
+    pub confidence: f32,
+}
+
+/// Structured "no provider has it" outcome (design Part 3 §6). `checked` is
+/// every provider actually searched; `unreachable` is providers that errored
+/// (network / rate-limit / timeout — never treated as "missing"); `unchecked`
+/// is providers the ~12 s budget ran out before trying.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoProviderInfo {
+    pub checked: Vec<ProviderKind>,
+    pub preview_only: bool,
+    pub unreachable: Vec<ProviderKind>,
+    #[serde(default)]
+    pub unchecked: Vec<ProviderKind>,
+}
+
+/// Outcome of `MovieBoxService::resolve_playable_source`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SwitchOutcome {
+    /// The preferred provider has a full-length release — stay, no switch.
+    Stayed { releases: Vec<Release> },
+    /// Confident match (≥ 0.90) on another provider — auto-switched.
+    Switched {
+        candidate: SwitchCandidate,
+        reason: SwitchReason,
+        alternatives: Vec<SwitchCandidate>,
+    },
+    /// Best match is 0.70–0.89 — never auto-play; the frontend asks once
+    /// inline and plays only on confirmation.
+    NeedsConfirmation {
+        candidate: SwitchCandidate,
+        alternatives: Vec<SwitchCandidate>,
+    },
+    /// No provider has a playable full-length copy.
+    NotFound {
+        info: NoProviderInfo,
+        /// The preferred provider's releases when they exist but are all
+        /// previews — the frontend offers "Play the 15-min preview anyway"
+        /// (and a full-480p download where one exists) from these.
+        preview_releases: Vec<Release>,
+    },
+}
+
+impl SwitchOutcome {
+    /// Releases to show / play for this outcome, if any.
+    pub fn releases(&self) -> &[Release] {
+        match self {
+            Self::Stayed { releases } => releases,
+            Self::Switched { candidate, .. } => &candidate.releases,
+            Self::NeedsConfirmation { .. } => &[],
+            Self::NotFound { preview_releases, .. } => preview_releases,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -489,6 +604,94 @@ mod tests {
         assert_eq!(make_release(Some("2160p")).resolution_u64(), 2160);
         assert_eq!(make_release(Some("1080p")).resolution_u64(), 1080);
         assert_eq!(make_release(None).resolution_u64(), 1080);
+    }
+
+    #[test]
+    fn test_release_is_preview() {
+        let make_release = |filename: &str, url: Option<&str>, label: Option<&str>| Release {
+            provider: ProviderKind::MovieBox,
+            filename: filename.to_string(),
+            quality: Some("1080p".to_string()),
+            codec: None,
+            language: None,
+            size_bytes: None,
+            season: None,
+            episode: None,
+            mirrors: url
+                .map(|u| SourceMirror {
+                    label: label.unwrap_or("Direct").to_string(),
+                    resolver_url: u.to_string(),
+                    headers: Vec::new(),
+                    direct_file: false,
+                })
+                .into_iter()
+                .collect(),
+            resource_id: None,
+        };
+
+        // Preview DASH URL.
+        let preview_url = make_release(
+            "Tenet 2020 1080p.mkv",
+            Some("https://cdn.example.com/preview/abc/index.mpd"),
+            None,
+        );
+        assert!(preview_url.is_preview());
+        assert!(!preview_url.is_full_length());
+
+        // /PREVIEW/ matches case-insensitively.
+        let preview_upper = make_release(
+            "Tenet 2020 1080p.mkv",
+            Some("https://cdn.example.com/PREVIEW/abc/index.mpd"),
+            None,
+        );
+        assert!(preview_upper.is_preview());
+
+        // [Preview] tag in the filename (backend tagging in adapt.rs).
+        let preview_name = make_release(
+            "Tenet 2020 1080p [Preview].mkv",
+            Some("https://cdn.example.com/low/abc.mp4"),
+            None,
+        );
+        assert!(preview_name.is_preview());
+
+        // [Preview] tag on a mirror label (adapt.rs tags those too).
+        let preview_label = make_release(
+            "Tenet 2020 1080p.mkv",
+            Some("https://cdn.example.com/low/abc.mp4"),
+            Some("CDN 1080p [Preview]"),
+        );
+        assert!(preview_label.is_preview());
+
+        // Plain full-length stream.
+        let full = make_release(
+            "Tenet 2020 480p.mp4",
+            Some("https://cdn.example.com/low/abc.mp4"),
+            None,
+        );
+        assert!(!full.is_preview());
+        assert!(full.is_full_length());
+
+        // Multi-resolution release: preview status is independent of quality.
+        let multi_preview = Release {
+            quality: Some("multi".to_string()),
+            ..make_release(
+                "Tenet 2020 [Preview].mkv",
+                Some("https://cdn.example.com/preview/abc/index.mpd"),
+                None,
+            )
+        };
+        assert!(multi_preview.is_multi_resolution());
+        assert!(multi_preview.is_preview());
+        let multi_full = Release {
+            quality: Some("multi".to_string()),
+            ..make_release(
+                "Tenet 2020.mkv",
+                Some("https://cdn.example.com/low/abc.mp4"),
+                None,
+            )
+        };
+        assert!(multi_full.is_multi_resolution());
+        assert!(multi_full.is_full_length());
     }
 
     #[test]
