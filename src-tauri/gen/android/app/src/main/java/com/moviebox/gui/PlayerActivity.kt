@@ -871,7 +871,8 @@ class PlayerActivity : AppCompatActivity() {
       .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, index))
     val lang = language?.takeIf { it.isNotEmpty() && it != "und" }
     if (lang != null) builder.setPreferredAudioLanguage(lang)
-    if (!rawLabel.isNullOrBlank()) builder.setPreferredAudioLabels(arrayOf(rawLabel))
+    // Media3 1.5.1 has no setPreferredAudioLabels on the parameters
+    // builder (preview #42 failed on it) — language preference only.
     selector.parameters = builder.build()
     audioPrefs().edit().apply {
       if (lang != null) putString("pref_audio_language", lang)
@@ -1370,17 +1371,14 @@ class PlayerActivity : AppCompatActivity() {
     val renderersFactory = DefaultRenderersFactory(this)
       .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
 
-    val prefAudioLabel = audioPrefs().getString("pref_audio_label", null)
     val selector = DefaultTrackSelector(this).apply {
-      val builder = buildUponParameters()
+      parameters = buildUponParameters()
         .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !captionsEnabled)
         // Auto-select the remembered language (Hindi by default)
-        // whenever the file has that track.
+        // whenever the file has that track. Language only: Media3
+        // 1.5.1's builder has no preferred-labels method (#42).
         .setPreferredAudioLanguage(preferredAudioLanguage())
-      if (!prefAudioLabel.isNullOrBlank()) {
-        builder.setPreferredAudioLabels(arrayOf(prefAudioLabel))
-      }
-      parameters = builder.build()
+        .build()
     }
     trackSelector = selector
 
