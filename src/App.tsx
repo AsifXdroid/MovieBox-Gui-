@@ -90,7 +90,6 @@ import {
   saveUpdateSettings,
   saveWatchProgress,
   searchMedia,
-  setAddonDebrid,
   setProviderPin,
   startDownload,
   startTorrentStream,
@@ -110,6 +109,7 @@ import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
 import { AppUpdateCard, UpdateNotificationPopup, isNewerVersion } from './components/AppUpdate'
 import {
+  ProminentBackButton,
   SettingsNote,
   SettingsOptionRow,
   SettingsRow,
@@ -241,6 +241,59 @@ const parseDurationSeconds = (d: string | null | undefined): number | null => {
   const total = (h ? Number(h[1]) * 3600 : 0) + (m ? Number(m[1]) * 60 : 0)
   return total > 0 ? total : null
 }
+// Odometer digit for the torrent countdown: one digit column.
+// Unchanged digits keep the same key, so they stay perfectly
+// still; a changed digit rolls down out (old) while the new one
+// rolls in from above. 14 -> 13: the '1' never moves, only the
+// units roll. 10 -> 9: the tens column collapses as its '1' rolls
+// away and the units '0' rolls to '9'.
+function RollingDigit({
+  digit,
+  collapseWhenBlank = false,
+}: {
+  digit: string | null
+  collapseWhenBlank?: boolean
+}) {
+  return (
+    <span
+      className="relative inline-block h-[1em] overflow-hidden leading-none"
+      style={{
+        width: collapseWhenBlank && digit === null ? '0em' : '0.62em',
+        transition: 'width 0.3s ease-in-out',
+      }}
+    >
+      <AnimatePresence mode="popLayout" initial={false}>
+        {digit !== null && (
+          <motion.span
+            key={digit}
+            initial={{ y: '-100%' }}
+            animate={{ y: 0 }}
+            exit={{ y: '100%' }}
+            transition={{ duration: 0.3, ease: 'easeInOut' }}
+            className="absolute inset-0 flex items-center justify-center"
+          >
+            {digit}
+          </motion.span>
+        )}
+      </AnimatePresence>
+    </span>
+  )
+}
+
+// Odometer-style countdown: tens and units are separate rolling
+// columns, so only the digit that actually changes moves.
+function CountdownOdometer({ value }: { value: number }) {
+  const v = Math.max(0, value)
+  const tens = v >= 10 ? String(Math.floor(v / 10)) : null
+  const units = String(v % 10)
+  return (
+    <span className="mt-0.5 flex justify-center font-mono text-5xl font-semibold text-white tabular-nums leading-none">
+      <RollingDigit digit={tens} collapseWhenBlank />
+      <RollingDigit digit={units} />
+    </span>
+  )
+}
+
 // Colorful popcorn bucket with kernels popping out — same artwork
 // as the Android player's loading screen, as inline SVG + CSS
 // animation (see .popcorn-kernel in index.css).
@@ -252,14 +305,21 @@ function PopcornAnimation({
   className?: string
 }) {
   const clipId = useId().replace(/:/g, '')
+  // One kernel pops per beat: dx/dy set the arc out of the bucket,
+  // rot the spin in the air, delay staggers them one by one.
   const kernels = [
-    { cx: 34, dx: '-26px', delay: '0s' },
-    { cx: 44, dx: '-13px', delay: '0.26s' },
-    { cx: 52, dx: '0px', delay: '0.52s' },
-    { cx: 60, dx: '13px', delay: '0.78s' },
-    { cx: 70, dx: '26px', delay: '1.04s' },
-    { cx: 39, dx: '-19px', delay: '1.3s' },
-    { cx: 65, dx: '19px', delay: '1.56s' },
+    { cx: 34, dx: '-30px', dy: '-46px', rot: '-65deg', delay: '0s' },
+    { cx: 44, dx: '-16px', dy: '-52px', rot: '-35deg', delay: '0.28s' },
+    { cx: 52, dx: '0px', dy: '-56px', rot: '0deg', delay: '0.56s' },
+    { cx: 60, dx: '16px', dy: '-50px', rot: '35deg', delay: '0.84s' },
+    { cx: 70, dx: '30px', dy: '-44px', rot: '65deg', delay: '1.12s' },
+    { cx: 39, dx: '-22px', dy: '-38px', rot: '-50deg', delay: '1.4s' },
+    { cx: 65, dx: '22px', dy: '-40px', rot: '50deg', delay: '1.68s' },
+  ]
+  const steam = [
+    { cx: 40, sx: '-6px', delay: '0s' },
+    { cx: 52, sx: '0px', delay: '0.66s' },
+    { cx: 64, sx: '6px', delay: '1.33s' },
   ]
   const mound: [number, number, number][] = [
     [30, 46, 8],
@@ -294,7 +354,20 @@ function PopcornAnimation({
           <path d="M20 46 L84 46 L76 96 L28 96 Z" />
         </clipPath>
       </defs>
-      <ellipse cx={52} cy={97} rx={30} ry={4} fill="#000000" opacity={0.35} />
+      <ellipse cx={52} cy={97} rx={30} ry={4} fill="#000000" opacity={0.35} className="popcorn-shadow" />
+      {steam.map((puff, i) => (
+        <circle
+          key={`steam-${i}`}
+          cx={puff.cx}
+          cy={34}
+          r={5}
+          fill="#FFFFFF"
+          className="popcorn-steam"
+          style={
+            { animationDelay: puff.delay, '--sx': puff.sx } as React.CSSProperties
+          }
+        />
+      ))}
       {kernels.map((k, i) => (
         <g
           key={i}
@@ -303,6 +376,8 @@ function PopcornAnimation({
             {
               animationDelay: k.delay,
               '--dx': k.dx,
+              '--dy': k.dy,
+              '--rot': k.rot,
             } as React.CSSProperties
           }
         >
@@ -310,7 +385,15 @@ function PopcornAnimation({
         </g>
       ))}
       <g className="popcorn-bucket">
-        {mound.map(([cx, cy, r], i) => kernel(cx, cy, r, `m${i}`))}
+        {mound.map(([cx, cy, r], i) => (
+          <g
+            key={`mound-${i}`}
+            className="popcorn-mound"
+            style={{ animationDelay: `${i * 0.14}s` } as React.CSSProperties}
+          >
+            {kernel(cx, cy, r, `m${i}`)}
+          </g>
+        ))}
         <g clipPath={`url(#${clipId})`}>
           {[0, 1, 2, 3, 4, 5, 6].map((i) => (
             <rect
@@ -412,7 +495,6 @@ function HistoryCard({
   selectionMode,
   selected,
   onOpen,
-  onRemove,
   onLongPress,
   onToggleSelect,
 }: {
@@ -421,7 +503,6 @@ function HistoryCard({
   selectionMode: boolean
   selected: boolean
   onOpen: () => void
-  onRemove: () => void
   onLongPress: () => void
   onToggleSelect: () => void
 }) {
@@ -502,7 +583,10 @@ function HistoryCard({
               ? 'Series'
               : 'Movie'}
         </span>
-        {selectionMode ? (
+        {/* No permanent per-card X in normal mode: delete is only via
+            long-press to enter select mode (circle/check + header trash).
+            The select circle appears only while selectionMode is on. */}
+        {selectionMode && (
           <span
             className={`w-6 h-6 rounded-full border flex items-center justify-center shrink-0 ${
               selected
@@ -512,20 +596,6 @@ function HistoryCard({
           >
             <Check className="w-3.5 h-3.5" strokeWidth={2.6} />
           </span>
-        ) : (
-          <button
-            type="button"
-            aria-label={`Remove ${item.title} from history`}
-            title="Remove from history"
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => {
-              e.stopPropagation()
-              onRemove()
-            }}
-            className="w-7 h-7 rounded-full bg-black/70 border border-white/[0.12] text-zinc-200 hover:text-rose-300 flex items-center justify-center shrink-0 transition-colors"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
         )}
       </div>
       <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 opacity-0 group-hover:opacity-100 scale-75 group-hover:scale-100 transition-[transform,opacity] duration-300 w-11 h-11 rounded-full bg-white text-[#08090A] flex items-center justify-center shadow-2xl pointer-events-none">
@@ -539,13 +609,20 @@ function HistoryCard({
           {providerLabel(item.provider)}
           {watched ? ` · ${watched}` : ''}
         </p>
-        <p className="font-mono text-[10px] text-zinc-400 truncate">
-          {item.completed
-            ? 'Finished'
-            : remaining
-              ? `${remaining} · resume ${formatClock(item.progress_seconds)}`
-              : item.formatted_progress}
-        </p>
+        {item.completed ? (
+          <p className="font-mono text-[10px] text-zinc-400">Finished</p>
+        ) : remaining ? (
+          /* Two short lines, never truncated: the single-line
+             "1h 16m left · resume 26:xx" was ~25 mono chars and clipped
+             mid-time ("resume 26...") at 2-col card width. Each line
+             here is <= 13 chars, so the full resume time always shows. */
+          <p className="font-mono text-[10px] leading-relaxed text-zinc-400">
+            <span className="block">{remaining}</span>
+            <span className="block">resume {formatClock(item.progress_seconds)}</span>
+          </p>
+        ) : (
+          <p className="font-mono text-[10px] text-zinc-400 truncate">{item.formatted_progress}</p>
+        )}
         <div className="h-1 rounded-full bg-white/20 overflow-hidden mt-2">
           <div
             className={`h-full rounded-full ${item.completed ? 'bg-emerald-400' : 'bg-white'}`}
@@ -1096,43 +1173,6 @@ function PickerRow({
   )
 }
 
-// Chunk 3: one-tap Stremio addon presets. Torrentio is free with no key;
-// MediaFusion and Comet need setup / a debrid key — the UI labels them so.
-// Manifest URLs match the backend presets in
-// moviebox-core/src/providers/addons/models.rs.
-const ADDON_PRESETS: { id: string; name: string; needsSetup: boolean; blurb: string }[] = [
-  {
-    id: 'torrentio',
-    name: 'Torrentio',
-    needsSetup: false,
-    blurb: 'Free, no key. Full-length torrent streams.',
-  },
-  {
-    id: 'mediafusion',
-    name: 'MediaFusion',
-    needsSetup: true,
-    blurb: 'Needs setup — no streams until configured.',
-  },
-  {
-    id: 'comet',
-    name: 'Comet',
-    needsSetup: true,
-    blurb: 'Needs setup / debrid — needs a key to serve streams.',
-  },
-]
-
-const DEBRID_PROVIDERS: { id: string; label: string }[] = [
-  { id: 'realdebrid', label: 'RealDebrid' },
-  { id: 'premiumize', label: 'Premiumize' },
-  { id: 'alldebrid', label: 'AllDebrid' },
-  { id: 'debridlink', label: 'DebridLink' },
-  { id: 'easydebrid', label: 'EasyDebrid' },
-  { id: 'offcloud', label: 'Offcloud' },
-  { id: 'torbox', label: 'TorBox' },
-  { id: 'putio', label: 'Put.io' },
-  { id: 'highway', label: 'HighWay' },
-]
-
 // localStorage key for the update version the user dismissed with "Not now".
 // A dismissal only hides that one version: a later check that finds a newer
 // latest_version no longer matches, so the notice comes back on its own.
@@ -1155,7 +1195,6 @@ type SettingsView =
   | 'provider'
   | 'speed'
   | 'quality'
-  | 'debrid'
   | 'addons'
   | 'favorites'
   | 'storage'
@@ -1516,13 +1555,8 @@ export default function App() {
   // Chunk 3: installed Stremio addons (Settings → Stream Addons).
   const [addons, setAddons] = useState<UiAddon[]>([])
   const [addonsLoading, setAddonsLoading] = useState(false)
-  const [debridProvider, setDebridProvider] = useState('realdebrid')
-  // The key is held only in this input while the user types it; it is sent
-  // once to set_addon_debrid and never stored, logged or toasted.
-  const [debridKey, setDebridKey] = useState('')
-  // Track 1: Settings sub-screen state + debrid key-screen validation.
+  // Track 1: Settings sub-screen state.
   const [settingsView, setSettingsView] = useState<SettingsView>('main')
-  const [debridError, setDebridError] = useState<string | null>(null)
   // Downloaded-library totals for the "Storage used" row (loaded when
   // Settings opens; no backend cache command exists, so there is no
   // clear-cache action to wire — see the Storage sub-screen).
@@ -1725,19 +1759,8 @@ export default function App() {
     })
   }
 
-  // Per-item remove only — no clear-all (standing rule).
-  const removeSingleHistory = (item: UiHistoryItem) => {
-    const k = historyKeyOf(item)
-    setHistoryItems((prev) => prev.filter((h) => historyKeyOf(h) !== k))
-    setSelectedHistoryKeys((prev) => prev.filter((x) => x !== k))
-    if (!inTauri) return
-    removeHistoryItem(item.provider, item.subject_id, item.season, item.episode).catch(
-      () => {
-        getHistory().then(setHistoryItems).catch(() => {})
-        showToast('Could not remove history entry')
-      },
-    )
-  }
+  // Delete is select-mode only (long-press a card) — no per-card X,
+  // and no clear-all (standing rule).
 
   // Track mobile viewport & soft keyboard height via visualViewport so the
   // Home search bar slides to the top and results remain visible above the keyboard.
@@ -3535,7 +3558,6 @@ export default function App() {
     a.manifest_url.toLowerCase().includes('torrentio'),
   ) ?? null
   const torrentioInstalled = torrentioAddon !== null
-  const debridStatus = torrentioAddon?.debrid_provider ? 'Connected' : 'Not connected'
 
   const handleToggleTorrentio = async () => {
     if (!inTauri) {
@@ -3682,43 +3704,6 @@ export default function App() {
     })
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [inTauri])
-
-  const handleInstallPreset = async (presetId: string, presetName: string) => {
-    if (!inTauri) {
-      showToast('Preview mode: install addons in the Tauri app')
-      return
-    }
-    try {
-      setAddons(await installAddonPreset(presetId))
-      showToast(`${presetName} installed`)
-    } catch (e) {
-      showToast(String(e))
-    }
-  }
-
-  const handleSaveDebrid = async (addon: UiAddon) => {
-    if (!inTauri) return
-    try {
-      // The key travels once to the backend, which stores it inside the
-      // manifest URL only. It is never shown, logged or toasted here.
-      setAddons(await setAddonDebrid(addon.manifest_url, debridProvider, debridKey))
-      setDebridKey('')
-      showToast(`Debrid key saved for ${addon.name} — streams will now play in-app`)
-    } catch (e) {
-      showToast(String(e))
-    }
-  }
-
-  const handleClearDebrid = async (addon: UiAddon) => {
-    if (!inTauri) return
-    try {
-      setAddons(await setAddonDebrid(addon.manifest_url, debridProvider, ''))
-      setDebridKey('')
-      showToast(`Debrid key removed for ${addon.name}`)
-    } catch (e) {
-      showToast(String(e))
-    }
-  }
 
   const handleRemoveAddon = async (addon: UiAddon) => {
     if (!inTauri) return
@@ -4508,12 +4493,11 @@ export default function App() {
           {selectedCatalog ? (
             /* Detail View */
             <motion.div key={viewKey} {...PAGE_TRANSITION} className="max-w-4xl w-full min-w-0 mx-auto pt-8 pb-10 sm:pb-0">
-              <button
-                onClick={closeDetail}
-                className="text-xs text-[#8A8F98] hover:text-white mb-6 inline-flex items-center gap-1.5 transition-colors"
-              >
-                ← Back
-              </button>
+              {/* Prominent icon-only back button (global rule) — no
+                  "Back" / parent-page text next to it. */}
+              <div className="mb-6">
+                <ProminentBackButton onBack={closeDetail} />
+              </div>
 
               <LiquidGlass radius={34} bezelWidth={22} className="p-5 sm:p-8" refract={false}>
                 {/* items-stretch (not items-center) on mobile: with a
@@ -4958,11 +4942,10 @@ export default function App() {
                     {selectedRelease && isTorrentRelease(selectedRelease) && !streamsLoading && (
                       <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
-                          Torrent stream — it plays inside MovieBox. Small files
+                          Torrent stream — it plays inside Playora. Small files
                           (up to 5 GB) can stream over mobile data; big files
                           need Wi-Fi, and on mobile data they open in a torrent
-                          app instead. With a debrid key for Torrentio in
-                          Settings → Stream Addons it also plays inside MovieBox.
+                          app instead.
                         </p>
                       </div>
                     )}
@@ -5273,7 +5256,7 @@ export default function App() {
               </LiquidGlass>
             </motion.div>
           ) : page === 'home' ? (
-            /* First Screen: Full Blank Canvas + Big MovieBox Logo + Centered Glass Search Bar
+            /* First Screen: Full Blank Canvas + Big Playora Logo + Centered Glass Search Bar
                (on mobile when keyboard opens, logo collapses and search slides to the top) */
             <motion.div
               key="home"
@@ -5293,7 +5276,7 @@ export default function App() {
                 className="text-center overflow-hidden pointer-events-none shrink-0"
               >
                 <h1 className="text-6xl sm:text-7xl font-semibold tracking-[-0.045em] bg-gradient-to-b from-white via-white to-zinc-500 bg-clip-text text-transparent pb-1">
-                  MovieBox
+                  Playora
                 </h1>
               </motion.div>
 
@@ -6030,48 +6013,50 @@ export default function App() {
             <motion.div
               key="history"
               {...PAGE_TRANSITION}
-              className="max-w-5xl mx-auto pt-8 space-y-5"
+              /* pb-24: the last grid row must end fully above the floating
+                 bottom nav at max scroll — on top of main's own bottom
+                 padding, so it can never slide under the nav pill. */
+              className="max-w-5xl mx-auto pt-8 pb-24 sm:pb-10 space-y-5"
             >
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-3">
-                  {isAndroid && (
+              {selectedHistoryKeys.length > 0 ? (
+                /* Selection-mode header: three clean zones, no crowding —
+                   Cancel left, count centred, red Delete right. Each
+                   button is 44px tall with breathing room, so nothing
+                   overlaps even at 360px wide. */
+                <div className="grid grid-cols-[1fr_auto_1fr] items-center gap-2 min-h-11">
+                  <div className="flex justify-start">
                     <button
-                      onClick={() => setPage('settings')}
-                      className="text-xs text-[#8A8F98] hover:text-white transition-colors"
+                      onClick={() => setSelectedHistoryKeys([])}
+                      className="min-h-11 px-3 -ml-3 text-sm text-[#8A8F98] hover:text-white transition-colors"
                     >
-                      ← Settings
+                      Cancel
                     </button>
-                  )}
-                  <h2 className="text-lg font-medium tracking-tight text-white">Watch History</h2>
+                  </div>
+                  <span className="text-xs font-normal text-[#8A8F98] whitespace-nowrap">
+                    {selectedHistoryKeys.length} selected
+                  </span>
+                  <div className="flex justify-end">
+                    <button
+                      onClick={deleteSelectedHistory}
+                      title="Delete selected history"
+                      aria-label="Delete selected history"
+                      className="min-h-11 px-4 rounded-full bg-rose-500/15 border border-rose-500/40 text-rose-300 hover:bg-rose-500/25 flex items-center gap-1.5 text-sm font-medium transition-colors"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                      Delete
+                    </button>
+                  </div>
                 </div>
-                <div className="flex items-center gap-3">
-                  {selectedHistoryKeys.length > 0 ? (
-                    <>
-                      <span className="font-mono text-[11px] text-white">
-                        {selectedHistoryKeys.length} selected
-                      </span>
-                      <button
-                        onClick={deleteSelectedHistory}
-                        title="Delete selected history"
-                        aria-label="Delete selected history"
-                        className="w-8 h-8 rounded-full liquid-glass-pill text-white hover:text-rose-300 flex items-center justify-center transition-colors"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                      <button
-                        onClick={() => setSelectedHistoryKeys([])}
-                        className="text-xs text-[#8A8F98] hover:text-white transition-colors"
-                      >
-                        Cancel
-                      </button>
-                    </>
-                  ) : (
-                    <span className="font-mono text-[11px] text-[#8A8F98]">
-                      {historyItems.length} entries
-                    </span>
-                  )}
+              ) : (
+                <div className="flex items-center gap-3 min-w-0">
+                  {/* Prominent icon-only back button (global rule) — no
+                      "Settings" label next to it. */}
+                  <ProminentBackButton onBack={() => setPage('settings')} />
+                  <h2 className="text-lg font-medium tracking-tight text-white truncate">
+                    Watch History
+                  </h2>
                 </div>
-              </div>
+              )}
 
               {historyLoading && historyItems.length === 0 ? (
                 <PopcornLoading size={76} label="Loading…" />
@@ -6093,7 +6078,6 @@ export default function App() {
                         selectionMode={selectedHistoryKeys.length > 0}
                         selected={selectedHistoryKeys.includes(k)}
                         onOpen={() => openHistoryEntry(item)}
-                        onRemove={() => removeSingleHistory(item)}
                         onLongPress={() => startHistorySelection(item)}
                         onToggleSelect={() => toggleHistorySelection(item)}
                       />
@@ -6528,16 +6512,6 @@ export default function App() {
                       }
                     />
                     <SettingsRow
-                      label="RealDebrid"
-                      value={debridStatus}
-                      hint="Optional, paid — you don't need it"
-                      chevron
-                      onClick={() => {
-                        setDebridError(null)
-                        setSettingsView('debrid')
-                      }}
-                    />
-                    <SettingsRow
                       label="More addons"
                       value={`${addons.length} installed`}
                       chevron
@@ -6594,7 +6568,7 @@ export default function App() {
 
                   <SettingsSection title="About">
                     <SettingsRow
-                      label="About MovieBox"
+                      label="About Playora"
                       value={`v${currentVersion}`}
                       chevron
                       onClick={() => setSettingsView('about')}
@@ -6666,7 +6640,7 @@ export default function App() {
                         />
                         <SettingsRow
                           label="Volume boost"
-                          hint="Swipe volume past 100% in the player, or set it in player settings"
+                          hint="Swipe volume past 100% in the player"
                         />
                         <SettingsRow
                           label="Captions"
@@ -6805,99 +6779,6 @@ export default function App() {
                     </>
                   )}
 
-                  {settingsView === 'debrid' && (
-                    <>
-                      <SettingsSubHeader title="RealDebrid" onBack={backFromSettingsView} />
-                      {!torrentioAddon ? (
-                        <>
-                          <SettingsNote>
-                            RealDebrid attaches to Torrentio — install Torrentio first,
-                            then add the key here.
-                          </SettingsNote>
-                          <button
-                            type="button"
-                            onClick={() => void handleInstallPreset('torrentio', 'Torrentio')}
-                            className="h-10 px-5 rounded-full bg-white text-[#08090A] text-xs font-medium self-start"
-                          >
-                            Install Torrentio
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <SettingsSection title="Debrid key">
-                            <SettingsRow label="Status" value={debridStatus} />
-                            {torrentioAddon.debrid_provider && (
-                              <SettingsRow
-                                label="Connected as"
-                                value={
-                                  DEBRID_PROVIDERS.find(
-                                    (p) => p.id === torrentioAddon.debrid_provider,
-                                  )?.label ?? torrentioAddon.debrid_provider
-                                }
-                              />
-                            )}
-                          </SettingsSection>
-                          {torrentioAddon.debrid_provider ? (
-                            <button
-                              type="button"
-                              onClick={() => void handleClearDebrid(torrentioAddon)}
-                              className="h-10 px-5 rounded-full border border-white/[0.12] text-xs text-white self-start"
-                            >
-                              Remove key
-                            </button>
-                          ) : (
-                            <div className="space-y-3 px-1">
-                              <div className="flex flex-wrap items-center gap-2">
-                                <select
-                                  value={debridProvider}
-                                  onChange={(e) => setDebridProvider(e.target.value)}
-                                  className="h-10 px-3 rounded-full bg-black/30 border border-white/[0.08] text-sm text-white"
-                                >
-                                  {DEBRID_PROVIDERS.map((p) => (
-                                    <option key={p.id} value={p.id}>
-                                      {p.label}
-                                    </option>
-                                  ))}
-                                </select>
-                                <input
-                                  type="password"
-                                  value={debridKey}
-                                  onChange={(e) => setDebridKey(e.target.value)}
-                                  placeholder="Paste your debrid API key"
-                                  autoComplete="off"
-                                  className="h-10 flex-1 min-w-[160px] px-4 rounded-full bg-black/30 border border-white/[0.08] text-sm text-white placeholder:text-[#8A8F98] outline-none"
-                                />
-                              </div>
-                              {debridError && (
-                                <p className="text-xs text-rose-300">{debridError}</p>
-                              )}
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (!debridKey.trim()) {
-                                    setDebridError('Paste a key first.')
-                                    return
-                                  }
-                                  setDebridError(null)
-                                  void handleSaveDebrid(torrentioAddon)
-                                }}
-                                className="h-10 px-5 rounded-full bg-white text-[#08090A] text-xs font-medium"
-                              >
-                                Save key
-                              </button>
-                              <SettingsNote>
-                                RealDebrid is a paid service — you don&apos;t need it. The
-                                key is stored on-device only, inside the addon&apos;s
-                                manifest URL. Free, keyless Torrentio keeps working
-                                without it.
-                              </SettingsNote>
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </>
-                  )}
-
                   {settingsView === 'addons' && (
                     <>
                       <SettingsSubHeader title="Stream addons" onBack={backFromSettingsView} />
@@ -6938,38 +6819,6 @@ export default function App() {
                             )}
                           </div>
                         ))}
-                      </SettingsSection>
-                      <SettingsSection title="Add a stream addon">
-                        {ADDON_PRESETS.filter((preset) => preset.id !== 'torrentio').map(
-                          (preset) => {
-                            const installed = addons.some(
-                              (a) =>
-                                a.manifest_url.toLowerCase().includes(preset.id) ||
-                                a.name.toLowerCase().includes(preset.id),
-                            )
-                            return (
-                              <SettingsRow
-                                key={preset.id}
-                                label={preset.name}
-                                hint={preset.blurb}
-                                value={installed ? 'Installed' : undefined}
-                                right={
-                                  !installed ? (
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        void handleInstallPreset(preset.id, preset.name)
-                                      }
-                                      className="h-8 px-4 rounded-full bg-white text-[#08090A] text-xs font-medium shrink-0"
-                                    >
-                                      Install
-                                    </button>
-                                  ) : undefined
-                                }
-                              />
-                            )
-                          },
-                        )}
                       </SettingsSection>
                     </>
                   )}
@@ -7055,7 +6904,7 @@ export default function App() {
                       </SettingsSection>
                       <SettingsNote>
                         There is no cache-clearing command yet — downloaded movies and
-                        series in the folder above are the only storage MovieBox uses.
+                        series in the folder above are the only storage Playora uses.
                       </SettingsNote>
                     </>
                   )}
@@ -7249,7 +7098,7 @@ export default function App() {
                                   onClick={() => void handleOpenInstallSettings()}
                                   className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-1.5"
                                 >
-                                  Allow installs from MovieBox
+                                  Allow installs from Playora
                                 </button>
                               )}
                             </div>
@@ -7329,10 +7178,9 @@ export default function App() {
 
                       <SettingsSection title="Torrents">
                         <SettingsNote>
-                          Torrents play inside MovieBox. Small files (up to 5 GB)
+                          Torrents play inside Playora. Small files (up to 5 GB)
                           can stream over mobile data; big files need Wi-Fi and
-                          open in a torrent app on mobile data instead. A debrid
-                          key also plays them inside MovieBox.
+                          open in a torrent app on mobile data instead.
                         </SettingsNote>
                       </SettingsSection>
                     </>
@@ -7436,14 +7284,14 @@ export default function App() {
                         <SettingsNote>
                           The Linux and Windows apps bundle the mpv media
                           player (mpv.io) as a separate program, controlled
-                          by MovieBox. mpv is licensed under the GNU General
+                          by Playora. mpv is licensed under the GNU General
                           Public License v2 or later (with parts under the
                           LGPL v2.1 or later); its bundled FFmpeg libraries
                           are under the LGPL v2.1 or later (some builds GPL
                           v3). Source code: github.com/mpv-player/mpv and
                           ffmpeg.org — a written offer for the corresponding
                           source of the bundled binaries is available from
-                          the MovieBox project page. The Android app does
+                          the Playora project page. The Android app does
                           not include mpv.
                         </SettingsNote>
                       </SettingsSection>
@@ -7611,7 +7459,7 @@ export default function App() {
                     autoFocus
                     value={cmdQuery}
                     onChange={(e) => setCmdQuery(e.target.value)}
-                    placeholder="Search MovieBox catalog..."
+                    placeholder="Search Playora catalog..."
                     className="flex-1 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
                   />
                   <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-[7px] bg-white/[0.06] text-[#8A8F98]">
@@ -7818,18 +7666,7 @@ export default function App() {
                 <>
                   <PopcornAnimation size={84} />
                   <p className="mt-1 text-xs text-[#8A8F98]">Starting video…</p>
-                  <AnimatePresence mode="popLayout">
-                    <motion.p
-                      key={Math.max(0, 15 - torrentStartElapsed)}
-                      initial={{ opacity: 0, y: 10, scale: 0.94 }}
-                      animate={{ opacity: 1, y: 0, scale: 1 }}
-                      exit={{ opacity: 0, y: -10, scale: 0.94 }}
-                      transition={{ duration: 0.25 }}
-                      className="mt-0.5 font-mono text-5xl font-semibold text-white tabular-nums leading-none"
-                    >
-                      {Math.max(0, 15 - torrentStartElapsed)}
-                    </motion.p>
-                  </AnimatePresence>
+                  <CountdownOdometer value={Math.max(0, 15 - torrentStartElapsed)} />
                   <button
                     onClick={() => setTorrentBackgroundBoth(true)}
                     className="mt-4 w-full h-11 rounded-full bg-white text-[#08090A] text-sm font-medium hover:bg-zinc-200 active:scale-[0.98] transition"
@@ -7990,8 +7827,7 @@ export default function App() {
               <p className="text-sm font-medium text-white">No torrent app installed</p>
               <p className="text-xs text-[#8A8F98] leading-relaxed">
                 Torrent streams need a torrent app on this phone. LibreTorrent is
-                free with no ads — one tap installs it from Google Play. Or add a
-                debrid key and play inside MovieBox instead.
+                free with no ads — one tap installs it from Google Play.
               </p>
               <div className="flex flex-col gap-2 pt-1">
                 <button
@@ -8008,16 +7844,6 @@ export default function App() {
                   className="h-10 rounded-full bg-white text-[#08090A] text-xs font-medium"
                 >
                   Get LibreTorrent (free)
-                </button>
-                <button
-                  onClick={() => {
-                    setMagnetNoApp(false)
-                    setPage('settings')
-                    setSettingsView('debrid')
-                  }}
-                  className="h-10 rounded-full border border-white/[0.12] text-xs text-white"
-                >
-                  Add a debrid key instead
                 </button>
                 <button
                   onClick={() => setMagnetNoApp(false)}
