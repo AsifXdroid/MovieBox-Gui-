@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from 'react'
+import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { listen } from '@tauri-apps/api/event'
 import {
@@ -294,142 +294,25 @@ function CountdownOdometer({ value }: { value: number }) {
   )
 }
 
-// Colorful popcorn bucket with kernels popping out — same artwork
-// as the Android player's loading screen, as inline SVG + CSS
-// animation (see .popcorn-kernel in index.css).
-function PopcornAnimation({
-  size = 88,
-  className = 'mx-auto block',
-}: {
-  size?: number
-  className?: string
-}) {
-  const clipId = useId().replace(/:/g, '')
-  // One kernel pops per beat: dx/dy set the arc out of the bucket,
-  // rot the spin in the air, delay staggers them one by one.
-  const kernels = [
-    { cx: 34, dx: '-30px', dy: '-46px', rot: '-65deg', delay: '0s' },
-    { cx: 44, dx: '-16px', dy: '-52px', rot: '-35deg', delay: '0.28s' },
-    { cx: 52, dx: '0px', dy: '-56px', rot: '0deg', delay: '0.56s' },
-    { cx: 60, dx: '16px', dy: '-50px', rot: '35deg', delay: '0.84s' },
-    { cx: 70, dx: '30px', dy: '-44px', rot: '65deg', delay: '1.12s' },
-    { cx: 39, dx: '-22px', dy: '-38px', rot: '-50deg', delay: '1.4s' },
-    { cx: 65, dx: '22px', dy: '-40px', rot: '50deg', delay: '1.68s' },
-  ]
-  const steam = [
-    { cx: 40, sx: '-6px', delay: '0s' },
-    { cx: 52, sx: '0px', delay: '0.66s' },
-    { cx: 64, sx: '6px', delay: '1.33s' },
-  ]
-  const mound: [number, number, number][] = [
-    [30, 46, 8],
-    [41, 41, 9.5],
-    [52, 39, 10.5],
-    [63, 41, 9.5],
-    [74, 46, 8],
-    [36, 44, 8.5],
-    [68, 44, 8.5],
-  ]
-  const kernel = (cx: number, cy: number, r: number, key?: string) => (
-    <g key={key}>
-      <circle cx={cx} cy={cy + r * 0.28} r={r * 0.92} fill="#F7DFA7" />
-      <circle cx={cx - r * 0.42} cy={cy - r * 0.18} r={r * 0.66} fill="#FFF6DE" />
-      <circle cx={cx + r * 0.42} cy={cy - r * 0.18} r={r * 0.66} fill="#FFF6DE" />
-      <circle cx={cx} cy={cy - r * 0.48} r={r * 0.72} fill="#FFF6DE" />
-      <circle cx={cx} cy={cy + r * 0.1} r={r * 0.4} fill="#FFB52E" />
-      <circle cx={cx - r * 0.1} cy={cy} r={r * 0.22} fill="#FFD166" />
-      <circle cx={cx - r * 0.3} cy={cy - r * 0.55} r={r * 0.16} fill="#FFFFFF" opacity={0.75} />
-    </g>
-  )
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 104 104"
-      aria-hidden="true"
-      className={className}
-    >
-      <defs>
-        <clipPath id={clipId}>
-          <path d="M20 46 L84 46 L76 96 L28 96 Z" />
-        </clipPath>
-      </defs>
-      <ellipse cx={52} cy={97} rx={30} ry={4} fill="#000000" opacity={0.35} className="popcorn-shadow" />
-      {steam.map((puff, i) => (
-        <circle
-          key={`steam-${i}`}
-          cx={puff.cx}
-          cy={34}
-          r={5}
-          fill="#FFFFFF"
-          className="popcorn-steam"
-          style={
-            { animationDelay: puff.delay, '--sx': puff.sx } as React.CSSProperties
-          }
-        />
-      ))}
-      {kernels.map((k, i) => (
-        <g
-          key={i}
-          className="popcorn-kernel"
-          style={
-            {
-              animationDelay: k.delay,
-              '--dx': k.dx,
-              '--dy': k.dy,
-              '--rot': k.rot,
-            } as React.CSSProperties
-          }
-        >
-          {kernel(k.cx, 42, 5)}
-        </g>
-      ))}
-      <g className="popcorn-bucket">
-        {mound.map(([cx, cy, r], i) => (
-          <g
-            key={`mound-${i}`}
-            className="popcorn-mound"
-            style={{ animationDelay: `${i * 0.14}s` } as React.CSSProperties}
-          >
-            {kernel(cx, cy, r, `m${i}`)}
-          </g>
-        ))}
-        <g clipPath={`url(#${clipId})`}>
-          {[0, 1, 2, 3, 4, 5, 6].map((i) => (
-            <rect
-              key={i}
-              x={20 + i * (64 / 7)}
-              y={46}
-              width={64 / 7 + 1}
-              height={50}
-              fill={i % 2 === 0 ? '#E50914' : '#F5F5F5'}
-            />
-          ))}
-          <rect x={20} y={46} width={12} height={50} fill="#000000" opacity={0.2} />
-          <rect x={72} y={46} width={12} height={50} fill="#000000" opacity={0.2} />
-          <rect x={46} y={46} width={12} height={50} fill="#FFFFFF" opacity={0.18} />
-          <rect x={20} y={88} width={64} height={8} fill="#000000" opacity={0.15} />
-        </g>
-        <rect x={18.5} y={43.5} width={67} height={5} rx={2.5} fill="#F5F5F5" />
-        <path d="M46 63 L46 79 L60 71 Z" fill="#FFFFFF" />
-      </g>
-    </svg>
-  )
-}
-
-// Shared popcorn loading state — used everywhere the app loads
-// (Browse, Home/search, detail/sources, load-more, settings) so no
-// generic spinner ever shows. `inline` for rows/buttons, block for
-// a full loading area. Short label only; animation does the talking.
-function PopcornLoading({
-  label = 'Loading…',
-  size = 72,
+// The one loading indicator in the app — the pill loader the user
+// chose, always kept SMALL and minimal (compact ~32×15, never the
+// big 65×30) everywhere it appears. `inline` puts the label beside
+// the pill (rows); otherwise the label sits under it (block loading
+// areas). Short label only; the animation does the talking.
+function PillLoader({
+  label,
   inline = false,
 }: {
   label?: string
-  size?: number
   inline?: boolean
 }) {
+  const loader = (
+    <span
+      aria-hidden="true"
+      className="loader loader--sm shrink-0"
+    />
+  )
+  if (label == null) return loader
   if (inline) {
     return (
       <span
@@ -437,7 +320,7 @@ function PopcornLoading({
         aria-live="polite"
         className="inline-flex items-center gap-2 min-w-0 max-w-full"
       >
-        <PopcornAnimation size={size} className="block shrink-0" />
+        {loader}
         <span className="truncate">{label}</span>
       </span>
     )
@@ -446,9 +329,9 @@ function PopcornLoading({
     <div
       role="status"
       aria-live="polite"
-      className="flex flex-col items-center justify-center gap-1 py-6 min-w-0"
+      className="flex flex-col items-center justify-center gap-2 py-6 min-w-0"
     >
-      <PopcornAnimation size={size} />
+      {loader}
       <p className="text-xs text-[#8A8F98] text-center max-w-full truncate px-2">
         {label}
       </p>
@@ -520,7 +403,9 @@ function HistoryCard({
   const pct = Math.max(0, Math.min(100, item.percent))
   return (
     <motion.div
-      initial={{ opacity: 0, y: 14, scale: 0.96 }}
+      // Only the first screenful animates in (see Browse grid): a long
+      // history animating every card at once froze the desktop webview.
+      initial={index < 12 ? { opacity: 0, y: 14, scale: 0.96 } : false}
       animate={{ opacity: 1, y: 0, scale: 1 }}
       transition={{ ...SPRING_SOFT, delay: Math.min(index, 10) * 0.03 }}
       whileHover={{ y: -5, scale: 1.02 }}
@@ -564,7 +449,7 @@ function HistoryCard({
           else onOpen()
         }
       }}
-      className={`group poster-specular-frame relative aspect-[2/3] rounded-[22px] overflow-hidden text-left shadow-2xl cursor-pointer select-none min-w-0 ${
+      className={`group row-card poster-specular-frame relative aspect-[2/3] rounded-[22px] overflow-hidden text-left shadow-2xl cursor-pointer select-none min-w-0 ${
         selected ? 'ring-2 ring-white' : ''
       }`}
     >
@@ -1126,7 +1011,7 @@ function AllSourcesCompare({
       })}
       {loading && (
         <p className="text-xs text-[#8A8F98] px-0.5 py-1">
-          <PopcornLoading inline size={32} label="Checking sources…" />
+          <PillLoader inline label="Checking sources…" />
         </p>
       )}
       {!loading && candidates.length === 0 && (
@@ -4401,28 +4286,30 @@ export default function App() {
       style={visualViewportHeight ? { height: `${visualViewportHeight}px` } : undefined}
       className="h-[100dvh] w-screen flex flex-col linear-canvas text-[#F7F8F8] overflow-hidden select-none relative"
     >
-      {/* Drifting Subtle Ambient Light Orbs */}
+      {/* Drifting Subtle Ambient Light Orbs — gradients only, NO filter
+          blur: the radial gradients already fade to transparent, so the
+          60-70px blur added nothing visible but forced WebKitGTK (the
+          Linux desktop webview) to re-rasterize three huge layers on
+          every scroll/paint — the main desktop freeze. Static soft
+          gradients paint once and cost nothing while scrolling. */}
       <div className="pointer-events-none fixed inset-0 overflow-hidden z-0">
         <div
           className="ambient-orb-a absolute -top-40 left-1/2 -translate-x-1/2 w-[780px] h-[420px] rounded-full opacity-55"
           style={{
             background:
               'radial-gradient(circle, rgba(118, 128, 224, 0.22) 0%, rgba(72, 85, 160, 0.06) 48%, transparent 72%)',
-            filter: 'blur(60px)',
           }}
         />
         <div
           className="ambient-orb-b absolute top-[44%] left-[18%] w-[460px] h-[460px] rounded-full opacity-40"
           style={{
             background: 'radial-gradient(circle, rgba(95, 130, 210, 0.14) 0%, transparent 68%)',
-            filter: 'blur(70px)',
           }}
         />
         <div
           className="ambient-orb-a absolute top-[35%] right-[14%] w-[420px] h-[420px] rounded-full opacity-35"
           style={{
             background: 'radial-gradient(circle, rgba(160, 125, 220, 0.12) 0%, transparent 68%)',
-            filter: 'blur(70px)',
           }}
         />
       </div>
@@ -4560,7 +4447,7 @@ export default function App() {
 
                     {detailsLoading ? (
                       <div className="text-xs text-[#8A8F98] mt-5">
-                        <PopcornLoading inline size={36} label="Loading…" />
+                        <PillLoader inline label="Loading…" />
                       </div>
                     ) : (
                       <p className="text-sm text-zinc-300 leading-relaxed mt-4 max-w-2xl break-words">
@@ -4680,7 +4567,7 @@ export default function App() {
                             </div>
                           ) : streamsLoading ? (
                               <p className="text-xs text-[#8A8F98] px-0.5 py-1">
-                                <PopcornLoading inline size={32} label="Loading…" />
+                                <PillLoader inline label="Loading…" />
                               </p>
                             ) : (
                               <p className="text-xs text-[#8A8F98] px-0.5 py-1">
@@ -4818,7 +4705,7 @@ export default function App() {
                         className="h-9 px-5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 disabled:opacity-60 text-xs font-medium inline-flex items-center gap-2 transition-colors shadow-lg"
                       >
                         {launchingPlayer || streamsLoading || detailsLoading ? (
-                          <PopcornAnimation size={22} className="block shrink-0" />
+                          <PillLoader />
                         ) : (
                           <Play className="w-3.5 h-3.5 fill-current" />
                         )}
@@ -4942,7 +4829,7 @@ export default function App() {
                     {selectedRelease && isTorrentRelease(selectedRelease) && !streamsLoading && (
                       <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
-                          Torrent stream — it plays inside MovieBox. Small files
+                          Torrent stream — it plays inside Playora. Small files
                           (up to 5 GB) can stream over mobile data; big files
                           need Wi-Fi, and on mobile data they open in a torrent
                           app instead.
@@ -4956,7 +4843,7 @@ export default function App() {
                         playback ends, or this title is closed. */}
                     {torrentActive && (
                       <div className="mt-4 rounded-[14px] border border-white/[0.12] bg-white/[0.04] px-4 py-3 flex flex-wrap items-center gap-3">
-                        <PopcornAnimation size={22} className="block shrink-0" />
+                        <PillLoader />
                         <p className="flex-1 min-w-[200px] text-xs text-zinc-300">
                           Torrent stream active
                           {torrentStatus?.file_name ? ` — ${torrentStatus.file_name}` : ''}
@@ -5123,7 +5010,7 @@ export default function App() {
                     {/* Switch status line (§4): "Checking Dramachi…" while the walk runs. */}
                     {switchNote && streamsLoading && (
                       <div className="mt-4 flex items-center gap-2 text-xs text-[#8A8F98]">
-                        <PopcornAnimation size={22} className="block shrink-0" />
+                        <PillLoader />
                         <span>{switchNote}</span>
                       </div>
                     )}
@@ -5256,7 +5143,7 @@ export default function App() {
               </LiquidGlass>
             </motion.div>
           ) : page === 'home' ? (
-            /* First Screen: Full Blank Canvas + Big MovieBox Logo + Centered Glass Search Bar
+            /* First Screen: Full Blank Canvas + Big Playora Logo + Centered Glass Search Bar
                (on mobile when keyboard opens, logo collapses and search slides to the top) */
             <motion.div
               key="home"
@@ -5276,7 +5163,7 @@ export default function App() {
                 className="text-center overflow-hidden pointer-events-none shrink-0"
               >
                 <h1 className="text-6xl sm:text-7xl font-semibold tracking-[-0.045em] bg-gradient-to-b from-white via-white to-zinc-500 bg-clip-text text-transparent pb-1">
-                  MovieBox
+                  Playora
                 </h1>
               </motion.div>
 
@@ -5291,7 +5178,7 @@ export default function App() {
                 <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract={false} className="shrink-0">
                   <div className="px-4 h-14 flex items-center gap-3">
                     {homeSearching ? (
-                      <PopcornAnimation size={22} className="block shrink-0" />
+                      <PillLoader />
                     ) : (
                       <Search className="w-4 h-4 text-[#8A8F98] shrink-0" />
                     )}
@@ -5425,7 +5312,7 @@ export default function App() {
                           ))}
                           {homeSearching && homeResults.length === 0 && (
                             <div className="py-1">
-                              <PopcornLoading size={56} label="Searching…" />
+                              <PillLoader label="Searching…" />
                               {Array.from({ length: 4 }).map((_, i) => (
                                 <div
                                   key={i}
@@ -5848,7 +5735,7 @@ export default function App() {
                       className="h-11 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0"
                     >
                       {addingM3u ? (
-                        <PopcornAnimation size={22} className="block shrink-0" />
+                        <PillLoader />
                       ) : (
                         <Plus className="w-3.5 h-3.5" />
                       )}
@@ -5917,8 +5804,7 @@ export default function App() {
               /* Bug 6: a real loading state — skeleton cards + text, so the
                  page never sits blank while the catalog loads. */
               <div className="space-y-4">
-                <PopcornLoading
-                  size={76}
+                <PillLoader
                   label={
                     browseSearching && browseQuery.trim()
                       ? `Searching ${searchProvider === 'all' ? 'all sources' : searchProviderLabel}…`
@@ -5952,13 +5838,17 @@ export default function App() {
                 {filteredBrowseItems.map((item, idx) => (
                   <motion.button
                     key={`${item.id.provider}-${item.id.value}`}
-                    initial={{ opacity: 0, y: 14, scale: 0.96 }}
+                    // Only the first screenful animates in: a merged feed
+                    // can hold 100+ cards, and animating every one at
+                    // once on each filter/page change froze the desktop
+                    // webview. Cards past the fold render still.
+                    initial={idx < 12 ? { opacity: 0, y: 14, scale: 0.96 } : false}
                     animate={{ opacity: 1, y: 0, scale: 1 }}
                     transition={{ ...SPRING_SOFT, delay: Math.min(idx, 10) * 0.03 }}
                     whileHover={{ y: -5, scale: 1.02 }}
                     whileTap={{ scale: 0.98 }}
                     onClick={() => openDetail(item)}
-                    className="group poster-specular-frame relative aspect-[2/3] rounded-[22px] overflow-hidden text-left shadow-2xl"
+                    className="group row-card poster-specular-frame relative aspect-[2/3] rounded-[22px] overflow-hidden text-left shadow-2xl"
                   >
                     <PosterArt
                       title={item.title}
@@ -5997,7 +5887,7 @@ export default function App() {
                       className="px-5 py-2 rounded-full liquid-glass-pill text-xs text-white hover:text-white/90 transition-colors inline-flex items-center gap-2 disabled:opacity-50"
                     >
                       {browseLoadingMore && (
-                        <PopcornAnimation size={22} className="block shrink-0" />
+                        <PillLoader />
                       )}
                       {browseLoadingMore ? 'Loading…' : 'Load more'}
                     </button>
@@ -6059,7 +5949,7 @@ export default function App() {
               )}
 
               {historyLoading && historyItems.length === 0 ? (
-                <PopcornLoading size={76} label="Loading…" />
+                <PillLoader label="Loading…" />
               ) : historyItems.length === 0 ? (
                 <LiquidGlass radius={26} bezelWidth={18} refract>
                   <p className="text-xs text-[#8A8F98] text-center py-10 px-4">
@@ -6117,7 +6007,7 @@ export default function App() {
                   className="h-11 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 transition-colors shrink-0"
                 >
                   {addingM3u ? (
-                    <PopcornAnimation size={22} className="block shrink-0" />
+                    <PillLoader />
                   ) : (
                     <Plus className="w-3.5 h-3.5" />
                   )}
@@ -6568,7 +6458,7 @@ export default function App() {
 
                   <SettingsSection title="About">
                     <SettingsRow
-                      label="About MovieBox"
+                      label="About Playora"
                       value={`v${currentVersion}`}
                       chevron
                       onClick={() => setSettingsView('about')}
@@ -6785,7 +6675,7 @@ export default function App() {
                       <SettingsSection title="Installed addons">
                         {addonsLoading && (
                           <div className="px-1 text-xs text-[#8A8F98]">
-                            <PopcornLoading inline size={32} label="Loading…" />
+                            <PillLoader inline label="Loading…" />
                           </div>
                         )}
                         {!addonsLoading && addons.length === 0 && (
@@ -6846,6 +6736,8 @@ export default function App() {
                                   <img
                                     src={f.cover_url}
                                     alt=""
+                                    loading="lazy"
+                                    decoding="async"
                                     className="w-8 h-12 rounded-md object-cover shrink-0"
                                   />
                                 ) : (
@@ -6904,7 +6796,7 @@ export default function App() {
                       </SettingsSection>
                       <SettingsNote>
                         There is no cache-clearing command yet — downloaded movies and
-                        series in the folder above are the only storage MovieBox uses.
+                        series in the folder above are the only storage Playora uses.
                       </SettingsNote>
                     </>
                   )}
@@ -6979,7 +6871,7 @@ export default function App() {
                                 className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium disabled:opacity-60"
                               >
                                 {previewTokenSaving ? (
-                                  <PopcornAnimation size={22} className="block shrink-0" />
+                                  <PillLoader />
                                 ) : (
                                   'Save token'
                                 )}
@@ -7027,7 +6919,7 @@ export default function App() {
                         />
                         {previewChecking && (
                           <div className="flex items-center gap-2 px-1 pt-2 text-xs text-[#8A8F98]">
-                            <PopcornAnimation size={22} className="block shrink-0" />
+                            <PillLoader />
                             Checking GitHub…
                           </div>
                         )}
@@ -7073,7 +6965,7 @@ export default function App() {
                                   className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
                                 >
                                   {previewDownloading ? (
-                                    <PopcornAnimation size={22} className="block shrink-0" />
+                                    <PillLoader />
                                   ) : (
                                     <Download className="w-3.5 h-3.5" />
                                   )}
@@ -7086,7 +6978,7 @@ export default function App() {
                                   className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
                                 >
                                   {previewInstalling ? (
-                                    <PopcornAnimation size={22} className="block shrink-0" />
+                                    <PillLoader />
                                   ) : (
                                     <Download className="w-3.5 h-3.5" />
                                   )}
@@ -7098,7 +6990,7 @@ export default function App() {
                                   onClick={() => void handleOpenInstallSettings()}
                                   className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-1.5"
                                 >
-                                  Allow installs from MovieBox
+                                  Allow installs from Playora
                                 </button>
                               )}
                             </div>
@@ -7178,7 +7070,7 @@ export default function App() {
 
                       <SettingsSection title="Torrents">
                         <SettingsNote>
-                          Torrents play inside MovieBox. Small files (up to 5 GB)
+                          Torrents play inside Playora. Small files (up to 5 GB)
                           can stream over mobile data; big files need Wi-Fi and
                           open in a torrent app on mobile data instead.
                         </SettingsNote>
@@ -7284,14 +7176,14 @@ export default function App() {
                         <SettingsNote>
                           The Linux and Windows apps bundle the mpv media
                           player (mpv.io) as a separate program, controlled
-                          by MovieBox. mpv is licensed under the GNU General
+                          by Playora. mpv is licensed under the GNU General
                           Public License v2 or later (with parts under the
                           LGPL v2.1 or later); its bundled FFmpeg libraries
                           are under the LGPL v2.1 or later (some builds GPL
                           v3). Source code: github.com/mpv-player/mpv and
                           ffmpeg.org — a written offer for the corresponding
                           source of the bundled binaries is available from
-                          the MovieBox project page. The Android app does
+                          the Playora project page. The Android app does
                           not include mpv.
                         </SettingsNote>
                       </SettingsSection>
@@ -7432,12 +7324,17 @@ export default function App() {
       {/* Global Cmd+K Command Palette */}
       <AnimatePresence>
         {cmdOpen && (
+          /* No backdrop-blur on this overlay: a full-screen live blur
+             over the results list re-rasterized on every keystroke
+             while the user types in Cmd+K — that stuttered badly on
+             the Linux desktop webview. A solid dim overlay looks the
+             same and costs nothing. */
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
-            className="fixed inset-0 z-50 bg-black/60 backdrop-blur-md flex items-start justify-center pt-24 px-4"
+            className="fixed inset-0 z-50 bg-black/75 flex items-start justify-center pt-24 px-4"
             onClick={() => setCmdOpen(false)}
           >
             <motion.div
@@ -7451,7 +7348,7 @@ export default function App() {
               <LiquidGlass radius={22} bezelWidth={14} refractionScale={16} refract>
                 <div className="flex items-center gap-3 px-4 h-12 border-b border-white/[0.08]">
                   {cmdSearching ? (
-                    <PopcornAnimation size={22} className="block shrink-0" />
+                    <PillLoader />
                   ) : (
                     <Search className="w-4 h-4 text-[#8A8F98]" />
                   )}
@@ -7459,7 +7356,7 @@ export default function App() {
                     autoFocus
                     value={cmdQuery}
                     onChange={(e) => setCmdQuery(e.target.value)}
-                    placeholder="Search MovieBox catalog..."
+                    placeholder="Search Playora catalog..."
                     className="flex-1 bg-transparent text-sm text-white placeholder:text-[#8A8F98] focus:outline-none"
                   />
                   <kbd className="font-mono text-[10px] px-1.5 py-0.5 rounded-[7px] bg-white/[0.06] text-[#8A8F98]">
@@ -7498,7 +7395,7 @@ export default function App() {
                     </button>
                   ))}
                   {cmdSearching && cmdResults.length === 0 && (
-                    <PopcornLoading size={56} label="Searching…" />
+                    <PillLoader label="Searching…" />
                   )}
                   {!cmdSearching && cmdQuery.trim() && cmdResults.length === 0 && (
                     <p className="text-xs text-[#8A8F98] text-center py-5">
@@ -7561,7 +7458,7 @@ export default function App() {
             tag: 'test',
             notes: [
               '- TEST popup — sample only, not a real release',
-              '- Popcorn loading everywhere',
+              '- Playora loading',
               '- Download options sheet',
               '- History as video cards',
             ].join('\n'),
@@ -7664,7 +7561,6 @@ export default function App() {
                 </>
               ) : (
                 <>
-                  <PopcornAnimation size={84} />
                   <p className="mt-1 text-xs text-[#8A8F98]">Starting video…</p>
                   <CountdownOdometer value={Math.max(0, 15 - torrentStartElapsed)} />
                   <button
