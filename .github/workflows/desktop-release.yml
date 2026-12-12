@@ -55,6 +55,99 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
+
+      # Phase 1 embedded desktop player: bundle mpv inside the
+      # AppImage/exe (resources/mpv via tauri.linux/windows.conf.json).
+      # Android is untouched — these resources exist only in desktop
+      # platform configs, so the APK does not grow.
+      - name: Stage bundled mpv (Linux)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get install -y mpv ffmpeg
+          mpv --version | head -1
+          DEST=src-tauri/resources/mpv
+          mkdir -p "$DEST/lib" "$DEST/licenses"
+          cp -L "$(command -v mpv)" "$DEST/mpv"
+          # Bundle mpv's libraries except host-conflicting ones (GL,
+          # X11/Wayland, audio, fontconfig, glibc): those must come
+          # from the user's system or ABI errors follow. The app sets
+          # LD_LIBRARY_PATH to this lib dir for the bundled player.
+          EXCLUDE='^(libc|libm|libdl|libpthread|librt|libresolv|ld-linux|libGL|libEGL|libGLX|libGLdispatch|libOpenGL|libX11|libXext|libXrandr|libXss|libXpresent|libxcb|libxkbcommon|libwayland|libdrm|libgbm|libasound|libpulse|libfontconfig|libfreetype|libharfbuzz|libexpat|libuuid|libz\.so|libffi|libpcre)'
+          ldd "$DEST/mpv" | awk '/=> \// {print $3}' | while read -r lib; do
+            base=$(basename "$lib")
+            if echo "$base" | grep -Eq "$EXCLUDE"; then
+              echo "host lib (not bundled): $base"
+            else
+              cp -L "$lib" "$DEST/lib/$base"
+            fi
+          done
+          # Second level: libs of bundled libs (ffmpeg deps etc.)
+          for f in "$DEST"/lib/*.so*; do
+            ldd "$f" 2>/dev/null | awk '/=> \// {print $3}'
+          done | sort -u | while read -r lib; do
+            base=$(basename "$lib")
+            if [ ! -e "$DEST/lib/$base" ] && ! echo "$base" | grep -Eq "$EXCLUDE"; then
+              cp -L "$lib" "$DEST/lib/$base" || true
+            fi
+          done
+          strip "$DEST/mpv" "$DEST"/lib/*.so* 2>/dev/null || true
+          chmod +x "$DEST/mpv"
+          cp /usr/share/doc/mpv/copyright "$DEST/licenses/mpv-copyright.txt" || true
+          for pkg in libavcodec libavformat libavutil libswscale libswresample libass; do
+            cp /usr/share/doc/${pkg}*/copyright "$DEST/licenses/${pkg}-copyright.txt" 2>/dev/null || true
+          done
+          cat > "$DEST/licenses/SOURCE-OFFER.txt" <<'EOF'
+          The bundled mpv player is free software under the GNU GPL
+          v2 or later (parts LGPL v2.1 or later); bundled FFmpeg
+          libraries are under the LGPL v2.1 or later. Corresponding
+          source: https://github.com/mpv-player/mpv and
+          https://ffmpeg.org (Ubuntu source packages for the exact
+          versions in this build are available from
+          https://packages.ubuntu.com). A written offer for the
+          corresponding source is available from the MovieBox project.
+          EOF
+          du -sh "$DEST"
+          ls "$DEST" "$DEST/lib" | head -50
+
+      - name: Smoke test bundled mpv (Linux, headless IPC + screenshot)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          python3 scripts/mpv-smoke-test.py \
+            --mpv "$PWD/src-tauri/resources/mpv/mpv" \
+            --ld-library-path "$PWD/src-tauri/resources/mpv/lib" \
+            --workdir /tmp/moviebox-mpv-smoke \
+            --http --screenshot
+
+      - name: Stage bundled mpv (Windows, pinned shinchiro build)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          # Pinned 2026-12-12 from mpv.io-listed shinchiro builds;
+          # digest verified against the GitHub release asset.
+          MPV_URL: https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261210/mpv-x86_64-20261210-git-afd386480c.7z
+          MPV_SHA256: f91b579ecbbf620c7dcd4de100e5a79589fb5ea224e9d2e95c78c792d5eea63a
+        run: |
+          Invoke-WebRequest -Uri $env:MPV_URL -OutFile mpv.7z
+          $hash = (Get-FileHash mpv.7z -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne $env:MPV_SHA256) { throw "mpv sha256 mismatch: $hash" }
+          7z x mpv.7z -ompv-extract | Out-Null
+          $dest = "src-tauri/resources/mpv"
+          New-Item -ItemType Directory -Force "$dest/licenses" | Out-Null
+          Copy-Item mpv-extract/mpv.exe "$dest/mpv.exe"
+          Copy-Item mpv-extract/*.dll "$dest/" -ErrorAction SilentlyContinue
+          Get-ChildItem mpv-extract -Filter "*.txt" | Copy-Item -Destination "$dest/licenses/"
+          @"
+          The bundled mpv player is free software under the GNU GPL
+          v2 or later (parts LGPL v2.1 or later); bundled FFmpeg
+          libraries are under the LGPL v2.1 or later. Corresponding
+          source: https://github.com/mpv-player/mpv and
+          https://ffmpeg.org. Build: shinchiro/mpv-winbuild-cmake
+          release 20261210. A written offer for the corresponding
+          source is available from the MovieBox project.
+          "@ | Set-Content "$dest/licenses/SOURCE-OFFER.txt"
+          Get-ChildItem -Recurse $dest | Measure-Object Length -Sum
+          & "$dest/mpv.exe" --version | Select-Object -First 1
+
       - name: Build Tauri desktop bundles (staged for combined release)
         if: inputs.upload_as_artifact == true
         run: npx tauri build ${{ matrix.args }}
