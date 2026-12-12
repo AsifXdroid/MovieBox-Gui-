@@ -5,7 +5,7 @@
 // (min 56px). Switches apply immediately — there is no Save button.
 // These are module-level presentational components on purpose: defining
 // them inside App would remount them on every App render and steal focus
-// from controlled inputs (e.g. the debrid key field).
+// from controlled inputs (e.g. a text field).
 import React from 'react'
 import { Check, ChevronLeft, ChevronRight } from 'lucide-react'
 
