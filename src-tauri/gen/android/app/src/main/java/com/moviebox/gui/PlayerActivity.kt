@@ -9,7 +9,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
@@ -42,7 +41,6 @@ import android.widget.ImageView
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.annotation.OptIn
@@ -185,7 +183,7 @@ class PlayerActivity : AppCompatActivity() {
 
   private var streamUrl: String = ""
   private var proxyUrl: String = ""
-  private var videoTitle: String = "MovieBox"
+  private var videoTitle: String = "Playora"
   private var subtitleUrl: String? = null
   private var headerPairs: ArrayList<String> = arrayListOf()
   private var isLocal: Boolean = false
@@ -225,9 +223,6 @@ class PlayerActivity : AppCompatActivity() {
   private var loudnessEnhancer: LoudnessEnhancer? = null
   private var enhancerSessionId: Int = 0 // C.AUDIO_SESSION_ID_UNSET
   private var boostUnavailableShown: Boolean = false
-  private var boostSeekBar: SeekBar? = null
-  private var boostValueText: TextView? = null
-  private var updatingBoostUi: Boolean = false
 
   // Press-and-hold 2x state (fields so releasePlayer can always undo it).
   private var holdSpeedActive: Boolean = false
@@ -950,47 +945,6 @@ class PlayerActivity : AppCompatActivity() {
       }
     }
 
-    // 6. Volume Boost — gain past system max, 100% (off) to 200%.
-    // SeekBar steps are 5%: progress 0..20 maps to 100..200.
-    addSectionLabel("Volume Boost")
-    val boostRow = LinearLayout(this).apply {
-      orientation = LinearLayout.HORIZONTAL
-      gravity = Gravity.CENTER_VERTICAL
-    }
-    boostSeekBar = SeekBar(this).apply {
-      max = 20
-      progress = ((volumeBoostPct - 100) / 5).coerceIn(0, 20)
-      // Framework SeekBar tint setters exist since API 21 (minSdk 24).
-      progressTintList = ColorStateList.valueOf(Color.WHITE)
-      progressBackgroundTintList = ColorStateList.valueOf(0x44FFFFFF)
-      thumbTintList = ColorStateList.valueOf(Color.WHITE)
-      layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-        override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
-          if (fromUser && !updatingBoostUi) {
-            setVolumeBoost(100 + progress * 5, persist = false)
-          }
-        }
-
-        override fun onStartTrackingTouch(bar: SeekBar?) {}
-
-        override fun onStopTrackingTouch(bar: SeekBar?) {
-          persistVolumeBoost()
-        }
-      })
-    }
-    boostValueText = TextView(this).apply {
-      text = boostLabel(volumeBoostPct)
-      textSize = 11.5f
-      setTypeface(null, Typeface.BOLD)
-      setTextColor(Color.parseColor("#F3F6FC"))
-      gravity = Gravity.END
-      layoutParams = LinearLayout.LayoutParams(dp(72), LinearLayout.LayoutParams.WRAP_CONTENT)
-    }
-    boostRow.addView(boostSeekBar)
-    boostRow.addView(boostValueText)
-    col.addView(boostRow)
-
     scroll.addView(col)
     return scroll
   }
@@ -1231,22 +1185,11 @@ class PlayerActivity : AppCompatActivity() {
     captionThemePills.forEach { (th, tv) -> styleGlassPill(tv, captionsEnabled && th == captionTheme) }
     speedPills.forEach { (idx, tv) -> styleGlassPill(tv, idx == speedIndex) }
     aspectPills.forEach { (idx, tv) -> styleGlassPill(tv, idx == aspectIndex) }
-    syncBoostUi()
-  }
-
-  private fun boostLabel(pct: Int): String = if (pct <= 100) "100% · Off" else "$pct%"
-
-  private fun syncBoostUi() {
-    updatingBoostUi = true
-    boostSeekBar?.progress = ((volumeBoostPct - 100) / 5).coerceIn(0, 20)
-    updatingBoostUi = false
-    boostValueText?.text = boostLabel(volumeBoostPct)
   }
 
   private fun setVolumeBoost(pct: Int, persist: Boolean) {
     volumeBoostPct = pct.coerceIn(100, 200)
     applyVolumeBoost()
-    syncBoostUi()
     if (persist) persistVolumeBoost()
   }
 
@@ -1473,7 +1416,7 @@ class PlayerActivity : AppCompatActivity() {
   }
 
   // While the settings sheet (quality / audio / captions / speed /
-  // aspect / volume boost — all sections of this one panel) is open,
+  // aspect — all sections of this one panel) is open,
   // the controls auto-hide timer must not run: a timeout of 0 means
   // "never auto-hide" in Media3, so nothing closes under the user's
   // finger while they are choosing. Called again on every touch
@@ -1883,7 +1826,7 @@ class PlayerActivity : AppCompatActivity() {
   private fun readIntent(intent: Intent) {
     streamUrl = intent.getStringExtra(EXTRA_URL) ?: ""
     proxyUrl = intent.getStringExtra(EXTRA_PROXY_URL) ?: ""
-    videoTitle = intent.getStringExtra(EXTRA_TITLE) ?: "MovieBox"
+    videoTitle = intent.getStringExtra(EXTRA_TITLE) ?: "Playora"
     subtitleUrl = intent.getStringExtra(EXTRA_SUBTITLE_URL)
     headerPairs = intent.getStringArrayListExtra(EXTRA_HEADERS) ?: arrayListOf()
     isLocal = intent.getBooleanExtra(EXTRA_IS_LOCAL, false)

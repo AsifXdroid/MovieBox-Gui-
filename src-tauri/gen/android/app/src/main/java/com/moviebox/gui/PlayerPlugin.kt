@@ -28,7 +28,7 @@ import java.io.File
 class LaunchPlayerArgs {
   var url: String = ""
   var directUrl: String? = null
-  var title: String? = "MovieBox"
+  var title: String? = "Playora"
   var player: String? = "builtin"
   var subtitleUrl: String? = null
   var directSubtitleUrl: String? = null
@@ -138,7 +138,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     val intent = Intent(activity, PlayerActivity::class.java).apply {
       putExtra(PlayerActivity.EXTRA_URL, chosenUrl)
       putExtra(PlayerActivity.EXTRA_PROXY_URL, args.url)
-      putExtra(PlayerActivity.EXTRA_TITLE, args.title ?: "MovieBox")
+      putExtra(PlayerActivity.EXTRA_TITLE, args.title ?: "Playora")
       putExtra(PlayerActivity.EXTRA_SUBTITLE_URL, chosenSub)
       putStringArrayListExtra(PlayerActivity.EXTRA_HEADERS, ArrayList(headerList))
       putExtra(PlayerActivity.EXTRA_IS_LOCAL, isLocal)
@@ -213,7 +213,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       res.put("status", "needs_permission")
       res.put(
         "message",
-        "Allow MovieBox to install apps first: Settings > Install unknown apps",
+        "Allow Playora to install apps first: Settings > Install unknown apps",
       )
       invoke.resolve(res)
       return
@@ -264,8 +264,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
   // a dedicated torrent-streaming app can. So a magnet Release is handed to
   // Android's chooser instead of ExoPlayer. When no app handles the magnet:
   // scheme the chooser cannot open, and the frontend shows the graceful
-  // "no torrent app" message (install one, or add a debrid key to play
-  // in-app). The <queries> magnet intent in AndroidManifest.xml is what
+  // "no torrent app" message (install one to play the torrent). The <queries> magnet intent in AndroidManifest.xml is what
   // lets resolveActivity() see torrent apps on Android 11+; the
   // ActivityNotFoundException catch is the backstop when it cannot.
   @Command
@@ -285,7 +284,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
         res.put("status", "no_app")
         res.put(
           "message",
-          "No torrent app installed — install one, or add a debrid key to play inside the app",
+          "No torrent app installed — install one to play this torrent",
         )
         invoke.resolve(res)
         return
@@ -303,7 +302,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       res.put("status", "no_app")
       res.put(
         "message",
-        "No torrent app installed — install one, or add a debrid key to play inside the app",
+        "No torrent app installed — install one to play this torrent",
       )
       invoke.resolve(res)
     } catch (e: Exception) {
@@ -576,7 +575,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     try {
       DownloadService.notifyDone(
         activity,
-        args.title.ifBlank { "MovieBox download" },
+        args.title.ifBlank { "Playora download" },
         args.success,
       )
     } catch (_: Exception) {

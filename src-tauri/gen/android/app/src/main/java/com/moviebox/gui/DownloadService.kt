@@ -62,7 +62,7 @@ class DownloadService : Service() {
             CHANNEL_ID,
             "Downloads",
             NotificationManager.IMPORTANCE_LOW,
-          ).apply { description = "MovieBox download progress" },
+          ).apply { description = "Playora download progress" },
         )
       }
     }
@@ -133,7 +133,7 @@ class DownloadService : Service() {
         .setContentTitle(title)
         .setContentText(
           if (success) "Download complete — in Download/MovieBox"
-          else "Download stopped — open MovieBox to retry",
+          else "Download stopped — open Playora to retry",
         )
         .setAutoCancel(true)
         .setContentIntent(openAppIntent(context))
