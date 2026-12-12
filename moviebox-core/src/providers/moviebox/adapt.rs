@@ -222,6 +222,72 @@ pub fn moviebox_homepage_json_to_catalog(
     (items, metrics_map)
 }
 
+/// True only when the subject's own genre list says Animation/Anime.
+/// MovieBox exposes no verified anime tab (tab-operating API is
+/// region-blocked from the dev VM), so homepage subjects are filtered
+/// on their real genre field — absent genre means not included,
+/// never guessed from the title.
+fn subject_is_anime(s: &serde_json::Value) -> bool {
+    let genres = s.get("genre").or_else(|| s.get("genres"));
+    match genres {
+        Some(serde_json::Value::Array(arr)) => arr.iter().any(|g| {
+            g.as_str().is_some_and(|g| {
+                g.eq_ignore_ascii_case("animation") || g.eq_ignore_ascii_case("anime")
+            })
+        }),
+        Some(serde_json::Value::String(g)) => g
+            .split(',')
+            .any(|g| g.trim().eq_ignore_ascii_case("animation") || g.trim().eq_ignore_ascii_case("anime")),
+        _ => false,
+    }
+}
+
+pub fn moviebox_homepage_anime_json_to_catalog(
+    payload: &serde_json::Value,
+) -> Vec<CatalogItem> {
+    let (items, _) = moviebox_homepage_json_to_catalog(payload);
+    // Re-walk subjects to keep only genre-verified anime, preserving
+    // homepage order and dedupe from the catalog conversion.
+    let mut anime_ids = std::collections::HashSet::new();
+    let groups = payload
+        .get("items")
+        .and_then(|i| i.as_array())
+        .or_else(|| payload.as_array());
+    if let Some(groups_arr) = groups {
+        for group in groups_arr {
+            let mut subjects: Vec<&serde_json::Value> = Vec::new();
+            if let Some(banners) = group
+                .get("banner")
+                .and_then(|b| b.get("banners"))
+                .and_then(|b| b.as_array())
+            {
+                subjects.extend(banners.iter().filter_map(|b| b.get("subject")));
+            }
+            if let Some(custom) = group
+                .get("customData")
+                .and_then(|c| c.get("items"))
+                .and_then(|i| i.as_array())
+            {
+                subjects.extend(custom.iter().filter_map(|c| c.get("subject")));
+            }
+            if let Some(list) = group.get("subjects").and_then(|s| s.as_array()) {
+                subjects.extend(list.iter());
+            }
+            for s in subjects {
+                if subject_is_anime(s) {
+                    if let Some(item) = moviebox_subject_json_to_catalog_item(s) {
+                        anime_ids.insert(item.id.value);
+                    }
+                }
+            }
+        }
+    }
+    items
+        .into_iter()
+        .filter(|i| anime_ids.contains(&i.id.value))
+        .collect()
+}
+
 pub fn moviebox_suggest_json_to_strings(payload: &serde_json::Value) -> Vec<String> {
     let items = moviebox_search_json_to_catalog(payload);
     items.into_iter().map(|item| item.title).collect()
@@ -566,6 +632,8 @@ pub fn moviebox_resource_item_to_release(item: &serde_json::Value) -> Release {
         episode,
         mirrors,
         resource_id,
+        file_idx: None,
+        seeders: None,
     }
 }
 
@@ -953,6 +1021,8 @@ pub fn moviebox_play_info_json_to_releases(
                 episode: if episode > 0 { Some(episode) } else { None },
                 mirrors: vec![mirror],
                 resource_id: stream_id.clone(),
+                file_idx: None,
+                seeders: None,
             });
         }
     }
