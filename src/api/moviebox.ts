@@ -244,16 +244,6 @@ export async function searchMedia(query: string, provider?: string): Promise<Cat
   return invoke<CatalogItem[]>('search_media', { query, provider: provider ?? null })
 }
 
-export async function getHomepageCatalog(tabId = '2', page = 1): Promise<CatalogItem[]> {
-  return invoke<CatalogItem[]>('get_homepage_catalog', { tabId, page })
-}
-
-/** Browse catalog for a non-MovieBox provider (4KHDHub latest, Stremio top, …).
- *  Rejects with an honest message for providers with no browsable catalog. */
-export async function getProviderBrowseCatalog(provider: string): Promise<CatalogItem[]> {
-  return invoke<CatalogItem[]>('get_provider_browse_catalog', { provider })
-}
-
 /** Merged Browse feed: all enabled providers together, balanced
  *  round-robin, duplicates merged. `anime` = each provider's real
  *  anime source. */
