@@ -36,7 +36,7 @@ use crate::app_update::{github_client, github_download_client, DownloadedUpdate}
 pub const PREVIEW_OWNER: &str = "AsifXdroid";
 pub const PREVIEW_REPO: &str = "MovieBox-Gui-";
 pub const PREVIEW_WORKFLOW: &str = "android-preview.yml";
-pub const PREVIEW_ARTIFACT_PREFIX: &str = "moviebox-muse-preview-";
+pub const PREVIEW_ARTIFACT_PREFIX: &str = "playora-muse-preview-";
 
 /// File holding the tester's GitHub token, inside the app config dir.
 fn token_path() -> Result<PathBuf, String> {
@@ -328,7 +328,7 @@ pub async fn download_preview_build(
     }
     drop(file);
 
-    // The artifact zip holds a single APK (MovieBox-Android-*-muse.apk).
+    // The artifact zip holds a single APK (Playora-Android-*-muse.apk).
     let zip_bytes = tokio::fs::read(&zip_path)
         .await
         .map_err(|e| format!("failed to read preview file: {e}"))?;
@@ -376,7 +376,7 @@ mod tests {
 
     #[test]
     fn artifact_prefix_matches_preview_uploads() {
-        assert!("moviebox-muse-preview-9".starts_with(PREVIEW_ARTIFACT_PREFIX));
-        assert!(!"moviebox-muse-preview".starts_with(PREVIEW_ARTIFACT_PREFIX));
+        assert!("playora-muse-preview-9".starts_with(PREVIEW_ARTIFACT_PREFIX));
+        assert!(!"playora-muse-preview".starts_with(PREVIEW_ARTIFACT_PREFIX));
     }
 }
