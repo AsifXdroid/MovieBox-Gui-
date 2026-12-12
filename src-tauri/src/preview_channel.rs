@@ -19,7 +19,7 @@
 //! phones. There is no login in the app.
 //!
 //! Token: GitHub artifact downloads need auth, so the tester enters a
-//! fine-grained personal access token once (repo: AsifXdroid/MovieBox-Gui-,
+//! fine-grained personal access token once (repo: AsifXdroid/Playora-App,
 //! permission: Actions — Read). It is stored on-device only, in the app
 //! config dir with 0600 permissions on unix. It is never hardcoded, never
 //! logged, and never sent anywhere except api.github.com as a Bearer token.
@@ -34,7 +34,7 @@ use crate::app_update::{github_client, github_download_client, DownloadedUpdate}
 
 /// GitHub repo whose preview workflow we query. Same repo as releases.
 pub const PREVIEW_OWNER: &str = "AsifXdroid";
-pub const PREVIEW_REPO: &str = "MovieBox-Gui-";
+pub const PREVIEW_REPO: &str = "Playora-App";
 pub const PREVIEW_WORKFLOW: &str = "android-preview.yml";
 pub const PREVIEW_ARTIFACT_PREFIX: &str = "playora-muse-preview-";
 
@@ -150,7 +150,7 @@ fn github_status_error(resp: &reqwest::Response, had_token: bool) -> String {
                 .to_string();
         }
         if had_token {
-            return "GitHub refused that token — make sure it is for this repo (AsifXdroid/MovieBox-Gui-) with Actions: Read permission"
+            return "GitHub refused that token — make sure it is for this repo (AsifXdroid/Playora-App) with Actions: Read permission"
                 .to_string();
         }
         return "GitHub refused the request — add your GitHub token and try again".to_string();
