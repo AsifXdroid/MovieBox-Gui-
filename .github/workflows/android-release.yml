@@ -34,18 +34,6 @@
 name: Android Release
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'src/**'
-      - 'src-tauri/**'
-      - 'moviebox-core/**'
-      - 'package.json'
-      - 'package-lock.json'
-      - '.github/workflows/android-release.yml'
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 permissions:
