@@ -108,7 +108,7 @@ import { getMaxRefreshRate, setRefreshRate, type RefreshRateMode } from './api/r
 import { MOCK_MEDIA } from './data/mockMedia'
 import { PosterArt } from './components/PosterArt'
 import { LiquidGlass } from './components/LiquidGlass'
-import { AppUpdateCard } from './components/AppUpdate'
+import { AppUpdateCard, UpdateNotificationPopup, isNewerVersion } from './components/AppUpdate'
 import {
   SettingsNote,
   SettingsOptionRow,
@@ -1137,6 +1137,7 @@ const DEBRID_PROVIDERS: { id: string; label: string }[] = [
 // A dismissal only hides that one version: a later check that finds a newer
 // latest_version no longer matches, so the notice comes back on its own.
 const DISMISSED_UPDATE_KEY = 'moviebox.dismissed_update_version'
+const UPDATE_NOTIFICATIONS_KEY = 'moviebox.update_notifications'
 const INSTALLED_PREVIEW_KEY = 'moviebox.installed_preview_run'
 
 // localStorage key for the smooth-scrolling mode (Track 1, Advanced).
@@ -1313,7 +1314,13 @@ export default function App() {
   }
   // Swipe direction for the section page-turn animation.
   const [browseSwipeDir, setBrowseSwipeDir] = useState(1)
-  const browseTouchStart = useRef<{ x: number; y: number; t: number } | null>(null)
+  const browseTouchStart = useRef<{
+    x: number
+    y: number
+    lastX: number
+    lastY: number
+    t: number
+  } | null>(null)
   const [homeQuery, setHomeQuery] = useState('')
   const [homeResults, setHomeResults] = useState<CatalogItem[]>([])
   const [homeSearching, setHomeSearching] = useState(false)
@@ -1584,6 +1591,14 @@ export default function App() {
   const [updateStatus, setUpdateStatus] = useState<string | null>(null)
   const [updateLastChecked, setUpdateLastChecked] = useState(0)
   const updateAutoCheckedRef = useRef(false)
+  // Update notification popup toggle (default on, persisted locally).
+  const [updateNotifications, setUpdateNotifications] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(UPDATE_NOTIFICATIONS_KEY) !== 'off'
+    } catch {
+      return true
+    }
+  })
 
   // Tester-only preview channel (preview builds only — the section is
   // hidden entirely unless IS_PREVIEW_BUILD). The token is the tester's
@@ -1601,6 +1616,10 @@ export default function App() {
   const [previewInstalling, setPreviewInstalling] = useState(false)
   const [previewStatus, setPreviewStatus] = useState<string | null>(null)
   const [previewError, setPreviewError] = useState<string | null>(null)
+  // Preview-only: lets the tester see the update popup on demand. The
+  // real popup never shows on preview builds (stable can't install
+  // over a preview), so this renders it with sample data instead.
+  const [testUpdatePopup, setTestUpdatePopup] = useState(false)
   // Version whose update notice the user dismissed ("Not now"). Read once
   // from localStorage so the dismissal survives app restarts.
   const [dismissedUpdateVersion, setDismissedUpdateVersion] = useState<string | null>(() => {
@@ -3770,7 +3789,7 @@ export default function App() {
       showToast('Preview mode: updates download in the Tauri app')
       return
     }
-    if (!updateInfo?.apk_url) return
+    if (!updateInfo?.apk_url) return null
     setUpdateDownloading(true)
     setUpdateProgress(0)
     setUpdateStatus(null)
@@ -3787,23 +3806,26 @@ export default function App() {
       )
       setDownloadedUpdatePath(dl.path)
       setUpdateStatus(`Downloaded ${dl.filename} — ready to install.`)
+      return dl.path
     } catch (e) {
       showToast(String(e))
+      return null
     } finally {
       setUpdateDownloading(false)
       unlisten?.()
     }
   }
 
-  const handleInstallUpdate = async () => {
+  const handleInstallUpdate = async (pathOverride?: string) => {
     if (!inTauri) {
       showToast('Preview mode: install runs in the Tauri app')
       return
     }
-    if (!downloadedUpdatePath) return
+    const path = pathOverride ?? downloadedUpdatePath
+    if (!path) return
     setUpdateInstalling(true)
     try {
-      const res = await installAppUpdate(downloadedUpdatePath)
+      const res = await installAppUpdate(path)
       if (res.status === 'needs_permission') {
         setNeedsInstallPermission(true)
       }
@@ -3812,6 +3834,25 @@ export default function App() {
       showToast(String(e))
     } finally {
       setUpdateInstalling(false)
+    }
+  }
+
+  // Popup "Update": download then install in one tap, reusing the updater.
+  const handlePopupUpdate = async () => {
+    if (downloadedUpdatePath) {
+      await handleInstallUpdate()
+      return
+    }
+    const path = await handleDownloadUpdate()
+    if (path) await handleInstallUpdate(path)
+  }
+
+  const handleToggleUpdateNotifications = (next: boolean) => {
+    setUpdateNotifications(next)
+    try {
+      window.localStorage.setItem(UPDATE_NOTIFICATIONS_KEY, next ? 'on' : 'off')
+    } catch {
+      /* storage unavailable — applies for this session */
     }
   }
 
@@ -4332,9 +4373,19 @@ export default function App() {
   // tapped "Not now" on stays hidden. A newer latest_version reappears.
   const updateDismissed =
     !!updateInfo?.latest_version && dismissedUpdateVersion === updateInfo.latest_version
+  // Popup: only a strictly newer, installable release, never dismissed,
+  // never on preview builds (stable can't install over a preview), and
+  // only when notifications are on. One background check on open feeds it.
+  const showUpdatePopup =
+    updateNotifications &&
+    !IS_PREVIEW_BUILD &&
+    !!updateInfo?.update_available &&
+    !!updateInfo.latest_version &&
+    isNewerVersion(updateInfo.latest_version, updateInfo.current_version) &&
+    !updateDismissed
 
-  // Shared props for the update card (Settings section only — the old Home
-  // banner was removed: updates live in Settings and nowhere else).
+  // Shared props for the update card in Settings. The top popup is
+  // separate (UpdateNotificationPopup) and dismissible per version.
   // currentVersion is also the version shown on the About sub-screen.
   const currentVersion = updateInfo?.current_version ?? '0.2.4'
   const updateCardProps = {
@@ -5470,12 +5521,61 @@ export default function App() {
             <motion.div
               key="browse"
               {...PAGE_TRANSITION}
-              className="max-w-6xl mx-auto pt-8 space-y-6"
+              className="max-w-6xl mx-auto pt-8 space-y-6 [touch-action:pan-y]"
               onTouchStart={(e) => {
                 const t = e.touches[0]
                 browseTouchStart.current = t
-                  ? { x: t.clientX, y: t.clientY, t: Date.now() }
+                  ? {
+                      x: t.clientX,
+                      y: t.clientY,
+                      lastX: t.clientX,
+                      lastY: t.clientY,
+                      t: Date.now(),
+                    }
                   : null
+              }}
+              onTouchMove={(e) => {
+                const t = e.touches[0]
+                if (t && browseTouchStart.current) {
+                  browseTouchStart.current.lastX = t.clientX
+                  browseTouchStart.current.lastY = t.clientY
+                }
+              }}
+              onTouchCancel={(e) => {
+                // Nested scrollers (the Live TV channel list) can claim
+                // the gesture and fire touchcancel instead of touchend,
+                // which trapped users on Live TV — no swipe back. Run
+                // the same section-turn check from the last tracked
+                // position. touch-action: pan-y above keeps horizontal
+                // swipes coming to us while vertical scroll stays native.
+                const start = browseTouchStart.current
+                browseTouchStart.current = null
+                if (!start || selectedCatalog) return
+                const dx = start.lastX - start.x
+                const dy = start.lastY - start.y
+                const dt = Date.now() - start.t
+                if (
+                  dt < 700 &&
+                  Math.abs(dx) > 64 &&
+                  Math.abs(dx) > Math.abs(dy) * 1.8 &&
+                  !(e.target as HTMLElement).closest('input, textarea')
+                ) {
+                  const sections: BrowseFilter[] = [
+                    'all',
+                    'movie',
+                    'series',
+                    'anime',
+                    'live',
+                  ]
+                  const idx = sections.indexOf(browseFilter)
+                  const next = idx + (dx < 0 ? 1 : -1)
+                  if (idx >= 0 && next >= 0 && next < sections.length) {
+                    if (showSwipeHint) dismissSwipeHint()
+                    setBrowseSwipeDir(dx < 0 ? 1 : -1)
+                    setBrowseFilter(sections[next])
+                    setBrowseFilterOpen(false)
+                  }
+                }
               }}
               onTouchEnd={(e) => {
                 // Horizontal intent lock (like the player gestures):
@@ -5774,7 +5874,7 @@ export default function App() {
                   </form>
 
                   <LiquidGlass radius={26} bezelWidth={18} refract>
-                    <div className="divide-y divide-white/[0.06] max-h-[60vh] overflow-y-auto">
+                    <div className="divide-y divide-white/[0.06] max-h-[60vh] overflow-y-auto [touch-action:pan-y]">
                       {liveChannels.map((ch) => (
                         <div
                           key={`${ch.id}-${ch.stream_url}`}
@@ -6470,6 +6570,17 @@ export default function App() {
                       chevron
                       onClick={() => setSettingsView('updates')}
                     />
+                    <SettingsRow
+                      label="Update notifications"
+                      hint="Popup when a new release is available"
+                      right={
+                        <SettingsSwitch
+                          checked={updateNotifications}
+                          onToggle={() => handleToggleUpdateNotifications(!updateNotifications)}
+                          label="Update notifications"
+                        />
+                      }
+                    />
                   </SettingsSection>
 
                   <SettingsSection title="Advanced">
@@ -6966,6 +7077,15 @@ export default function App() {
                           untested, and they can break. Never share this screen —
                           regular users don&apos;t have it.
                         </SettingsNote>
+                      </SettingsSection>
+                      <SettingsSection title="Update popup">
+                        <SettingsRow
+                          label="Test update popup"
+                          value="Sample only"
+                          hint="Shows the update popup with sample data — nothing installs"
+                          chevron
+                          onClick={() => setTestUpdatePopup(true)}
+                        />
                       </SettingsSection>
                       <SettingsSection title="GitHub token">
                         {previewToken && !showTokenInput ? (
@@ -7566,6 +7686,55 @@ export default function App() {
           </motion.div>
         )}
       </AnimatePresence>
+
+      {showUpdatePopup && updateInfo && (
+        <UpdateNotificationPopup
+          currentVersion={currentVersion}
+          info={updateInfo}
+          downloading={updateDownloading}
+          downloadProgress={updateProgress}
+          installing={updateInstalling}
+          needsInstallPermission={needsInstallPermission}
+          onIgnore={handleDismissUpdate}
+          onUpdate={() => void handlePopupUpdate()}
+          onOpenInstallSettings={() => void handleOpenInstallSettings()}
+        />
+      )}
+
+      {/* Preview-only test render of the update popup (sample data,
+          clearly marked TEST). Ignore dismisses; Update never installs. */}
+      {IS_PREVIEW_BUILD && testUpdatePopup && (
+        <UpdateNotificationPopup
+          testMode
+          currentVersion={currentVersion}
+          info={{
+            current_version: currentVersion,
+            latest_version: '9.9.9',
+            tag: 'test',
+            notes: [
+              '- TEST popup — sample only, not a real release',
+              '- Popcorn loading everywhere',
+              '- Download options sheet',
+              '- History as video cards',
+            ].join('\n'),
+            apk_url: null,
+            apk_size: null,
+            update_available: true,
+            throttled: false,
+            checked_at: 0,
+          }}
+          downloading={false}
+          downloadProgress={0}
+          installing={false}
+          needsInstallPermission={false}
+          onIgnore={() => setTestUpdatePopup(false)}
+          onUpdate={() => {
+            setTestUpdatePopup(false)
+            showToast('Test only — no install')
+          }}
+          onOpenInstallSettings={() => {}}
+        />
+      )}
 
       {/* Torrent start: clean countdown page (user design
           2026-12-12). Big 15 → 0, no progress bar, no peer/network
