@@ -1,4 +1,3 @@
-import React from 'react'
 import { Download, ExternalLink, Loader2, RefreshCw } from 'lucide-react'
 import { AppUpdateInfo, formatBytes } from '../api/moviebox'
 import { LiquidGlass } from './LiquidGlass'
