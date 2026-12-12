@@ -1,6 +1,6 @@
 # Android in-app updates
 
-MovieBox GUI (Android) can update itself from a GitHub Release — no need
+Playora (Android) can update itself from a GitHub Release — no need
 to go to GitHub and rebuild by hand. This document explains how it works,
 what you must set up once, and what can go wrong.
 
@@ -9,7 +9,7 @@ what you must set up once, and what can go wrong.
 1. **CI builds the APK.** `.github/workflows/android-release.yml` runs
    when `main` changes (or on a `v*` tag / manual run). It builds the
    Tauri Android APK, signs it with the release key, and publishes it to
-   a GitHub Release as `MovieBox-Android-<version>.apk` (+ `SHA256SUMS`).
+   a GitHub Release as `Playora-Android-<version>.apk` (+ `SHA256SUMS`).
    The version comes from `src-tauri/tauri.conf.json`.
 2. **The app checks on open (Android only).** On startup, if
    auto-update is on, the app asks
@@ -23,7 +23,7 @@ what you must set up once, and what can go wrong.
    (Home) and a card (Settings) with the version and release notes.
    **Download update** streams the APK into the app cache dir with a
    progress bar. Only an asset named exactly
-   `MovieBox-Android-<version>.apk` is ever offered — a debug/unsigned
+   `Playora-Android-<version>.apk` is ever offered — a debug/unsigned
    APK is never offered as an update.
 4. **Install.** **Install update** opens the Android system package
    installer via a FileProvider URI. **Android cannot install silently:**
@@ -80,7 +80,7 @@ because a debug APK cannot update a release install.
    `src-tauri/Cargo.toml` (they must match — the updater compares
    against the Cargo version).
 2. Push to `main` (or push a `v<version>` tag).
-3. CI builds, signs and publishes `MovieBox-Android-<version>.apk`.
+3. CI builds, signs and publishes `Playora-Android-<version>.apk`.
 4. Open the app on a phone with the previous version installed: it
    should offer the update.
 
@@ -91,7 +91,7 @@ increases — Android refuses updates with a lower versionCode.
 
 Android 8+ requires the app to be allowed to install other apps.
 The first time you tap **Install update**, if the permission is off,
-the app says so and offers **Allow installs from MovieBox**, which
+the app says so and offers **Allow installs from Playora**, which
 opens the system settings page for this app. Turn it on, go back, and
 tap Install again. The app needs `REQUEST_INSTALL_PACKAGES` (already
 in `AndroidManifest.xml`).
