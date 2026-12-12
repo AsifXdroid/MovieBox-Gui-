@@ -104,7 +104,7 @@ jobs:
           https://ffmpeg.org (Ubuntu source packages for the exact
           versions in this build are available from
           https://packages.ubuntu.com). A written offer for the
-          corresponding source is available from the MovieBox project.
+          corresponding source is available from the Playora project.
           EOF
           du -sh "$DEST"
           ls "$DEST" "$DEST/lib" | head -50
@@ -143,7 +143,7 @@ jobs:
           source: https://github.com/mpv-player/mpv and
           https://ffmpeg.org. Build: shinchiro/mpv-winbuild-cmake
           release 20261210. A written offer for the corresponding
-          source is available from the MovieBox project.
+          source is available from the Playora project.
           "@ | Set-Content "$dest/licenses/SOURCE-OFFER.txt"
           Get-ChildItem -Recurse $dest | Measure-Object Length -Sum
           & "$dest/mpv.exe" --version | Select-Object -First 1
@@ -159,7 +159,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bundles"
           # Release page carries only AppImage + exe (+ APK from Android job).
           find src-tauri/target -type f \( \
-            -path '*/bundle/appimage/MovieBox*.AppImage' -o \
+            -path '*/bundle/appimage/Playora*.AppImage' -o \
             -path '*/bundle/nsis/*.exe' \
           \) -exec cp -v {} "$RUNNER_TEMP/bundles/" \;
           ls -la "$RUNNER_TEMP/bundles/"

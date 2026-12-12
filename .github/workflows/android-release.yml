@@ -1,9 +1,9 @@
-# Android release APK for MovieBox GUI (Tauri).
+# Android release APK for Playora (Tauri).
 #
 # Publishes a signed release APK to a GitHub Release so the in-app
 # updater (src-tauri/src/app_update.rs) can offer it inside the app.
 # The updater only accepts an asset named exactly
-#   MovieBox-Android-<version>.apk
+#   Playora-Android-<version>.apk
 # so the asset name below and the Rust checker must stay in sync.
 #
 # SIGNING — READ THIS FIRST
@@ -195,7 +195,7 @@ jobs:
         run: |
           BUILD_TOOLS="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)"
           VERSION="${{ needs.prepare-release.outputs.version }}"
-          OUT="MovieBox-Android-${VERSION}.apk"
+          OUT="Playora-Android-${VERSION}.apk"
           "$BUILD_TOOLS/zipalign" -f 4 "${{ steps.apk.outputs.apk }}" "$RUNNER_TEMP/aligned.apk"
           "$BUILD_TOOLS/apksigner" sign \
             --ks "$RUNNER_TEMP/moviebox-release.keystore" \
@@ -211,22 +211,22 @@ jobs:
         if: steps.signing.outputs.signed != 'true'
         run: |
           VERSION="${{ needs.prepare-release.outputs.version }}"
-          cp "${{ steps.apk.outputs.apk }}" "MovieBox-Android-${VERSION}-debug.apk"
-          echo "::warning::DEBUG APK MovieBox-Android-${VERSION}-debug.apk cannot update a release install. Add the signing secrets and re-run for a signed release."
+          cp "${{ steps.apk.outputs.apk }}" "Playora-Android-${VERSION}-debug.apk"
+          echo "::warning::DEBUG APK Playora-Android-${VERSION}-debug.apk cannot update a release install. Add the signing secrets and re-run for a signed release."
 
       - name: Upload debug APK as workflow artifact
         if: steps.signing.outputs.signed != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: moviebox-android-debug-${{ needs.prepare-release.outputs.version }}
-          path: MovieBox-Android-${{ needs.prepare-release.outputs.version }}-debug.apk
+          name: playora-android-debug-${{ needs.prepare-release.outputs.version }}
+          path: Playora-Android-${{ needs.prepare-release.outputs.version }}-debug.apk
 
       - name: Upload signed APK as workflow artifact
         if: steps.signing.outputs.signed == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: release-assets-android
-          path: MovieBox-Android-${{ needs.prepare-release.outputs.version }}.apk
+          path: Playora-Android-${{ needs.prepare-release.outputs.version }}.apk
           if-no-files-found: error
 
   build-desktop:
@@ -243,6 +243,8 @@ jobs:
     needs: [prepare-release, build-android, build-desktop]
     runs-on: ubuntu-latest
     steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
       - name: Download built release assets
         uses: actions/download-artifact@v4
         with:
