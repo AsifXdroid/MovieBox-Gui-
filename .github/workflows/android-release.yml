@@ -34,18 +34,6 @@
 name: Android Release
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - 'src/**'
-      - 'src-tauri/**'
-      - 'moviebox-core/**'
-      - 'package.json'
-      - 'package-lock.json'
-      - '.github/workflows/android-release.yml'
-    tags:
-      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -137,9 +125,11 @@ jobs:
       - name: Prepare Android versionCode / versionName
         run: |
           # versionCode must increase with every release or Android will
-          # refuse the update. GITHUB_RUN_NUMBER only ever grows.
+          # refuse the update. Minutes since the Unix epoch (same scheme
+          # as preview builds) so a release installs over a preview too.
+          VERSION_CODE=$(( $(date -u +%s) / 60 ))
           cat > src-tauri/gen/android/app/tauri.properties <<EOF
-          tauri.android.versionCode=${{ github.run_number }}
+          tauri.android.versionCode=${VERSION_CODE}
           tauri.android.versionName=${{ steps.version.outputs.version }}
           EOF
           cat src-tauri/gen/android/app/tauri.properties
@@ -165,9 +155,9 @@ jobs:
           export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
           export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
           if [ "${{ steps.signing.outputs.signed }}" = "true" ]; then
-            npm run tauri android build
+            npm run tauri android build -- --target aarch64 --apk
           else
-            npm run tauri android build -- --debug
+            npm run tauri android build -- --target aarch64 --apk --debug
           fi
 
       - name: Locate built APK
