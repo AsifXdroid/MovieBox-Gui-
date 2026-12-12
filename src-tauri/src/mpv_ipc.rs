@@ -270,7 +270,7 @@ pub fn bundled_mpv_path(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
         }
     }
     if let Ok(appdir) = std::env::var("APPDIR") {
-        roots.push(PathBuf::from(appdir).join("usr").join("bin"));
+        roots.push(PathBuf::from(appdir.clone()).join("usr").join("bin"));
         roots.push(PathBuf::from(appdir).join("usr").join("lib"));
     }
     for root in roots {
