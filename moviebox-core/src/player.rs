@@ -520,7 +520,10 @@ fn mpv_command_impl(
     // can stall and render black frames; OpenGL + software decode renders
     // immediately and reliably across Intel/NVIDIA/AMD setups.
     if cfg!(all(target_os = "linux", not(target_os = "android"))) && !crate::config::is_termux_environment() {
-        command.arg(format!("{prefix}vo=gpu"));
+        // vo fallback chain: gpu first, then xv/x11 — a GPU-context
+        // failure (e.g. GBM init) must fall back to a working output
+        // instead of dying (1.0.2: forced vo=gpu alone was fatal).
+        command.arg(format!("{prefix}vo=gpu,xv,x11"));
         command.arg(format!("{prefix}gpu-api=opengl"));
         command.arg(format!("{prefix}hwdec=no"));
     } else {
