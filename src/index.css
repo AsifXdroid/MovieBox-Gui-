@@ -288,26 +288,54 @@
   contain-intrinsic-size: auto 250px;
 }
 
-/* Playora loading: soft paper-leaf branding. The logo breathes
-   gently (slow scale + opacity) with a thin line under it.
-   Small places use a quiet spinning circle instead. */
-@keyframes playoraBreathe {
-  0%, 100% { transform: scale(1); opacity: 0.82; }
-  50% { transform: scale(1.045); opacity: 1; }
+/* The loading indicator — the pill loader the user chose.
+   A white outlined pill whose inner fill slides side to side.
+   `.loader--sm` is the same animation scaled down for rows and
+   buttons where space is tight. */
+.loader {
+  width: 65px;
+  height: 30px;
+  position: relative;
 }
-.playora-breathe {
-  animation: playoraBreathe 2.4s ease-in-out infinite;
+.loader:before {
+  content: "";
+  position: absolute;
+  border-radius: 50px;
+  box-shadow: 0 0 0 3px inset #fff;
+  animation: l3 0.75s infinite alternate;
 }
-.playora-line {
-  display: block;
-  width: 56px;
-  height: 1px;
-  border-radius: 999px;
-  background: linear-gradient(90deg, transparent, rgba(255,255,255,0.45), transparent);
-  animation: playoraBreathe 2.4s ease-in-out infinite;
+@keyframes l3 {
+  0% {
+    inset: 0 35px 0 0;
+  }
+  50% {
+    inset: 0 0 0 0;
+  }
+  100% {
+    inset: 0 0 0 35px;
+  }
+}
+.loader--sm {
+  width: 32px;
+  height: 15px;
+}
+.loader--sm:before {
+  box-shadow: 0 0 0 2px inset #fff;
+  animation-name: l3sm;
+}
+@keyframes l3sm {
+  0% {
+    inset: 0 17px 0 0;
+  }
+  50% {
+    inset: 0 0 0 0;
+  }
+  100% {
+    inset: 0 0 0 17px;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
-  .playora-breathe, .playora-line {
+  .loader:before, .loader--sm:before {
     animation: none;
   }
 }
