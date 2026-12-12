@@ -1,80 +1,7 @@
-import { useId, useState } from 'react'
-import { ChevronDown, Download, ExternalLink, RefreshCw } from 'lucide-react'
+import { useState } from 'react'
+import { ChevronDown, Download, ExternalLink } from 'lucide-react'
 import { AppUpdateInfo, formatBytes } from '../api/moviebox'
 import { SettingsNote, SettingsRow, SettingsSection, SettingsSwitch } from './SettingsList'
-
-// Mini version of App.tsx's PopcornLoading artwork (duplicated small
-// here to avoid a circular import — App.tsx imports this card).
-// Same red/white bucket, cream kernels popping out, CSS animation
-// from index.css (.popcorn-kernel / .popcorn-bucket).
-function MiniPopcorn() {
-  const clipId = useId().replace(/:/g, '')
-  const kernel = (cx: number, cy: number, r: number, key?: string) => (
-    <g key={key}>
-      <circle cx={cx} cy={cy + r * 0.28} r={r * 0.92} fill="#F7DFA7" />
-      <circle cx={cx - r * 0.42} cy={cy - r * 0.18} r={r * 0.66} fill="#FFF6DE" />
-      <circle cx={cx + r * 0.42} cy={cy - r * 0.18} r={r * 0.66} fill="#FFF6DE" />
-      <circle cx={cx} cy={cy - r * 0.48} r={r * 0.72} fill="#FFF6DE" />
-      <circle cx={cx} cy={cy + r * 0.1} r={r * 0.4} fill="#FFB52E" />
-    </g>
-  )
-  return (
-    <svg
-      width={24}
-      height={24}
-      viewBox="0 0 104 104"
-      aria-hidden="true"
-      className="block shrink-0 -my-1"
-    >
-      <defs>
-        <clipPath id={clipId}>
-          <path d="M20 46 L84 46 L76 96 L28 96 Z" />
-        </clipPath>
-      </defs>
-      {[
-        { cx: 40, dx: '-16px', dy: '-30px', rot: '-45deg', delay: '0s' },
-        { cx: 52, dx: '0px', dy: '-34px', rot: '0deg', delay: '0.45s' },
-        { cx: 64, dx: '16px', dy: '-30px', rot: '45deg', delay: '0.9s' },
-      ].map((k, i) => (
-        <g
-          key={i}
-          className="popcorn-kernel"
-          style={
-            {
-              animationDelay: k.delay,
-              '--dx': k.dx,
-              '--dy': k.dy,
-              '--rot': k.rot,
-            } as React.CSSProperties
-          }
-        >
-          {kernel(k.cx, 42, 6)}
-        </g>
-      ))}
-      <g className="popcorn-bucket">
-        <g className="popcorn-mound">{kernel(36, 44, 9, 'm0')}</g>
-        <g className="popcorn-mound" style={{ animationDelay: '0.14s' } as React.CSSProperties}>{kernel(52, 40, 10.5, 'm1')}</g>
-        <g className="popcorn-mound" style={{ animationDelay: '0.28s' } as React.CSSProperties}>{kernel(68, 44, 9, 'm2')}</g>
-        <g clipPath={`url(#${clipId})`}>
-          {[0, 1, 2, 3, 4, 5, 6].map((i) => (
-            <rect
-              key={i}
-              x={20 + i * (64 / 7)}
-              y={46}
-              width={64 / 7 + 1}
-              height={50}
-              fill={i % 2 === 0 ? '#E50914' : '#F5F5F5'}
-            />
-          ))}
-          <rect x={20} y={46} width={12} height={50} fill="#000000" opacity={0.2} />
-          <rect x={72} y={46} width={12} height={50} fill="#000000" opacity={0.2} />
-        </g>
-        <rect x={18.5} y={43.5} width={67} height={5} rx={2.5} fill="#F5F5F5" />
-        <path d="M46 63 L46 79 L60 71 Z" fill="#FFFFFF" />
-      </g>
-    </svg>
-  )
-}
 
 export interface AppUpdateCardProps {
   /** Current app version, e.g. "0.1.0" (from get_settings / update info). */
@@ -160,7 +87,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
     isNewerVersion(info.latest_version, currentVersion)
   const installNote =
     info?.install_mode === 'appimage_replace'
-      ? 'Downloads the new AppImage, replaces this executable, and restarts MovieBox.'
+      ? 'Downloads the new AppImage, replaces this executable, and restarts Playora.'
       : info?.install_mode === 'installer'
         ? 'Downloads the platform installer and opens it with your system package handler.'
         : info?.install_mode === 'manual_release'
@@ -195,7 +122,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
           disabled={checking}
           right={
             checking ? (
-              <RefreshCw className="w-4 h-4 animate-spin text-[#8A8F98] shrink-0" />
+              <span aria-hidden="true" className="loader loader--sm shrink-0" />
             ) : undefined
           }
         />
@@ -232,7 +159,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                   className="w-full h-12 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-sm font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
                 >
                   {downloading ? (
-                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span aria-hidden="true" className="loader loader--sm shrink-0" />
                   ) : (
                     <Download className="w-4 h-4" />
                   )}
@@ -245,7 +172,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                   className="w-full h-12 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-sm font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
                 >
                   {installing ? (
-                    <RefreshCw className="w-4 h-4 animate-spin" />
+                    <span aria-hidden="true" className="loader loader--sm shrink-0" />
                   ) : (
                     <Download className="w-4 h-4" />
                   )}
@@ -272,7 +199,7 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
                 onClick={onOpenInstallSettings}
                 className="w-full h-11 rounded-full border border-white/20 text-sm text-zinc-100 inline-flex items-center justify-center gap-2"
               >
-                Allow installs from MovieBox
+                Allow installs from Playora
               </button>
             )}
           </div>
@@ -410,7 +337,7 @@ export function UpdateNotificationPopup(props: UpdateNotificationPopupProps) {
             Ignore
           </button>
           <button onClick={props.onUpdate} disabled={busy} className="h-10 px-5 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60">
-            {busy ? <MiniPopcorn /> : <Download className="w-3.5 h-3.5" />}
+            {busy ? <span aria-hidden="true" className="loader loader--sm shrink-0" /> : <Download className="w-3.5 h-3.5" />}
             {props.installing ? 'Installing…' : props.downloading ? 'Downloading…' : 'Update'}
           </button>
           {props.needsInstallPermission && (
