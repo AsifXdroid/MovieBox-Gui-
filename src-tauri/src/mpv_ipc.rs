@@ -53,8 +53,12 @@ fn connect(endpoint: &str) -> Result<Box<dyn ReadWrite>, String> {
     {
         let stream = std::os::unix::net::UnixStream::connect(endpoint)
             .map_err(|e| format!("mpv IPC socket unavailable: {e}"))?;
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+        // Short timeouts: a stalled mpv must not hang the 2s player
+        // poll (or a track switch) for seconds — 1s per read is
+        // plenty on a local socket, and the caller treats a timeout
+        // as "no fresh data" and keeps the last known position.
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(1)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
         Ok(Box::new(stream))
     }
 }
@@ -62,25 +66,27 @@ fn connect(endpoint: &str) -> Result<Box<dyn ReadWrite>, String> {
 trait ReadWrite: std::io::Read + Write {}
 impl<T: std::io::Read + Write> ReadWrite for T {}
 
-/// Send one IPC command, e.g. `["get_property", "track-list"]`, and
-/// return the `data` field of mpv's reply.
-pub fn command(endpoint: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+/// Send one IPC command over an already-open connection and return
+/// the `data` field of mpv's reply. mpv may interleave event messages;
+/// read until our `request_id` arrives.
+fn command_on(
+    stream: &mut BufReader<Box<dyn ReadWrite>>,
+    args: serde_json::Value,
+) -> Result<serde_json::Value, String> {
     let request_id = REQUEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut stream = connect(endpoint)?;
     let payload = serde_json::json!({ "command": args, "request_id": request_id });
     let mut line = serde_json::to_string(&payload).map_err(|e| e.to_string())?;
     line.push('\n');
     stream
+        .get_mut()
         .write_all(line.as_bytes())
         .map_err(|e| format!("mpv IPC write failed: {e}"))?;
-    let _ = stream.flush();
+    let _ = stream.get_mut().flush();
 
-    let mut reader = BufReader::new(stream);
     let mut buf = String::new();
-    // mpv may interleave event messages; read until our reply arrives.
     for _ in 0..200 {
         buf.clear();
-        let n = reader
+        let n = stream
             .read_line(&mut buf)
             .map_err(|e| format!("mpv IPC read failed: {e}"))?;
         if n == 0 {
@@ -102,6 +108,14 @@ pub fn command(endpoint: &str, args: serde_json::Value) -> Result<serde_json::Va
         return Ok(msg.get("data").cloned().unwrap_or(serde_json::Value::Null));
     }
     Err("mpv IPC: no reply from player".to_string())
+}
+
+/// Send one IPC command, e.g. `["get_property", "track-list"]`, and
+/// return the `data` field of mpv's reply.
+pub fn command(endpoint: &str, args: serde_json::Value) -> Result<serde_json::Value, String> {
+    let stream = connect(endpoint)?;
+    let mut reader = BufReader::new(stream);
+    command_on(&mut reader, args)
 }
 
 pub fn get_property(endpoint: &str, name: &str) -> Result<serde_json::Value, String> {
@@ -142,6 +156,11 @@ pub struct DesktopPlayerTracks {
     pub duration_seconds: f64,
     pub paused: bool,
     pub volume: f64,
+    /// True while mpv is stalled filling its cache or seeking — i.e.
+    /// the video is not actually playing yet. The frontend shows the
+    /// loading pill while this is true; without it, a buffering
+    /// desktop player looked exactly like a dead one.
+    pub buffering: bool,
 }
 
 impl DesktopPlayerTracks {
@@ -155,6 +174,7 @@ impl DesktopPlayerTracks {
             duration_seconds: 0.0,
             paused: false,
             volume: 100.0,
+            buffering: false,
         }
     }
 }
@@ -192,24 +212,46 @@ fn parse_tracks(track_list: &serde_json::Value, kind: &str) -> Vec<DesktopTrack>
 }
 
 /// Snapshot of the running mpv: real track list + position/duration.
+/// One socket connection for all five property reads — before, each
+/// `get_property` opened its own connection, so every 2s player poll
+/// paid five connects plus five round-trips, and a stalled mpv could
+/// hold the poll for up to 15s. A failed read just falls back to the
+/// last known value; the poll never blocks on one property.
 pub fn snapshot(endpoint: &str, bundled: bool) -> Result<DesktopPlayerTracks, String> {
-    let track_list = get_property(endpoint, "track-list")?;
-    let position = get_property(endpoint, "time-pos")
+    let stream = connect(endpoint)?;
+    let mut reader = BufReader::new(stream);
+    let track_list = command_on(&mut reader, serde_json::json!(["get_property", "track-list"]))?;
+    let position = command_on(&mut reader, serde_json::json!(["get_property", "time-pos"]))
         .ok()
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
-    let duration = get_property(endpoint, "duration")
+    let duration = command_on(&mut reader, serde_json::json!(["get_property", "duration"]))
         .ok()
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0);
-    let paused = get_property(endpoint, "pause")
+    let paused = command_on(&mut reader, serde_json::json!(["get_property", "pause"]))
         .ok()
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let volume = get_property(endpoint, "volume")
+    let volume = command_on(&mut reader, serde_json::json!(["get_property", "volume"]))
         .ok()
         .and_then(|v| v.as_f64())
         .unwrap_or(100.0);
+    // Stalled filling the cache, or mid-seek: the video is not
+    // playing yet even though the process is up and the socket
+    // answers. Both properties are old mpv API (pre-0.34), so the
+    // bundled 0.34 and any system mpv answer them.
+    let paused_for_cache = command_on(
+        &mut reader,
+        serde_json::json!(["get_property", "paused-for-cache"]),
+    )
+    .ok()
+    .and_then(|v| v.as_bool())
+    .unwrap_or(false);
+    let seeking = command_on(&mut reader, serde_json::json!(["get_property", "seeking"]))
+        .ok()
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     Ok(DesktopPlayerTracks {
         running: true,
         bundled,
@@ -219,6 +261,7 @@ pub fn snapshot(endpoint: &str, bundled: bool) -> Result<DesktopPlayerTracks, St
         duration_seconds: duration,
         paused,
         volume,
+        buffering: paused_for_cache || seeking,
     })
 }
 
@@ -249,7 +292,7 @@ pub fn bundled_mpv_path(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
         }
     }
     if let Ok(appdir) = std::env::var("APPDIR") {
-        roots.push(PathBuf::from(appdir).join("usr").join("bin"));
+        roots.push(PathBuf::from(appdir.clone()).join("usr").join("bin"));
         roots.push(PathBuf::from(appdir).join("usr").join("lib"));
     }
     for root in roots {
