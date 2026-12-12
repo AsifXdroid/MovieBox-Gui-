@@ -1,7 +1,7 @@
 import { useId, useState } from 'react'
 import { ChevronDown, Download, ExternalLink, RefreshCw } from 'lucide-react'
 import { AppUpdateInfo, formatBytes } from '../api/moviebox'
-import { LiquidGlass } from './LiquidGlass'
+import { SettingsNote, SettingsRow, SettingsSection, SettingsSwitch } from './SettingsList'
 
 // Mini version of App.tsx's PopcornLoading artwork (duplicated small
 // here to avoid a circular import — App.tsx imports this card).
@@ -32,9 +32,9 @@ function MiniPopcorn() {
         </clipPath>
       </defs>
       {[
-        { cx: 40, dx: '-16px', delay: '0s' },
-        { cx: 52, dx: '0px', delay: '0.45s' },
-        { cx: 64, dx: '16px', delay: '0.9s' },
+        { cx: 40, dx: '-16px', dy: '-30px', rot: '-45deg', delay: '0s' },
+        { cx: 52, dx: '0px', dy: '-34px', rot: '0deg', delay: '0.45s' },
+        { cx: 64, dx: '16px', dy: '-30px', rot: '45deg', delay: '0.9s' },
       ].map((k, i) => (
         <g
           key={i}
@@ -43,6 +43,8 @@ function MiniPopcorn() {
             {
               animationDelay: k.delay,
               '--dx': k.dx,
+              '--dy': k.dy,
+              '--rot': k.rot,
             } as React.CSSProperties
           }
         >
@@ -50,9 +52,9 @@ function MiniPopcorn() {
         </g>
       ))}
       <g className="popcorn-bucket">
-        {kernel(36, 44, 9, 'm0')}
-        {kernel(52, 40, 10.5, 'm1')}
-        {kernel(68, 44, 9, 'm2')}
+        <g className="popcorn-mound">{kernel(36, 44, 9, 'm0')}</g>
+        <g className="popcorn-mound" style={{ animationDelay: '0.14s' } as React.CSSProperties}>{kernel(52, 40, 10.5, 'm1')}</g>
+        <g className="popcorn-mound" style={{ animationDelay: '0.28s' } as React.CSSProperties}>{kernel(68, 44, 9, 'm2')}</g>
         <g clipPath={`url(#${clipId})`}>
           {[0, 1, 2, 3, 4, 5, 6].map((i) => (
             <rect
@@ -121,10 +123,11 @@ function formatCheckedAt(epochSecs: number): string {
 }
 
 /**
- * Cross-platform in-app updates card (Android + Desktop).
- * Lives in Settings only. The available-update notice is a single compact
- * row with a "Not now" dismiss; a dismissed version collapses to one muted
- * line until a newer version appears.
+ * Cross-platform in-app updates, as a native Settings screen: flat
+ * Material 3 sections and rows (same as the rest of Settings) — no
+ * glass card / plate around it. Lives in Settings only. The
+ * available-update notice is rows + one full-width action, and a
+ * dismissed version collapses to a single row until a newer one appears.
  */
 export function AppUpdateCard(props: AppUpdateCardProps) {
   const {
@@ -155,189 +158,170 @@ export function AppUpdateCard(props: AppUpdateCardProps) {
     !!info?.latest_version &&
     !info.update_available &&
     isNewerVersion(info.latest_version, currentVersion)
+  const installNote =
+    info?.install_mode === 'appimage_replace'
+      ? 'Downloads the new AppImage, replaces this executable, and restarts Playora.'
+      : info?.install_mode === 'installer'
+        ? 'Downloads the platform installer and opens it with your system package handler.'
+        : info?.install_mode === 'manual_release'
+          ? 'No matching installer asset was attached for this platform yet — open the GitHub Release to download manually.'
+          : 'Android opens the system installer — tap Install there. The update must be signed with the same key as this install.'
 
   return (
-    <LiquidGlass radius={26} bezelWidth={18} refract>
-      <div className="p-4 space-y-3">
-        <div className="flex items-center justify-between gap-3">
-          <div className="min-w-0">
-            <p className="text-xs font-medium text-white">App updates</p>
-            <p className="text-[11px] text-[#8A8F98] mt-0.5">
-              Current version {currentVersion}
-              {info?.latest_version && info.latest_version !== currentVersion
-                ? ` · Latest ${info.latest_version}`
-                : ''}
-              {' · '}Last checked {formatCheckedAt(lastChecked)}
-            </p>
-          </div>
-          <button
-            onClick={onCheckNow}
-            disabled={checking}
-            className="h-8 px-3.5 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-1.5 shrink-0 disabled:opacity-60"
-          >
-            {checking ? (
-              <MiniPopcorn />
-            ) : (
-              <RefreshCw className="w-3.5 h-3.5" />
-            )}
-            Check
-          </button>
-        </div>
-
-        <label className="flex items-center justify-between gap-3 cursor-pointer">
-          <span className="text-xs text-zinc-200">Check for updates on open</span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={autoUpdate}
-            onClick={() => onToggleAutoUpdate(!autoUpdate)}
-            className={`w-10 h-6 rounded-full relative transition-colors shrink-0 ${
-              autoUpdate ? 'bg-white' : 'bg-white/[0.15]'
-            }`}
-          >
-            <span
-              className={`absolute top-0.5 w-5 h-5 rounded-full bg-[#08090A] transition-all ${
-                autoUpdate ? 'left-[18px]' : 'left-0.5'
-              }`}
+    <div className="space-y-6">
+      <SettingsSection title="App updates">
+        <SettingsRow label="Current version" value={`v${currentVersion}`} />
+        <SettingsRow
+          label="Latest version"
+          value={info?.latest_version ? `v${info.latest_version}` : 'Not checked yet'}
+        />
+        <SettingsRow label="Last checked" value={formatCheckedAt(lastChecked)} />
+        <SettingsRow
+          label="Check for updates on open"
+          hint="Checks once when the app opens"
+          right={
+            <SettingsSwitch
+              checked={autoUpdate}
+              onToggle={() => onToggleAutoUpdate(!autoUpdate)}
+              label="Check for updates on open"
             />
-          </button>
-        </label>
+          }
+        />
+        <SettingsRow
+          label="Check now"
+          value={checking ? 'Checking…' : undefined}
+          chevron={!checking}
+          onClick={onCheckNow}
+          disabled={checking}
+          right={
+            checking ? (
+              <RefreshCw className="w-4 h-4 animate-spin text-[#8A8F98] shrink-0" />
+            ) : undefined
+          }
+        />
+      </SettingsSection>
 
-        {available && info && !dismissed && (
-          <div className="rounded-[16px] bg-white/[0.06] border border-white/[0.1] p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs font-medium text-white min-w-0">
-                Update available: v{info.latest_version}
-                {info.apk_size ? ` · ${formatBytes(info.apk_size)}` : ''}
-              </p>
-              {!downloading && !downloadedPath && (
-                <button
-                  onClick={onDismissUpdate}
-                  className="text-[11px] text-[#8A8F98] hover:text-white transition-colors shrink-0"
-                >
-                  Not now
-                </button>
-              )}
-            </div>
-            {downloading && (
-              <div>
-                <div className="flex justify-between font-mono text-[10px] text-[#8A8F98] mb-1">
-                  <span>Downloading…</span>
-                  <span>
-                    {downloadProgress >= 0 ? `${Math.round(downloadProgress * 100)}%` : ''}
-                  </span>
-                </div>
-                <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
-                  <div
-                    className="h-full bg-white rounded-full transition-all duration-300"
-                    style={{ width: `${Math.max(0, Math.min(1, downloadProgress)) * 100}%` }}
-                  />
-                </div>
+      {available && info && !dismissed && (
+        <SettingsSection title="Update available">
+          <SettingsRow
+            label="Version"
+            value={`v${info.latest_version}${info.apk_size ? ` · ${formatBytes(info.apk_size)}` : ''}`}
+          />
+          {downloading && (
+            <div className="px-1 pt-1">
+              <div className="flex justify-between font-mono text-[10px] text-[#8A8F98] mb-1.5">
+                <span>Downloading…</span>
+                <span>
+                  {downloadProgress >= 0 ? `${Math.round(downloadProgress * 100)}%` : ''}
+                </span>
               </div>
-            )}
-            <div className="flex flex-wrap gap-2">
-              {info.apk_url ? (
-                !downloadedPath ? (
-                  <button
-                    onClick={onDownload}
-                    disabled={downloading}
-                    className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
-                  >
-                    {downloading ? (
-                      <MiniPopcorn />
-                    ) : (
-                      <Download className="w-3.5 h-3.5" />
-                    )}
-                    Download update
-                  </button>
-                ) : (
-                  <button
-                    onClick={onInstall}
-                    disabled={installing}
-                    className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-60"
-                  >
-                    {installing ? (
-                      <MiniPopcorn />
-                    ) : (
-                      <Download className="w-3.5 h-3.5" />
-                    )}
-                    {info.install_mode === 'appimage_replace'
-                      ? 'Install & Restart'
-                      : info.install_mode === 'installer'
-                        ? 'Open Installer'
-                        : 'Install update'}
-                  </button>
-                )
-              ) : info.release_url ? (
-                <a
-                  href={info.release_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="h-9 px-4 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-xs font-medium inline-flex items-center gap-1.5"
-                >
-                  <ExternalLink className="w-3.5 h-3.5" />
-                  Open Release
-                </a>
-              ) : null}
-              {needsInstallPermission && (
-                <button
-                  onClick={onOpenInstallSettings}
-                  className="h-9 px-4 rounded-full liquid-glass-pill text-xs text-zinc-100 inline-flex items-center gap-1.5"
-                >
-                  Allow installs from MovieBox
-                </button>
-              )}
+              <div className="h-1 rounded-full bg-white/[0.08] overflow-hidden">
+                <div
+                  className="h-full bg-white rounded-full transition-all duration-300"
+                  style={{ width: `${Math.max(0, Math.min(1, downloadProgress)) * 100}%` }}
+                />
+              </div>
             </div>
-            <p className="text-[10px] text-[#8A8F98] leading-relaxed">
-              {info.install_mode === 'appimage_replace'
-                ? 'Downloads the new AppImage, replaces this executable, and restarts MovieBox.'
-                : info.install_mode === 'installer'
-                  ? 'Downloads the platform installer and opens it with your system package handler.'
-                  : info.install_mode === 'manual_release'
-                    ? 'No matching installer asset was attached for this platform yet — open the GitHub Release to download manually.'
-                    : 'Android opens the system installer — tap Install there. The update must be signed with the same key as this install.'}
-            </p>
+          )}
+          <div className="pt-2 space-y-2">
+            {info.apk_url ? (
+              !downloadedPath ? (
+                <button
+                  onClick={onDownload}
+                  disabled={downloading}
+                  className="w-full h-12 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-sm font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  {downloading ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  Download update
+                </button>
+              ) : (
+                <button
+                  onClick={onInstall}
+                  disabled={installing}
+                  className="w-full h-12 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-sm font-medium inline-flex items-center justify-center gap-2 disabled:opacity-60"
+                >
+                  {installing ? (
+                    <RefreshCw className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <Download className="w-4 h-4" />
+                  )}
+                  {info.install_mode === 'appimage_replace'
+                    ? 'Install & Restart'
+                    : info.install_mode === 'installer'
+                      ? 'Open Installer'
+                      : 'Install update'}
+                </button>
+              )
+            ) : info.release_url ? (
+              <a
+                href={info.release_url}
+                target="_blank"
+                rel="noreferrer"
+                className="w-full h-12 rounded-full bg-white text-[#08090A] hover:bg-zinc-200 text-sm font-medium inline-flex items-center justify-center gap-2"
+              >
+                <ExternalLink className="w-4 h-4" />
+                Open Release
+              </a>
+            ) : null}
+            {needsInstallPermission && (
+              <button
+                onClick={onOpenInstallSettings}
+                className="w-full h-11 rounded-full border border-white/20 text-sm text-zinc-100 inline-flex items-center justify-center gap-2"
+              >
+                Allow installs from Playora
+              </button>
+            )}
           </div>
-        )}
+          <SettingsNote>{installNote}</SettingsNote>
+          {!downloading && !downloadedPath && (
+            <SettingsRow
+              label="Not now"
+              hint="Hide this update until a newer version appears"
+              chevron
+              onClick={onDismissUpdate}
+            />
+          )}
+        </SettingsSection>
+      )}
 
-        {available && info && dismissed && (
-          <div className="flex items-center justify-between gap-2 rounded-[16px] bg-white/[0.03] border border-white/[0.06] px-3.5 py-2.5">
-            <p className="text-[11px] text-[#8A8F98] min-w-0">
-              Update v{info.latest_version} available
-            </p>
-            <button
-              onClick={onShowUpdate}
-              className="text-[11px] text-zinc-100 hover:text-white transition-colors shrink-0"
-            >
-              Show
-            </button>
-          </div>
-        )}
+      {available && info && dismissed && (
+        <SettingsSection title="Update available">
+          <SettingsRow
+            label="Version"
+            value={`v${info.latest_version}`}
+            chevron
+            onClick={onShowUpdate}
+          />
+        </SettingsSection>
+      )}
 
-        {isPreviewBuild && (
-          <p className="text-[11px] text-[#8A8F98]">
-            Tester preview build — stable updates can’t install over a preview. Get
-            newer previews from Tester previews in Settings.
-          </p>
-        )}
-        {info && !available && !info.throttled && !isPreviewBuild && !newerButUnavailable && (
-          <p className="text-[11px] text-[#8A8F98]">You are on the latest version.</p>
-        )}
-        {newerButUnavailable && !isPreviewBuild && (
-          <p className="text-[11px] text-[#8A8F98]">
-            v{info?.latest_version} is out, but no installable file was found for this
-            device yet — check again later.
-          </p>
-        )}
-        {info?.throttled && (
-          <p className="text-[11px] text-[#8A8F98]">
-            Checked recently — automatic checks run at most once every 6 hours. Use Check
-            to force one.
-          </p>
-        )}
-        {status && <p className="text-[11px] text-zinc-300">{status}</p>}
-      </div>
-    </LiquidGlass>
+      {isPreviewBuild && (
+        <SettingsNote>
+          Tester preview build — stable updates can’t install over a preview. Get
+          newer previews from Tester previews in Settings.
+        </SettingsNote>
+      )}
+      {info && !available && !info.throttled && !isPreviewBuild && !newerButUnavailable && (
+        <SettingsNote>You are on the latest version.</SettingsNote>
+      )}
+      {newerButUnavailable && !isPreviewBuild && (
+        <SettingsNote>
+          v{info?.latest_version} is out, but no installable file was found for this
+          device yet — check again later.
+        </SettingsNote>
+      )}
+      {info?.throttled && (
+        <SettingsNote>
+          Checked recently — automatic checks run at most once every 6 hours. Use Check
+          now to force one.
+        </SettingsNote>
+      )}
+      {status && <SettingsNote>{status}</SettingsNote>}
+    </div>
   )
 }
 
