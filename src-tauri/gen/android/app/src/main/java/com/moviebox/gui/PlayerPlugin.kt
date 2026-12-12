@@ -28,7 +28,7 @@ import java.io.File
 class LaunchPlayerArgs {
   var url: String = ""
   var directUrl: String? = null
-  var title: String? = "MovieBox"
+  var title: String? = "Playora"
   var player: String? = "builtin"
   var subtitleUrl: String? = null
   var directSubtitleUrl: String? = null
@@ -138,7 +138,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     val intent = Intent(activity, PlayerActivity::class.java).apply {
       putExtra(PlayerActivity.EXTRA_URL, chosenUrl)
       putExtra(PlayerActivity.EXTRA_PROXY_URL, args.url)
-      putExtra(PlayerActivity.EXTRA_TITLE, args.title ?: "MovieBox")
+      putExtra(PlayerActivity.EXTRA_TITLE, args.title ?: "Playora")
       putExtra(PlayerActivity.EXTRA_SUBTITLE_URL, chosenSub)
       putStringArrayListExtra(PlayerActivity.EXTRA_HEADERS, ArrayList(headerList))
       putExtra(PlayerActivity.EXTRA_IS_LOCAL, isLocal)
@@ -213,7 +213,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
       res.put("status", "needs_permission")
       res.put(
         "message",
-        "Allow MovieBox to install apps first: Settings > Install unknown apps",
+        "Allow Playora to install apps first: Settings > Install unknown apps",
       )
       invoke.resolve(res)
       return
@@ -575,7 +575,7 @@ class PlayerPlugin(private val activity: Activity) : Plugin(activity) {
     try {
       DownloadService.notifyDone(
         activity,
-        args.title.ifBlank { "MovieBox download" },
+        args.title.ifBlank { "Playora download" },
         args.success,
       )
     } catch (_: Exception) {
