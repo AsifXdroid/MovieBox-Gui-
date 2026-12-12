@@ -457,6 +457,40 @@ pub fn parse_season_episode(text: &str) -> Option<(usize, usize)> {
     None
 }
 
+/// Torrentio titles carry "👤 123" (seeders); some addons write
+/// "123 seeds". Unknown stays None — never invented.
+fn parse_seeders(text: &str) -> Option<u32> {
+    if let Some(pos) = text.find('👤') {
+        let rest = &text[pos + '👤'.len_utf8()..];
+        let digits: String = rest
+            .trim_start()
+            .chars()
+            .take_while(|c| c.is_ascii_digit() || *c == ',')
+            .collect();
+        if let Ok(n) = digits.replace(',', "").parse::<u32>() {
+            return Some(n);
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for word in ["seeders", "seeds"] {
+        if let Some(pos) = lower.find(word) {
+            let digits: String = lower[..pos]
+                .trim_end()
+                .chars()
+                .rev()
+                .take_while(|c| c.is_ascii_digit() || *c == ',')
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            if let Ok(n) = digits.replace(',', "").parse::<u32>() {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
 pub fn stream_item_to_release(
     addon_name: &str,
     stream: &StreamItem,
@@ -477,6 +511,7 @@ pub fn stream_item_to_release(
         }
     }
 
+    let seeders = parse_seeders(&combined_text);
     let quality = parse_quality(&combined_text);
     let codec = parse_codec(&combined_text);
     let language = parse_audio_tracks(&combined_text);
@@ -531,7 +566,9 @@ pub fn stream_item_to_release(
                     percent_encoding::NON_ALPHANUMERIC,
                 )
                 .to_string();
-                StreamTarget::Magnet(format!("magnet:?xt=urn:btih:{hash}&dn={dn}"))
+                StreamTarget::Magnet(crate::providers::models::append_public_trackers(
+                    &format!("magnet:?xt=urn:btih:{hash}&dn={dn}"),
+                ))
             }
             None => return None,
         },
@@ -619,6 +656,8 @@ pub fn stream_item_to_release(
             direct_file,
         }],
         resource_id: None,
+        file_idx: stream.file_idx,
+        seeders,
     })
 }
 
