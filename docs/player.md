@@ -1,6 +1,6 @@
 # Media player
 
-MovieBox GUI splits playback cleanly by platform in **Settings → Media Player**:
+Playora splits playback cleanly by platform in **Settings → Media Player**:
 
 - **Desktop (Linux / macOS / Windows)** — external native players:
   - **MPV** (`mpv`, default): receives custom HTTP headers directly, `--force-media-title`, `--volume`, `--speed`, `--sub-visibility=no` (when captions are disabled), `--start=<resume_seconds>`, and the Lua playback tracker (`moviebox_tracker.lua`). On Linux, MPV uses `--vo=gpu --gpu-api=opengl --hwdec=no` to avoid Wayland/hybrid-GPU black frames and Vulkan stalls.
