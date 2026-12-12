@@ -11,7 +11,11 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -70,6 +74,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.CaptionStyleCompat
 import androidx.media3.ui.PlayerView
 import java.io.File
+import kotlin.math.sin
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.log10
@@ -130,6 +135,10 @@ class PlayerActivity : AppCompatActivity() {
       autoNextPending = false
     }
 
+    // Normal controls auto-hide delay. While the settings sheet is
+    // open the timeout is set to 0 (Media3: zero = controls never
+    // auto-hide) so the panel cannot vanish mid-choice.
+    private const val CONTROLS_TIMEOUT_MS = 3500
     private const val STATE_POSITION = "state_position"
     private const val STATE_PLAY_WHEN_READY = "state_play_when_ready"
 
@@ -138,6 +147,7 @@ class PlayerActivity : AppCompatActivity() {
     private const val EXTRA_PIP_ACTION = "extra_pip_action"
     private const val PIP_ACTION_PLAY_PAUSE = 1
     private const val PIP_ACTION_NEXT = 2
+    private const val PIP_ACTION_CLOSE = 3
   }
 
   private var exoPlayer: ExoPlayer? = null
@@ -147,16 +157,23 @@ class PlayerActivity : AppCompatActivity() {
   private lateinit var episodeBar: LinearLayout
   private lateinit var prevEpBtn: TextView
   private lateinit var nextEpBtn: TextView
-  private lateinit var pipBtn: TextView
+  private lateinit var pipBtn: ImageView
   private lateinit var settingsBtn: TextView
   private lateinit var settingsSheet: ScrollView
   private lateinit var errorBox: LinearLayout
   private lateinit var errorText: TextView
+  // Branded popcorn loading overlay (initial load + long rebuffers).
+  private lateinit var loadingOverlay: LinearLayout
+  private lateinit var loadingText: TextView
 
   // MX Player-style vertical gesture HUD + double-tap seek HUD
   private lateinit var gestureHud: LinearLayout
   private lateinit var gestureIcon: ImageView
   private lateinit var gestureFillView: View
+  // Boost segment stacked above the white base fill (100..200% zone)
+  // plus a tick marking the 100% midpoint of the 200% volume track.
+  private lateinit var gestureBoostFillView: View
+  private lateinit var gestureHundredTick: View
   private lateinit var gestureTrackLayout: FrameLayout
   private lateinit var gesturePctText: TextView
   private lateinit var seekHud: TextView
@@ -218,6 +235,13 @@ class PlayerActivity : AppCompatActivity() {
 
   // Picture-in-picture state. Video size feeds the PiP aspect ratio.
   private var inPipMode: Boolean = false
+  // Set on PiP entry, cleared on a fullscreen onResume. If onStop
+  // arrives while this is still set and PiP is gone, the user
+  // drag-dismissed the PiP window (the system only stops the
+  // activity then; without this the frontend would poll forever
+  // and a torrent stream feeding the player would stay alive).
+  private var wasInPipMode: Boolean = false
+  private var activityStopped: Boolean = false
   private var pipReceiverRegistered: Boolean = false
   private var videoWidthPx: Int = 0
   private var videoHeightPx: Int = 0
@@ -235,6 +259,18 @@ class PlayerActivity : AppCompatActivity() {
   private var audioRow: LinearLayout? = null
   private var lastTracks: Tracks? = null
   private var detectedTrackHeights: List<Int> = emptyList()
+
+  private var firstFrameRendered: Boolean = false
+  private val showLoadingRunnable = Runnable { showLoadingOverlay(rebuffer = true) }
+  // Animated dots under the popcorn: Loading / Loading. / .. / ...
+  private var loadingDots = 0
+  private val loadingDotsRunnable = object : Runnable {
+    override fun run() {
+      loadingDots = (loadingDots + 1) % 4
+      loadingText.text = "Loading" + ".".repeat(loadingDots)
+      uiHandler.postDelayed(this, 400L)
+    }
+  }
 
   private var nextSeason: Int = -1
   private var nextEpisode: Int = -1
@@ -336,6 +372,44 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
+  // Standard picture-in-picture glyph (big screen outline + small
+  // filled screen bottom-right, like MX Player / YouTube) drawn in
+  // code in the same premium white line style as ic_brightness /
+  // ic_volume — users did not understand a "PiP" text label.
+  // LayerDrawable.setLayerInset exists since API 23 (minSdk 24).
+  private fun makePipGlassButton(onClick: () -> Unit): ImageView {
+    val outer = GradientDrawable().apply {
+      shape = GradientDrawable.RECTANGLE
+      cornerRadius = dp(3).toFloat()
+      setColor(Color.TRANSPARENT)
+      setStroke(dp(2), Color.WHITE)
+      // Explicit intrinsic size so ImageView FIT_CENTER scales the
+      // glyph to the padded content area instead of collapsing it.
+      setSize(dp(22), dp(16))
+    }
+    val inner = GradientDrawable().apply {
+      shape = GradientDrawable.RECTANGLE
+      cornerRadius = dp(2).toFloat()
+      setColor(Color.WHITE)
+      setSize(dp(8), dp(6))
+    }
+    val glyph = LayerDrawable(arrayOf(outer, inner)).apply {
+      // Drawable area is 22dp (40dp button - 9dp padding each side):
+      // outer screen 22x16, inner screen 8x6 tucked bottom-right.
+      setLayerInset(0, 0, dp(3), 0, dp(3))
+      setLayerInset(1, dp(12), dp(12), dp(2), dp(4))
+    }
+    return ImageView(this).apply {
+      setImageDrawable(glyph)
+      scaleType = ImageView.ScaleType.FIT_CENTER
+      setPadding(dp(9), dp(9), dp(9), dp(9))
+      background = glassSurfaceDrawable(999)
+      contentDescription = "Picture-in-picture"
+      layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+      setOnClickListener { onClick() }
+    }
+  }
+
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
 
@@ -366,8 +440,8 @@ class PlayerActivity : AppCompatActivity() {
       )
       useController = true
       controllerAutoShow = true
-      controllerShowTimeoutMs = 3500
-      setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+      controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
+      setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER)
       setShowNextButton(false)
       setShowPreviousButton(false)
       setShowFastForwardButton(true)
@@ -377,6 +451,9 @@ class PlayerActivity : AppCompatActivity() {
     }
     root.addView(playerView)
 
+    // Only the popcorn shows while loading — never Media3's
+    // built-in buffering spinner mixed with it.
+    playerView.findViewById<View>(androidx.media3.ui.R.id.exo_buffering)?.visibility = View.GONE
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_settings)?.visibility = View.GONE
     playerView.findViewById<View>(androidx.media3.ui.R.id.exo_fullscreen)?.visibility = View.GONE
 
@@ -431,13 +508,11 @@ class PlayerActivity : AppCompatActivity() {
       layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
     }
 
-    // Plain-word PiP button; hidden entirely where PiP is unavailable
-    // (pre-Android 8 or no FEATURE_PICTURE_IN_PICTURE).
-    pipBtn = makeGlassButton("PiP") { enterPip() }.apply {
-      layoutParams = LinearLayout.LayoutParams(
-        LinearLayout.LayoutParams.WRAP_CONTENT,
-        LinearLayout.LayoutParams.WRAP_CONTENT,
-      ).apply { rightMargin = dp(8) }
+    // PiP icon button (standard glyph, no text); hidden entirely
+    // where PiP is unavailable (pre-Android 8 or no
+    // FEATURE_PICTURE_IN_PICTURE).
+    pipBtn = makePipGlassButton { enterPip() }.apply {
+      (layoutParams as LinearLayout.LayoutParams).rightMargin = dp(8)
       visibility = if (pipSupported()) View.VISIBLE else View.GONE
     }
 
@@ -530,6 +605,38 @@ class PlayerActivity : AppCompatActivity() {
       }
     }
     gestureTrackLayout.addView(gestureFillView)
+
+    gestureBoostFillView = View(this).apply {
+      layoutParams = FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        0,
+        Gravity.BOTTOM,
+      )
+      background = GradientDrawable().apply {
+        // Rounded top only; the bottom meets the white base fill.
+        cornerRadii = floatArrayOf(
+          dp(999).toFloat(), dp(999).toFloat(),
+          dp(999).toFloat(), dp(999).toFloat(),
+          0f, 0f, 0f, 0f,
+        )
+        setColor(0xFFFFD60A.toInt())
+      }
+      visibility = View.GONE
+    }
+    gestureTrackLayout.addView(gestureBoostFillView)
+
+    // 100% mark at the track midpoint: normal volume ends here,
+    // everything above it is boost.
+    gestureHundredTick = View(this).apply {
+      layoutParams = FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        dp(2),
+        Gravity.CENTER_VERTICAL,
+      )
+      setBackgroundColor(0xB3FFFFFF.toInt())
+      visibility = View.GONE
+    }
+    gestureTrackLayout.addView(gestureHundredTick)
 
     gesturePctText = TextView(this).apply {
       text = "50%"
@@ -651,15 +758,44 @@ class PlayerActivity : AppCompatActivity() {
     nextOverlay?.addView(overlayBtns)
     root.addView(nextOverlay)
 
+    // --- Popcorn loading overlay ---
+    // Covers the blank screen from tap-to-play until the first
+    // frame, and returns (dimmed) on rebuffer stalls over ~1s.
+    // Not clickable, so gestures still reach the player beneath.
+    loadingText = TextView(this).apply {
+      text = "Loading"
+      textSize = 13f
+      setTextColor(0xB3FFFFFF.toInt())
+      gravity = Gravity.CENTER
+      setPadding(0, dp(14), 0, 0)
+    }
+    loadingOverlay = LinearLayout(this).apply {
+      orientation = LinearLayout.VERTICAL
+      gravity = Gravity.CENTER
+      setBackgroundColor(Color.BLACK)
+      isClickable = false
+      isFocusable = false
+      layoutParams = FrameLayout.LayoutParams(
+        FrameLayout.LayoutParams.MATCH_PARENT,
+        FrameLayout.LayoutParams.MATCH_PARENT,
+      )
+    }
+    loadingOverlay.addView(
+      PopcornView(this),
+      LinearLayout.LayoutParams(dp(148), dp(148)),
+    )
+    loadingOverlay.addView(loadingText)
+    root.addView(loadingOverlay)
+
     // Sync topBar + episodeBar with ExoPlayer controller visibility.
     playerView.setControllerVisibilityListener(PlayerView.ControllerVisibilityListener { visibility ->
       // PiP window shows video only; never resurrect the bars there.
       topBar.visibility = if (inPipMode) View.GONE else visibility
       episodeBar.visibility = if (inPipMode) View.GONE else visibility
-      if (visibility != View.VISIBLE && settingsSheet.visibility == View.VISIBLE) {
-        settingsSheet.visibility = View.GONE
-        styleGlassPill(settingsBtn, active = false)
-      }
+      // Deliberately do NOT close the settings sheet when the
+      // controller hides: the sheet stays until the user closes it
+      // (✕ / Back / tap outside). While it is open the auto-hide
+      // timeout is disabled anyway (see toggleSettingsSheet).
     })
 
     // Attach MX Player-style gesture handler to playerView.
@@ -1193,6 +1329,7 @@ class PlayerActivity : AppCompatActivity() {
         PIP_ACTION_NEXT -> {
           if (nextSeason > 0 && nextEpisode > 0) requestNextEpisode()
         }
+        PIP_ACTION_CLOSE -> closeFromPip()
       }
     }
   }
@@ -1248,6 +1385,17 @@ class PlayerActivity : AppCompatActivity() {
         pipRemoteAction(PIP_ACTION_NEXT, android.R.drawable.ic_media_next, "Next episode"),
       )
     }
+    // Explicit ✕ next to play/pause (and next): drag-to-dismiss is
+    // system-provided but not discoverable for everyone.
+    // ic_menu_close_clear_cancel is a stock android.R drawable
+    // (API 1+), same family as the ic_media_* icons above.
+    actions.add(
+      pipRemoteAction(
+        PIP_ACTION_CLOSE,
+        android.R.drawable.ic_menu_close_clear_cancel,
+        "Close",
+      ),
+    )
     builder.setActions(actions)
     val rect = Rect()
     if (playerView.getGlobalVisibleRect(rect) && !rect.isEmpty) {
@@ -1289,17 +1437,100 @@ class PlayerActivity : AppCompatActivity() {
     }
   }
 
+  // PiP ✕ (and drag-dismiss below): same exit as the top-left
+  // arrow. finish() runs onDestroy, which flips `closed` so the
+  // frontend stops polling and stops any torrent stream feeding
+  // this player, and releasePlayer saves the resume position.
+  private fun closeFromPip() {
+    wasInPipMode = false
+    exoPlayer?.pause()
+    finish()
+  }
+
+  // True only for a drag-dismissed PiP window: we were in PiP, PiP
+  // is now gone, and the activity reached onStop without a
+  // fullscreen onResume in between (expanding PiP resumes instead,
+  // and plain backgrounding from fullscreen never sets wasInPipMode
+  // without an intervening resume clearing it).
+  private fun pipDismissed(): Boolean =
+    wasInPipMode && !inPipMode && !isInPictureInPictureMode && !isFinishing
+
   private fun toggleSettingsSheet(forceClose: Boolean = false) {
     val show = !forceClose && settingsSheet.visibility != View.VISIBLE
     if (show) {
       refreshSettingsSelections()
       settingsSheet.visibility = View.VISIBLE
       styleGlassPill(settingsBtn, active = true)
-      playerView.showController()
+      keepControlsAwakeForSettings()
     } else {
       settingsSheet.visibility = View.GONE
       styleGlassPill(settingsBtn, active = false)
+      // Restore the normal auto-hide countdown (restarted from now)
+      // so controls don't stay on screen forever after closing.
+      playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
+      if (!inPipMode) playerView.showController()
     }
+  }
+
+  // While the settings sheet (quality / audio / captions / speed /
+  // aspect / volume boost — all sections of this one panel) is open,
+  // the controls auto-hide timer must not run: a timeout of 0 means
+  // "never auto-hide" in Media3, so nothing closes under the user's
+  // finger while they are choosing. Called again on every touch
+  // inside the sheet (dispatchTouchEvent) as a belt-and-braces reset.
+  private fun keepControlsAwakeForSettings() {
+    playerView.controllerShowTimeoutMs = 0
+    playerView.showController()
+  }
+
+  override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+    if (event.actionMasked == MotionEvent.ACTION_DOWN &&
+      ::settingsSheet.isInitialized &&
+      settingsSheet.visibility == View.VISIBLE
+    ) {
+      val loc = IntArray(2)
+      settingsSheet.getLocationOnScreen(loc)
+      val x = event.rawX
+      val y = event.rawY
+      if (x >= loc[0] && x < loc[0] + settingsSheet.width &&
+        y >= loc[1] && y < loc[1] + settingsSheet.height
+      ) {
+        keepControlsAwakeForSettings()
+      }
+    }
+    return super.dispatchTouchEvent(event)
+  }
+
+  // Back, in order: (1) settings sheet open -> close the sheet;
+  // (2) video playing (or buffering with play intent) and PiP
+  // supported -> shrink into the corner PiP window and keep
+  // playing, like MX Player; (3) paused / ended / no PiP -> leave
+  // the player as before. The top-left arrow always exits fully.
+  // playWhenReady (not isPlaying) is the test so a momentary
+  // buffering stall still goes to PiP instead of exiting, while a
+  // user-paused video (playWhenReady=false) exits.
+  override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent?): Boolean {
+    if (keyCode != android.view.KeyEvent.KEYCODE_BACK ||
+      (event?.repeatCount ?: 0) > 0
+    ) {
+      return super.onKeyDown(keyCode, event)
+    }
+    if (::settingsSheet.isInitialized &&
+      settingsSheet.visibility == View.VISIBLE
+    ) {
+      toggleSettingsSheet(forceClose = true)
+      return true
+    }
+    val player = exoPlayer
+    if (!inPipMode && pipSupported() && player != null &&
+      player.playWhenReady &&
+      player.playbackState != Player.STATE_IDLE &&
+      player.playbackState != Player.STATE_ENDED
+    ) {
+      enterPip()
+      return true
+    }
+    return super.onKeyDown(keyCode, event)
   }
 
   private fun startHoldSpeed() {
@@ -1563,6 +1794,10 @@ class PlayerActivity : AppCompatActivity() {
       },
     )
     gesturePctText.text = "$pct%"
+    gesturePctText.setTextColor(
+      if (!isBrightness && pct > 100) boostHudColor(pct)
+      else Color.parseColor("#E6ECF8"),
+    )
     val hudLp = gestureHud.layoutParams as FrameLayout.LayoutParams
     hudLp.gravity = Gravity.CENTER_VERTICAL or (if (isLeft) Gravity.START else Gravity.END)
     hudLp.leftMargin = if (isLeft) dp(48) else 0
@@ -1570,9 +1805,49 @@ class PlayerActivity : AppCompatActivity() {
     gestureHud.layoutParams = hudLp
     val trackHeight = dp(104)
     val fillLp = gestureFillView.layoutParams as FrameLayout.LayoutParams
-    fillLp.height = (trackHeight * clamped).roundToInt().coerceAtLeast(dp(4))
-    gestureFillView.layoutParams = fillLp
+    if (!isBrightness && displayPct != null) {
+      // Volume track is a 200% scale: white base fills the lower
+      // half up to 100%, the boost segment grows above it toward
+      // 200%, yellow just past 100% warming to orange/red.
+      gestureHundredTick.visibility = View.VISIBLE
+      val basePct = pct.coerceIn(0, 100)
+      fillLp.height = (trackHeight * basePct / 200f).roundToInt()
+        .coerceAtLeast(if (basePct > 0) dp(4) else 0)
+      gestureFillView.layoutParams = fillLp
+      val boostLp = gestureBoostFillView.layoutParams as FrameLayout.LayoutParams
+      if (pct > 100) {
+        boostLp.height = (trackHeight * (pct - 100) / 200f).roundToInt()
+          .coerceAtLeast(dp(4))
+        boostLp.bottomMargin = trackHeight / 2
+        (gestureBoostFillView.background as GradientDrawable)
+          .setColor(boostHudColor(pct))
+        gestureBoostFillView.visibility = View.VISIBLE
+      } else {
+        boostLp.height = 0
+        gestureBoostFillView.visibility = View.GONE
+      }
+      gestureBoostFillView.layoutParams = boostLp
+    } else {
+      gestureHundredTick.visibility = View.GONE
+      gestureBoostFillView.visibility = View.GONE
+      fillLp.height = (trackHeight * clamped).roundToInt().coerceAtLeast(dp(4))
+      gestureFillView.layoutParams = fillLp
+    }
     gestureHud.visibility = View.VISIBLE
+  }
+
+  /** Boost-zone color: yellow just past 100%, orange near 150%, red at 200%. */
+  private fun boostHudColor(pct: Int): Int {
+    val yellow = intArrayOf(0xFF, 0xD6, 0x0A)
+    val orange = intArrayOf(0xFF, 0x95, 0x00)
+    val red = intArrayOf(0xFF, 0x3B, 0x30)
+    val (from, to, t) = when {
+      pct <= 150 -> Triple(yellow, orange, (pct - 100) / 50f)
+      else -> Triple(orange, red, (pct - 150) / 50f)
+    }
+    val f = t.coerceIn(0f, 1f)
+    fun mix(a: Int, b: Int) = (a + (b - a) * f).roundToInt()
+    return Color.rgb(mix(from[0], to[0]), mix(from[1], to[1]), mix(from[2], to[2]))
   }
 
   private fun showSeekFeedback(label: String) {
@@ -1809,6 +2084,8 @@ class PlayerActivity : AppCompatActivity() {
   private fun initializePlayer(useProxyFallback: Boolean = false) {
     releasePlayer()
     errorBox.visibility = View.GONE
+    firstFrameRendered = false
+    showLoadingOverlay(rebuffer = false)
 
     val activeUrl = if (useProxyFallback && proxyUrl.isNotBlank()) proxyUrl else streamUrl
     if (activeUrl.isBlank()) {
@@ -1986,15 +2263,36 @@ class PlayerActivity : AppCompatActivity() {
         updatePipParams()
       }
 
+      override fun onRenderedFirstFrame() {
+        firstFrameRendered = true
+        uiHandler.removeCallbacks(showLoadingRunnable)
+        hideLoadingOverlay()
+      }
+
       override fun onPlaybackStateChanged(playbackState: Int) {
         if (playbackState == Player.STATE_ENDED) {
           ended = true
+          uiHandler.removeCallbacks(showLoadingRunnable)
+          hideLoadingOverlay()
           if (autoNext && nextSeason > 0 && nextEpisode > 0) {
             startNextCountdown()
           }
-        } else if (playbackState == Player.STATE_BUFFERING || playbackState == Player.STATE_READY) {
+        } else if (playbackState == Player.STATE_BUFFERING) {
           ended = false
           cancelNextCountdown()
+          if (!firstFrameRendered) {
+            showLoadingOverlay(rebuffer = false)
+          } else {
+            // Rebuffer: only surface the popcorn if the stall
+            // lasts ~1s, so brief dips never flash it.
+            uiHandler.removeCallbacks(showLoadingRunnable)
+            uiHandler.postDelayed(showLoadingRunnable, 1000L)
+          }
+        } else if (playbackState == Player.STATE_READY) {
+          ended = false
+          cancelNextCountdown()
+          uiHandler.removeCallbacks(showLoadingRunnable)
+          if (firstFrameRendered) hideLoadingOverlay()
         }
       }
 
@@ -2030,7 +2328,170 @@ class PlayerActivity : AppCompatActivity() {
     startPositionPolling()
   }
 
+  // --- Popcorn loading overlay ---
+
+  private fun showLoadingOverlay(rebuffer: Boolean) {
+    if (inPipMode) return
+    // Initial load: solid black (nothing to see yet). Rebuffer:
+    // dimmed, so the frozen frame stays faintly visible beneath.
+    loadingOverlay.setBackgroundColor(
+      if (rebuffer) 0x8C000000.toInt() else Color.BLACK,
+    )
+    if (loadingOverlay.visibility != View.VISIBLE) {
+      loadingOverlay.alpha = 0f
+      loadingOverlay.visibility = View.VISIBLE
+      loadingOverlay.animate().alpha(1f).setDuration(180).start()
+      uiHandler.removeCallbacks(loadingDotsRunnable)
+      uiHandler.post(loadingDotsRunnable)
+    }
+  }
+
+  private fun hideLoadingOverlay() {
+    uiHandler.removeCallbacks(loadingDotsRunnable)
+    if (loadingOverlay.visibility == View.VISIBLE) {
+      loadingOverlay.animate().alpha(0f).setDuration(180)
+        .withEndAction { loadingOverlay.visibility = View.GONE }
+        .start()
+    }
+  }
+
+  /**
+   * Popcorn bucket with kernels popping out, drawn in code (no
+   * asset): red/white striped bucket, cream kernel mound, and a
+   * few kernels arcing out on a loop. Redraws only while visible.
+   */
+  private inner class PopcornView(context: Context) : View(context) {
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = Path()
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+      super.onVisibilityChanged(changedView, visibility)
+      if (visibility == VISIBLE) postInvalidateOnAnimation()
+    }
+
+    // One popped kernel: cream lobes, golden butter centre,
+    // warm shading underneath and a small glossy highlight.
+    private fun drawKernel(canvas: Canvas, x: Float, y: Float, r: Float, alpha: Int) {
+      paint.alpha = alpha
+      paint.color = Color.parseColor("#F7DFA7")
+      canvas.drawCircle(x, y + r * 0.28f, r * 0.92f, paint)
+      paint.color = Color.parseColor("#FFF6DE")
+      canvas.drawCircle(x - r * 0.42f, y - r * 0.18f, r * 0.66f, paint)
+      canvas.drawCircle(x + r * 0.42f, y - r * 0.18f, r * 0.66f, paint)
+      canvas.drawCircle(x, y - r * 0.48f, r * 0.72f, paint)
+      paint.color = Color.parseColor("#FFB52E")
+      canvas.drawCircle(x, y + r * 0.10f, r * 0.40f, paint)
+      paint.color = Color.parseColor("#FFD166")
+      canvas.drawCircle(x - r * 0.10f, y, r * 0.22f, paint)
+      paint.color = Color.WHITE
+      paint.alpha = (alpha * 0.75f).toInt()
+      canvas.drawCircle(x - r * 0.30f, y - r * 0.55f, r * 0.16f, paint)
+      paint.alpha = 255
+    }
+
+    override fun onDraw(canvas: Canvas) {
+      super.onDraw(canvas)
+      val w = width.toFloat()
+      val h = height.toFloat()
+      if (w <= 0f || h <= 0f) return
+      val cx = w / 2f
+      val bucketTop = h * 0.44f
+      val bucketBottom = h * 0.92f
+      val topHalf = w * 0.34f
+      val bottomHalf = w * 0.24f
+      val now = System.currentTimeMillis()
+
+      // Soft shadow under the bucket.
+      paint.color = 0x40000000
+      canvas.drawOval(
+        RectF(cx - topHalf * 0.95f, bucketBottom - h * 0.015f,
+          cx + topHalf * 0.95f, bucketBottom + h * 0.045f), paint,
+      )
+
+      // Popping kernels: seven arcs out of the bucket mouth, each
+      // on its own phase. Parabola up and out, fading at the end.
+      for (i in 0 until 7) {
+        val phase = ((now + i * 260L) % 1820L) / 1820f
+        val dir = (i - 3) / 3f // -1..1
+        val x = cx + dir * w * 0.34f * phase
+        val y = bucketTop - h * 0.36f * 4f * phase * (1f - phase) - h * 0.04f
+        val r = w * 0.042f * (0.7f + 0.3f * sin(phase * Math.PI).toFloat())
+        val alpha = (255 * (1f - phase * phase)).toInt().coerceIn(0, 255)
+        drawKernel(canvas, x, y, r, alpha)
+      }
+
+      // Kernel mound spilling over the rim.
+      val mound = arrayOf(
+        floatArrayOf(-0.26f, 0.02f, 0.085f),
+        floatArrayOf(-0.13f, -0.045f, 0.10f),
+        floatArrayOf(0f, -0.06f, 0.11f),
+        floatArrayOf(0.13f, -0.045f, 0.10f),
+        floatArrayOf(0.26f, 0.02f, 0.085f),
+        floatArrayOf(-0.19f, -0.01f, 0.09f),
+        floatArrayOf(0.19f, -0.01f, 0.09f),
+      )
+      for (k in mound) {
+        drawKernel(canvas, cx + k[0] * w, bucketTop + k[1] * h, k[2] * w, 255)
+      }
+
+      // Bucket: trapezoid clipped, alternating red/white stripes.
+      path.reset()
+      path.moveTo(cx - topHalf, bucketTop)
+      path.lineTo(cx + topHalf, bucketTop)
+      path.lineTo(cx + bottomHalf, bucketBottom)
+      path.lineTo(cx - bottomHalf, bucketBottom)
+      path.close()
+      canvas.save()
+      canvas.clipPath(path)
+      val stripes = 7
+      val stripeW = (topHalf * 2f) / stripes
+      for (i in 0 until stripes) {
+        paint.color = if (i % 2 == 0) {
+          Color.parseColor("#E50914")
+        } else {
+          Color.parseColor("#F5F5F5")
+        }
+        val left = cx - topHalf + i * stripeW
+        canvas.drawRect(left, bucketTop, left + stripeW + 1f, bucketBottom, paint)
+      }
+      // Roundness: dark edges, bright centre sheen, shaded foot.
+      paint.color = 0x33000000
+      canvas.drawRect(cx - topHalf, bucketTop, cx - topHalf * 0.62f, bucketBottom, paint)
+      canvas.drawRect(cx + topHalf * 0.62f, bucketTop, cx + topHalf, bucketBottom, paint)
+      paint.color = 0x2EFFFFFF
+      canvas.drawRect(cx - topHalf * 0.18f, bucketTop, cx + topHalf * 0.18f, bucketBottom, paint)
+      paint.color = 0x26000000
+      canvas.drawRect(
+        cx - topHalf, bucketBottom - h * 0.10f, cx + topHalf, bucketBottom, paint,
+      )
+      canvas.restore()
+
+      // Rim.
+      paint.color = Color.parseColor("#F5F5F5")
+      canvas.drawRoundRect(
+        RectF(cx - topHalf - w * 0.015f, bucketTop - h * 0.018f,
+          cx + topHalf + w * 0.015f, bucketTop + h * 0.022f),
+        h * 0.02f, h * 0.02f, paint,
+      )
+      // Play triangle on the bucket front.
+      paint.color = Color.WHITE
+      path.reset()
+      val triCx = cx
+      val triCy = (bucketTop + bucketBottom) / 2f + h * 0.02f
+      val triR = w * 0.085f
+      path.moveTo(triCx - triR * 0.7f, triCy - triR)
+      path.lineTo(triCx - triR * 0.7f, triCy + triR)
+      path.lineTo(triCx + triR, triCy)
+      path.close()
+      canvas.drawPath(path, paint)
+
+      if (visibility == VISIBLE) postInvalidateDelayed(16L)
+    }
+  }
+
   private fun showError(msg: String) {
+    uiHandler.removeCallbacks(showLoadingRunnable)
+    hideLoadingOverlay()
     errorText.text = msg.trim()
     errorBox.visibility = View.VISIBLE
   }
@@ -2115,6 +2576,7 @@ class PlayerActivity : AppCompatActivity() {
     super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
     inPipMode = isInPictureInPictureMode
     if (isInPictureInPictureMode) {
+      wasInPipMode = true
       // Video only in the PiP window: no controller, bars, sheets,
       // HUDs or countdown overlay. Playback itself keeps running;
       // the frontend keeps polling (closed stays false), so a
@@ -2126,10 +2588,17 @@ class PlayerActivity : AppCompatActivity() {
       episodeBar.visibility = View.GONE
       settingsSheet.visibility = View.GONE
       styleGlassPill(settingsBtn, active = false)
+      playerView.controllerShowTimeoutMs = CONTROLS_TIMEOUT_MS
       gestureHud.visibility = View.GONE
       seekHud.visibility = View.GONE
       speedHud.visibility = View.GONE
       nextOverlay?.visibility = View.GONE
+        loadingOverlay.visibility = View.GONE
+      uiHandler.removeCallbacks(loadingDotsRunnable)
+    } else if (activityStopped && pipDismissed()) {
+      // Drag-dismissed: onStop arrived before this callback, so
+      // the dismissal check in onStop could not see PiP gone yet.
+      closeFromPip()
     } else {
       // Tapping the PiP window restores the full player (system
       // default); bring the controls back with it.
@@ -2139,6 +2608,18 @@ class PlayerActivity : AppCompatActivity() {
       hideSystemBars()
       updatePipParams()
     }
+  }
+
+  override fun onStart() {
+    super.onStart()
+    activityStopped = false
+  }
+
+  override fun onResume() {
+    super.onResume()
+    // Back in fullscreen (PiP expanded or plain return): a later
+    // onStop is ordinary backgrounding, not a PiP dismissal.
+    if (!isInPictureInPictureMode) wasInPipMode = false
   }
 
   override fun onPause() {
@@ -2152,6 +2633,17 @@ class PlayerActivity : AppCompatActivity() {
 
   override fun onStop() {
     super.onStop()
+    activityStopped = true
+    if (pipDismissed()) {
+      // User dragged the PiP window to the dismiss target. The
+      // system only stops the activity; finish it so cleanup is
+      // identical to the ✕ / exit path (closed=true, torrent stop,
+      // resume position saved). Still-in-PiP backgrounding never
+      // reaches here: inPipMode/isInPictureInPictureMode stay true
+      // and playback keeps running.
+      closeFromPip()
+      return
+    }
     if (!inPipMode && !isInPictureInPictureMode) {
       exoPlayer?.pause()
     }
