@@ -2,7 +2,7 @@
 //!
 //! How it works:
 //!   1. `check_app_update` asks the GitHub Releases API for the latest
-//!      release of **AsifXdroid/MovieBox-Gui-** (NOT the upstream
+//!      release of **AsifXdroid/Playora-App** (NOT the upstream
 //!      mesamirh/MovieBox-Tui repo - the updater in `moviebox-core` is for
 //!      the TUI binary only) and compares its tag with `CARGO_PKG_VERSION`.
 //!   2. `download_app_update` streams the platform-appropriate release asset
@@ -33,7 +33,7 @@ use tauri::{AppHandle, Emitter};
 /// GitHub repo that publishes the GUI releases. Do NOT point this at
 /// mesamirh/MovieBox-Tui - that repo ships the TUI binary, not this app.
 pub const UPDATE_OWNER: &str = "AsifXdroid";
-pub const UPDATE_REPO: &str = "MovieBox-Gui-";
+pub const UPDATE_REPO: &str = "Playora-App";
 
 /// Minimum time between automatic (non-forced) update checks.
 pub const CHECK_THROTTLE_SECS: u64 = 6 * 60 * 60;
@@ -377,7 +377,7 @@ pub async fn check_app_update(forced: bool) -> Result<AppUpdateInfo, String> {
         ));
     }
     if status == reqwest::StatusCode::NOT_FOUND {
-        return Err("No GitHub Release published for MovieBox-Gui- yet".to_string());
+        return Err("No GitHub Release published for Playora-App yet".to_string());
     }
     if !status.is_success() {
         return Err(format!("GitHub API {status}"));
