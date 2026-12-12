@@ -1,4 +1,6 @@
 mod app_update;
+#[cfg(not(target_os = "android"))]
+mod mpv_ipc;
 mod preview_channel;
 mod stream_proxy;
 mod torrent_stream;
@@ -6,8 +8,8 @@ mod torrent_stream;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{
-    Arc,
     atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc,
 };
 
 use stream_proxy::{LocalStreamProxy, StreamEntry};
@@ -19,8 +21,8 @@ use moviebox_tui::history::{HistoryManager, WatchHistoryItem};
 use moviebox_tui::player::{self, PlayerKind};
 use moviebox_tui::providers::addons::client::AddonClient;
 use moviebox_tui::providers::addons::models::{
-    InstalledAddon, addon_preset, build_debrid_manifest_url, debrid_provider_of,
-    strip_debrid_segment,
+    addon_preset, build_debrid_manifest_url, debrid_provider_of, strip_debrid_segment,
+    InstalledAddon,
 };
 use moviebox_tui::providers::matcher::{parse_year, pin_key};
 use moviebox_tui::providers::models::{
@@ -55,6 +57,107 @@ pub struct DownloadControl {
     pub pid: Arc<Mutex<Option<u32>>>,
     pub req: DownloadRequest,
     pub dest: PathBuf,
+    /// Worker-exit signal: retry/delete await this after Pause so a
+    /// still-exiting worker never fights its replacement over the
+    /// same .part / torrent work folder.
+    pub exited: Arc<AtomicBool>,
+    pub done: Arc<tokio::sync::Notify>,
+}
+
+impl DownloadControl {
+    fn new(req: DownloadRequest, dest: PathBuf) -> Self {
+        Self {
+            cancel: Arc::new(AtomicBool::new(false)),
+            pid: Arc::new(Mutex::new(None)),
+            req,
+            dest,
+            exited: Arc::new(AtomicBool::new(true)),
+            done: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+    async fn await_exit(&self) {
+        if self.exited.load(Ordering::SeqCst) {
+            return;
+        }
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_secs(15), self.done.notified()).await;
+    }
+}
+
+/// Downloads survive app restart: list + request + dest persist to
+/// data_dir/downloads.json; on launch they restore as Paused (or
+/// their finished state) and Retry reuses the partial files.
+#[derive(Clone, Serialize, Deserialize)]
+struct PersistedDownload {
+    item: UiDownloadItem,
+    req: DownloadRequest,
+    dest: String,
+}
+
+fn downloads_persist_path() -> Option<PathBuf> {
+    config::data_dir().map(|d| d.join("downloads.json"))
+}
+
+async fn persist_downloads(
+    downloads: &Arc<Mutex<Vec<UiDownloadItem>>>,
+    controls: &Arc<Mutex<HashMap<String, DownloadControl>>>,
+) {
+    let Some(path) = downloads_persist_path() else {
+        return;
+    };
+    let items = downloads.lock().await.clone();
+    let ctrls = controls.lock().await;
+    let persisted: Vec<PersistedDownload> = items
+        .into_iter()
+        .filter_map(|item| {
+            ctrls.get(&item.id).map(|c| PersistedDownload {
+                item,
+                req: c.req.clone(),
+                dest: c.dest.to_string_lossy().into_owned(),
+            })
+        })
+        .collect();
+    drop(ctrls);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string(&persisted) {
+        let _ = std::fs::write(&path, json);
+    }
+}
+
+async fn restore_downloads(state: &AppState) {
+    {
+        let list = state.downloads.lock().await;
+        if !list.is_empty() {
+            return;
+        }
+    }
+    let Some(path) = downloads_persist_path() else {
+        return;
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(persisted) = serde_json::from_str::<Vec<PersistedDownload>>(&text) else {
+        return;
+    };
+    let mut list = state.downloads.lock().await;
+    if !list.is_empty() {
+        return;
+    }
+    let mut ctrls = state.download_controls.lock().await;
+    for mut p in persisted {
+        if p.item.status == "Downloading" {
+            p.item.status = "Paused".to_string();
+            p.item.bytes_per_second = 0.0;
+        }
+        ctrls.insert(
+            p.item.id.clone(),
+            DownloadControl::new(p.req, PathBuf::from(p.dest)),
+        );
+        list.push(p.item);
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -89,6 +192,10 @@ pub struct DesktopPlaybackState {
     pub has_next: bool,
     pub running: bool,
     pub ended: bool,
+    /// mpv JSON IPC endpoint for this session (None for VLC).
+    pub ipc_endpoint: Option<String>,
+    /// True when the bundled mpv shipped in the AppImage/exe is used.
+    pub bundled_mpv: bool,
     pub next_requested: bool,
     pub last_position: u64,
     pub last_duration: u64,
@@ -221,7 +328,7 @@ pub struct PlayRequest {
     pub all_releases: Option<Vec<Release>>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct DownloadRequest {
     pub provider: String,
     pub title: String,
@@ -351,6 +458,26 @@ async fn get_provider_browse_catalog(
             kind.label()
         )),
     }
+}
+
+/// Merged Browse feed: every enabled provider together, balanced
+/// round-robin, duplicates merged into one card. `anime` selects each
+/// provider's real anime source (Dramachi category filter, 4KHDHub
+/// ANIME category, Cinemeta genre=Animation, MovieBox genre-verified
+/// homepage subjects). Opening a card loads all sources as usual.
+#[tauri::command]
+async fn get_merged_browse_catalog(
+    state: State<'_, AppState>,
+    page: Option<usize>,
+    anime: Option<bool>,
+) -> Result<Vec<CatalogItem>, String> {
+    let cfg = config::load();
+    let enabled = enabled_providers(&cfg);
+    state
+        .service
+        .merged_browse_catalog(&enabled, page.unwrap_or(1), anime.unwrap_or(false))
+        .await
+        .map_err(|e| e.user_message(ProviderKind::MovieBox))
 }
 
 #[tauri::command]
@@ -1101,7 +1228,6 @@ async fn play_media(
 
     #[cfg(not(target_os = "android"))]
     {
-        let _ = app;
         let subtitle_path = if let Some(sub_url) = req.subtitle_url.as_deref() {
             if !sub_url.is_empty() {
                 state
@@ -1116,6 +1242,20 @@ async fn play_media(
         } else {
             None
         };
+
+        // Phase 1 embedded desktop player: prefer the mpv binary
+        // bundled inside the AppImage/exe (staged into Tauri resources
+        // by desktop-release.yml); fall back to system mpv/vlc when it
+        // is absent. Pointing MOVIEBOX_MPV_PATH at it makes the core
+        // player detection/command code use it everywhere.
+        let bundled_mpv = mpv_ipc::bundled_mpv_path(app.path().resource_dir().ok());
+        if let Some(ref bundled) = bundled_mpv {
+            unsafe {
+                std::env::set_var("MOVIEBOX_MPV_PATH", bundled);
+            }
+            player::clear_cached_player_executables();
+        }
+        let using_bundled_mpv = bundled_mpv.is_some();
 
         // Desktop supports MPV and VLC natively. Pick the requested one (if installed),
         // route DASH (.mpd) streams to MPV, or fall back when unparseable.
@@ -1209,16 +1349,6 @@ async fn play_media(
             None
         };
 
-        let mut cmd = player::command(
-            player_kind,
-            &launch_url,
-            subtitle_path.as_deref(),
-            &launch_headers,
-            None,
-            req.resume_seconds,
-            tracker_args,
-            max_height,
-        );
         let cfg = config::load();
         let display_title = if req.season > 0 && req.episode > 0 {
             format!("{} · S{:02}E{:02}", req.title, req.season, req.episode)
@@ -1229,17 +1359,48 @@ async fn play_media(
         let speed = req.speed.unwrap_or(cfg.playback_speed).clamp(0.25, 4.0);
         let captions_on = req.captions_enabled.unwrap_or(cfg.captions_enabled);
 
+        let session_id = DESKTOP_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ipc_endpoint = if player_kind == PlayerKind::Mpv {
+            Some(mpv_ipc::ipc_endpoint(session_id))
+        } else {
+            None
+        };
+        // mpv options MUST come before the media URL (after it, mpv
+        // treats them as playlist entries and IPC never starts —
+        // verified against mpv 0.37), so they go through
+        // command_with_extra_args instead of cmd.arg after the fact.
+        let mut extra_mpv_args: Vec<String> = Vec::new();
         if player_kind == PlayerKind::Mpv {
-            cmd.arg(format!("--force-media-title={display_title}"));
+            if let Some(ref endpoint) = ipc_endpoint {
+                // JSON IPC: our UI drives audio/captions/volume/seek
+                // and reads real track-list + position from mpv.
+                extra_mpv_args.push(format!("--input-ipc-server={endpoint}"));
+            }
+            // Hindi first, like the Android player; mpv falls back to
+            // the file default when no Hindi track exists.
+            extra_mpv_args.push("--alang=hin,hi,eng,en".to_string());
+            extra_mpv_args.push(format!("--force-media-title={display_title}"));
             let vol_pct = (vol * 100.0).round() as i32;
-            cmd.arg(format!("--volume={vol_pct}"));
+            extra_mpv_args.push(format!("--volume={vol_pct}"));
             if (speed - 1.0).abs() > 0.01 {
-                cmd.arg(format!("--speed={speed:.2}"));
+                extra_mpv_args.push(format!("--speed={speed:.2}"));
             }
             if !captions_on {
-                cmd.arg("--sub-visibility=no");
+                extra_mpv_args.push("--sub-visibility=no".to_string());
             }
-        } else if player_kind == PlayerKind::Vlc {
+        }
+        let mut cmd = player::command_with_extra_args(
+            player_kind,
+            &launch_url,
+            subtitle_path.as_deref(),
+            &launch_headers,
+            None,
+            req.resume_seconds,
+            tracker_args,
+            max_height,
+            &extra_mpv_args,
+        );
+        if player_kind == PlayerKind::Vlc {
             cmd.arg(format!("--meta-title={display_title}"));
             cmd.arg(format!("--gain={vol:.2}"));
             if (speed - 1.0).abs() > 0.01 {
@@ -1251,17 +1412,42 @@ async fn play_media(
         }
 
         player::configure_detached_process(&mut cmd);
-        for var in [
-            "LD_LIBRARY_PATH",
-            "LD_PRELOAD",
-            "APPIMAGE",
-            "APPDIR",
-            "OWD",
-            "GST_PLUGIN_PATH",
-            "GST_PLUGIN_SYSTEM_PATH",
-            "QT_PLUGIN_PATH",
-        ] {
-            cmd.env_remove(var);
+        if using_bundled_mpv && player_kind == PlayerKind::Mpv {
+            // Bundled mpv lives inside the AppDir/install dir: it NEEDS
+            // its own library path (opposite of the system player).
+            // Prepend <mpv_dir>/lib so bundled FFmpeg/libass win, while
+            // host GL/X11/Wayland/audio libs still resolve from the
+            // system (they are deliberately not bundled).
+            if let Some(ref bundled) = bundled_mpv {
+                if let Some(dir) = bundled.parent() {
+                    let lib_dir = dir.join("lib");
+                    if lib_dir.is_dir() {
+                        let existing = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+                        let value = if existing.is_empty() {
+                            lib_dir.to_string_lossy().into_owned()
+                        } else {
+                            format!("{}:{existing}", lib_dir.to_string_lossy())
+                        };
+                        cmd.env("LD_LIBRARY_PATH", value);
+                    }
+                    cmd.env("MOVIEBOX_BUNDLED_MPV_DIR", dir);
+                }
+            }
+            cmd.env_remove("LD_PRELOAD");
+        } else {
+            // System player: AppImage library paths break it, strip them.
+            for var in [
+                "LD_LIBRARY_PATH",
+                "LD_PRELOAD",
+                "APPIMAGE",
+                "APPDIR",
+                "OWD",
+                "GST_PLUGIN_PATH",
+                "GST_PLUGIN_SYSTEM_PATH",
+                "QT_PLUGIN_PATH",
+            ] {
+                cmd.env_remove(var);
+            }
         }
         let mut child = cmd
             .spawn()
@@ -1300,7 +1486,6 @@ async fn play_media(
             hist.save();
         }
 
-        let session_id = DESKTOP_SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
         let auto_next = req.auto_next.unwrap_or(cfg.auto_next);
         let has_next = req.next_season.is_some() && req.next_episode.is_some();
         let is_mpv = player_kind == PlayerKind::Mpv;
@@ -1333,6 +1518,8 @@ async fn play_media(
                 has_next,
                 running: true,
                 ended: false,
+                ipc_endpoint: ipc_endpoint.clone(),
+                bundled_mpv: using_bundled_mpv && player_kind == PlayerKind::Mpv,
                 next_requested: false,
                 last_position: initial_pos,
                 last_duration: 0,
@@ -1551,12 +1738,26 @@ async fn spawn_download_worker(
     req: DownloadRequest,
     cancel: Arc<AtomicBool>,
     pid_slot: Arc<Mutex<Option<u32>>>,
+    exited: Arc<AtomicBool>,
+    done: Arc<tokio::sync::Notify>,
+    torrent_stream_ref: Arc<Mutex<Option<torrent_stream::TorrentStreamSession>>>,
 ) -> Result<(), String> {
-    let mirror = req
-        .release
-        .mirrors
-        .first()
-        .ok_or_else(|| "No download mirror available".to_string())?;
+    exited.store(false, Ordering::SeqCst);
+    let signal_exit: Arc<dyn Fn() + Send + Sync> = {
+        let exited = Arc::clone(&exited);
+        let done = Arc::clone(&done);
+        Arc::new(move || {
+            exited.store(true, Ordering::SeqCst);
+            done.notify_waiters();
+        })
+    };
+    let mirror = match req.release.mirrors.first() {
+        Some(m) => m,
+        None => {
+            signal_exit();
+            return Err("No download mirror available".to_string());
+        }
+    };
     // Torrent source: download it with the same engine that streams
     // it. (This used to refuse outright — the user's "torrent video
     // cannot be downloaded".) Progress, pause/retry, background
@@ -1568,54 +1769,91 @@ async fn spawn_download_worker(
         .starts_with("magnet:")
     {
         let magnet = mirror.resolver_url.trim().to_string();
+        let signal_exit = Arc::clone(&signal_exit);
         tokio::spawn(async move {
             let dl_id_cb = dl_id.clone();
             let downloads_cb = Arc::clone(&downloads_ref);
             let app_cb = app.clone();
             let last_notified = Arc::new(AtomicU64::new(u64::MAX));
-            let res = torrent_stream::download_torrent_file(
-                &magnet,
-                &dest,
-                Arc::clone(&cancel),
-                move |st| {
-                    let downloads_inner = Arc::clone(&downloads_cb);
-                    let id_inner = dl_id_cb.clone();
-                    let app_inner = app_cb.clone();
-                    let last_inner = Arc::clone(&last_notified);
-                    tokio::spawn(async move {
-                        let mut notify: Option<(String, i64)> = None;
-                        {
-                            let mut list = downloads_inner.lock().await;
-                            if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
-                                if entry.status == "Downloading" {
-                                    entry.downloaded = st.downloaded_bytes;
-                                    if let Some(total) = st.file_size_bytes.filter(|&t| t > 0) {
-                                        entry.total = Some(total);
-                                        entry.percent =
-                                            ((st.downloaded_bytes as f64 / total as f64) * 100.0)
+            // Watched-then-download: reuse the stream cache when the
+            // same magnet already downloaded in full; never run two
+            // sessions on one magnet.
+            let cached = {
+                let guard = torrent_stream_ref.lock().await;
+                guard
+                    .as_ref()
+                    .and_then(|sess| sess.cached_file_if_complete(&magnet))
+            };
+            let res = if let Some(cached_path) = cached {
+                let ext = cached_path
+                    .extension()
+                    .map(|e| e.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "mp4".to_string());
+                let final_dest = dest.with_extension(ext);
+                match tokio::fs::copy(&cached_path, &final_dest).await {
+                    Ok(_) => Ok(final_dest),
+                    Err(e) => Err(format!("Could not save the downloaded file: {e}")),
+                }
+            } else {
+                torrent_stream::download_torrent_file(
+                    &magnet,
+                    &dest,
+                    torrent_stream::FileChoice {
+                        file_idx: req.release.file_idx,
+                        season: if req.season > 0 {
+                            Some(req.season)
+                        } else {
+                            None
+                        },
+                        episode: if req.episode > 0 {
+                            Some(req.episode)
+                        } else {
+                            None
+                        },
+                    },
+                    Arc::clone(&cancel),
+                    move |st| {
+                        let downloads_inner = Arc::clone(&downloads_cb);
+                        let id_inner = dl_id_cb.clone();
+                        let app_inner = app_cb.clone();
+                        let last_inner = Arc::clone(&last_notified);
+                        tokio::spawn(async move {
+                            let mut notify: Option<(String, i64)> = None;
+                            {
+                                let mut list = downloads_inner.lock().await;
+                                if let Some(entry) = list.iter_mut().find(|d| d.id == id_inner) {
+                                    if entry.status == "Downloading" {
+                                        entry.downloaded = st.downloaded_bytes;
+                                        if let Some(total) = st.file_size_bytes.filter(|&t| t > 0) {
+                                            entry.total = Some(total);
+                                            entry.percent = ((st.downloaded_bytes as f64
+                                                / total as f64)
+                                                * 100.0)
                                                 .min(100.0);
-                                    }
-                                    entry.bytes_per_second = st.download_speed_bps as f64;
-                                    entry.subtitle =
-                                        if st.peers_connected == 0 && st.downloaded_bytes == 0 {
+                                        }
+                                        entry.bytes_per_second = st.download_speed_bps as f64;
+                                        entry.subtitle = if st.peers_connected == 0
+                                            && st.downloaded_bytes == 0
+                                        {
                                             "Torrent · No peers yet".to_string()
                                         } else {
                                             format!("Torrent · {} peers", st.peers_connected)
                                         };
-                                    let pct = entry.percent.round() as u64;
-                                    if last_inner.swap(pct, Ordering::Relaxed) != pct {
-                                        notify = Some((entry.title.clone(), pct as i64));
+                                        let pct = entry.percent.round() as u64;
+                                        if last_inner.swap(pct, Ordering::Relaxed) != pct {
+                                            notify = Some((entry.title.clone(), pct as i64));
+                                        }
                                     }
                                 }
                             }
-                        }
-                        if let Some((title, pct)) = notify {
-                            set_download_service(&app_inner, true, &title, pct);
-                        }
-                    });
-                },
-            )
-            .await;
+                            if let Some((title, pct)) = notify {
+                                set_download_service(&app_inner, true, &title, pct);
+                            }
+                        });
+                    },
+                )
+                .await
+            };
             let public_path = match &res {
                 Ok(final_dest) => publish_download_public(&app, final_dest).await,
                 Err(_) => None,
@@ -1654,6 +1892,7 @@ async fn spawn_download_worker(
             if let Some((title, success)) = done_notice {
                 notify_download_done(&app, &title, success);
             }
+            signal_exit();
         });
         return Ok(());
     }
@@ -1706,6 +1945,7 @@ async fn spawn_download_worker(
                 })
                 .await;
 
+            let signal_exit = Arc::clone(&signal_exit);
             tokio::spawn(async move {
                 let mut cmd = tokio::process::Command::new("ffmpeg");
                 for var in ["LD_LIBRARY_PATH", "LD_PRELOAD", "APPIMAGE", "APPDIR", "OWD"] {
@@ -1811,6 +2051,7 @@ async fn spawn_download_worker(
                 }
                 drop(list);
                 refresh_download_service(&app, &downloads_ref).await;
+                signal_exit();
             });
         }
     } else {
@@ -1832,6 +2073,7 @@ async fn spawn_download_worker(
             .build()
             .unwrap_or_else(|_| service.http_client.clone());
 
+        let signal_exit = Arc::clone(&signal_exit);
         tokio::spawn(async move {
             let dl_id_cb = dl_id.clone();
             let downloads_cb = Arc::clone(&downloads_ref);
@@ -1923,6 +2165,7 @@ async fn spawn_download_worker(
             if let Some((title, success)) = done_notice {
                 notify_download_done(&app, &title, success);
             }
+            signal_exit();
         });
     }
     Ok(())
@@ -1952,18 +2195,24 @@ async fn start_download(
     // .part file. One active download per destination.
     {
         let list = state.downloads.lock().await;
-        if list
-            .iter()
-            .any(|d| d.path == dest.to_string_lossy() && d.status == "Downloading")
-        {
-            return Err("This is already downloading — see Downloads".to_string());
+        if list.iter().any(|d| {
+            d.path == dest.to_string_lossy() && (d.status == "Downloading" || d.status == "Paused")
+        }) {
+            return Err("This is already in Downloads — resume it there instead".to_string());
         }
     }
     // Free-space guard: a big file on a nearly-full phone otherwise
     // fails late in technical words.
     if let Some(size) = req.release.size_bytes.filter(|&n| n > 0) {
+        // Android publishes a second copy to Download/MovieBox, so
+        // the file must fit twice until staging is cleaned.
+        let needed = if cfg!(target_os = "android") {
+            size.saturating_mul(2)
+        } else {
+            size
+        };
         if let Some(free) = download::free_space_bytes(&target_dir) {
-            if size > free {
+            if needed > free {
                 return Err(format!(
                     "Not enough space on this device: this file is {:.1} GB and only {:.1} GB is free",
                     size as f64 / 1_073_741_824.0,
@@ -1998,8 +2247,11 @@ async fn start_download(
         path: dest.to_string_lossy().into_owned(),
     };
 
-    let cancel = Arc::new(AtomicBool::new(false));
-    let pid_slot = Arc::new(Mutex::new(None));
+    let control = DownloadControl::new(req.clone(), dest.clone());
+    let cancel = Arc::clone(&control.cancel);
+    let pid_slot = Arc::clone(&control.pid);
+    let exited = Arc::clone(&control.exited);
+    let done = Arc::clone(&control.done);
 
     {
         let mut list = state.downloads.lock().await;
@@ -2007,16 +2259,9 @@ async fn start_download(
     }
     {
         let mut ctrls = state.download_controls.lock().await;
-        ctrls.insert(
-            dl_id.clone(),
-            DownloadControl {
-                cancel: Arc::clone(&cancel),
-                pid: Arc::clone(&pid_slot),
-                req: req.clone(),
-                dest: dest.clone(),
-            },
-        );
+        ctrls.insert(dl_id.clone(), control);
     }
+    persist_downloads(&state.downloads, &state.download_controls).await;
 
     // Foreground service from the first byte: backgrounding the app
     // (or swiping it from Recents) must not kill the download.
@@ -2031,6 +2276,9 @@ async fn start_download(
         req,
         cancel,
         pid_slot,
+        exited,
+        done,
+        Arc::clone(&state.torrent_stream),
     )
     .await
     {
@@ -2075,6 +2323,7 @@ async fn pause_download(
                 .status();
         }
     }
+    persist_downloads(&state.downloads, &state.download_controls).await;
     refresh_download_service(&app, &state.downloads).await;
     Ok(())
 }
@@ -2099,25 +2348,31 @@ async fn retry_download(
         entry.status = "Downloading".to_string();
         entry.bytes_per_second = 0.0;
     }
-    let (req, dest, cancel, pid_slot) = {
-        let mut ctrls = state.download_controls.lock().await;
-        let existing = ctrls
-            .get(&id)
-            .cloned()
-            .ok_or_else(|| "Download entry not found".to_string())?;
-        let fresh_cancel = Arc::new(AtomicBool::new(false));
-        let fresh_pid = Arc::new(Mutex::new(None));
-        ctrls.insert(
-            id.clone(),
-            DownloadControl {
-                cancel: Arc::clone(&fresh_cancel),
-                pid: Arc::clone(&fresh_pid),
-                req: existing.req.clone(),
-                dest: existing.dest.clone(),
-            },
-        );
-        (existing.req, existing.dest, fresh_cancel, fresh_pid)
-    };
+    let existing = state
+        .download_controls
+        .lock()
+        .await
+        .get(&id)
+        .cloned()
+        .ok_or_else(|| "Download entry not found".to_string())?;
+    // Pause→Retry race: the old worker must fully exit before its
+    // replacement touches the same partial files.
+    existing.await_exit().await;
+    let control = DownloadControl::new(existing.req.clone(), existing.dest.clone());
+    let (req, dest, cancel, pid_slot, exited, done) = (
+        existing.req,
+        existing.dest,
+        Arc::clone(&control.cancel),
+        Arc::clone(&control.pid),
+        Arc::clone(&control.exited),
+        Arc::clone(&control.done),
+    );
+    state
+        .download_controls
+        .lock()
+        .await
+        .insert(id.clone(), control);
+    persist_downloads(&state.downloads, &state.download_controls).await;
     refresh_download_service(&app, &state.downloads).await;
     if let Err(e) = spawn_download_worker(
         app.clone(),
@@ -2129,6 +2384,9 @@ async fn retry_download(
         req,
         cancel,
         pid_slot,
+        exited,
+        done,
+        Arc::clone(&state.torrent_stream),
     )
     .await
     {
@@ -2154,6 +2412,7 @@ async fn delete_download(
 ) -> Result<(), String> {
     if let Some(c) = state.download_controls.lock().await.remove(&id) {
         c.cancel.store(true, Ordering::SeqCst);
+        c.await_exit().await;
         if let Some(pid) = *c.pid.lock().await {
             let _ = std::process::Command::new("kill")
                 .args(["-TERM", &pid.to_string()])
@@ -2165,6 +2424,16 @@ async fn delete_download(
             let meta = c.dest.with_extension("mp4.part.json");
             let _ = tokio::fs::remove_file(part).await;
             let _ = tokio::fs::remove_file(meta).await;
+            // Torrent downloads keep pieces in .{stem}.torrent-part
+            // beside the dest — delete that too, or a deleted
+            // download leaves gigabytes behind.
+            if let (Some(parent), Some(stem)) = (
+                c.dest.parent(),
+                c.dest.file_stem().map(|s| s.to_string_lossy().into_owned()),
+            ) {
+                let work = parent.join(format!(".{stem}.torrent-part"));
+                let _ = tokio::fs::remove_dir_all(work).await;
+            }
         }
     }
     {
@@ -2178,6 +2447,7 @@ async fn delete_download(
         }
         list.retain(|d| d.id != id);
     }
+    persist_downloads(&state.downloads, &state.download_controls).await;
     refresh_download_service(&app, &state.downloads).await;
     Ok(())
 }
@@ -2326,6 +2596,8 @@ fn open_in_folder(path: String) -> Result<(), String> {
 
 #[tauri::command]
 async fn get_downloads(state: State<'_, AppState>) -> Result<Vec<UiDownloadItem>, String> {
+    restore_downloads(&state).await;
+    persist_downloads(&state.downloads, &state.download_controls).await;
     let list = state.downloads.lock().await;
     Ok(list.clone())
 }
@@ -2750,6 +3022,31 @@ async fn is_wifi_connected(app: tauri::AppHandle) -> Result<bool, String> {
     }
 }
 
+/// Network type for the large-file mobile-data warning: "wifi",
+/// "cellular", or "unknown" (UI must not block on unknown). Desktop
+/// is always "wifi". Async commands return Result (AGENTS.md).
+#[tauri::command]
+async fn get_network_type(app: tauri::AppHandle) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        let handle = app.state::<AndroidPlayerHandle<tauri::Wry>>();
+        let res: Result<serde_json::Value, _> = handle.0.run_mobile_plugin("getNetworkType", ());
+        match res {
+            Ok(v) => Ok(v
+                .get("type")
+                .and_then(|x: &serde_json::Value| x.as_str())
+                .unwrap_or("unknown")
+                .to_string()),
+            Err(_) => Ok("unknown".to_string()),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Ok("wifi".to_string())
+    }
+}
+
 #[derive(Serialize)]
 pub struct PlayerState {
     pub position_seconds: u64,
@@ -2841,6 +3138,16 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
             };
         };
         if sess.running {
+            if let Some(ref endpoint) = sess.ipc_endpoint {
+                if let Ok(snap) = mpv_ipc::snapshot(endpoint, sess.bundled_mpv) {
+                    if snap.position_seconds > 0.0 {
+                        sess.last_position = snap.position_seconds as u64;
+                    }
+                    if snap.duration_seconds > 0.0 {
+                        sess.last_duration = snap.duration_seconds as u64;
+                    }
+                }
+            }
             if let Some(ref sf) = sess.state_file {
                 if let Ok(raw) = std::fs::read_to_string(sf) {
                     if let Ok(st) =
@@ -2866,6 +3173,116 @@ fn get_player_state(app: tauri::AppHandle, state: State<'_, AppState>) -> Player
             auto_next_pending: false,
         }
     }
+}
+
+/// Desktop embedded-player track list (real mpv track-list via IPC).
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+fn get_desktop_tracks(state: State<'_, AppState>) -> mpv_ipc::DesktopPlayerTracks {
+    let Ok(guard) = state.desktop_player.lock() else {
+        return mpv_ipc::DesktopPlayerTracks::idle(false);
+    };
+    let Some(sess) = guard.as_ref() else {
+        return mpv_ipc::DesktopPlayerTracks::idle(false);
+    };
+    if !sess.running {
+        return mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv);
+    }
+    match sess.ipc_endpoint.as_deref() {
+        Some(endpoint) => mpv_ipc::snapshot(endpoint, sess.bundled_mpv)
+            .unwrap_or_else(|_| mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv)),
+        None => mpv_ipc::DesktopPlayerTracks::idle(sess.bundled_mpv),
+    }
+}
+
+/// Android stub: its built-in player has its own track picker, and the
+/// mpv IPC module is not compiled into the APK at all.
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn get_desktop_tracks(state: State<'_, AppState>) -> serde_json::Value {
+    let _ = state;
+    serde_json::json!({
+        "running": false, "bundled": false, "audio": [], "subtitles": [],
+        "position_seconds": 0.0, "duration_seconds": 0.0,
+        "paused": false, "volume": 100.0
+    })
+}
+
+/// Drive the desktop mpv over IPC from our UI.
+/// action: "set-audio" | "set-subtitle" (value = track id, -1 = off for
+/// subtitles) | "toggle-pause" | "seek" (value = relative seconds) |
+/// "volume" (value = 0-150) | "volume-up" | "volume-down".
+#[cfg(not(target_os = "android"))]
+#[tauri::command]
+fn desktop_player_control(
+    state: State<'_, AppState>,
+    action: String,
+    value: Option<f64>,
+) -> Result<(), String> {
+    let endpoint = {
+        let guard = state
+            .desktop_player
+            .lock()
+            .map_err(|_| "player state unavailable".to_string())?;
+        let sess = guard
+            .as_ref()
+            .filter(|s| s.running)
+            .ok_or_else(|| "No desktop playback running".to_string())?;
+        sess.ipc_endpoint
+            .clone()
+            .ok_or_else(|| "Player has no IPC channel (VLC)".to_string())?
+    };
+    match action.as_str() {
+        "set-audio" => {
+            let id = value.ok_or("track id required")? as i64;
+            mpv_ipc::set_property(&endpoint, "aid", serde_json::json!(id))?;
+        }
+        "set-subtitle" => {
+            let id = value.ok_or("track id required")? as i64;
+            if id < 0 {
+                mpv_ipc::set_property(&endpoint, "sid", serde_json::json!("no"))?;
+            } else {
+                mpv_ipc::set_property(&endpoint, "sid", serde_json::json!(id))?;
+                mpv_ipc::set_property(&endpoint, "sub-visibility", serde_json::json!(true))?;
+            }
+        }
+        "toggle-pause" => {
+            mpv_ipc::command(&endpoint, serde_json::json!(["cycle", "pause"]))?;
+        }
+        "seek" => {
+            let secs = value.ok_or("seek seconds required")?;
+            mpv_ipc::command(&endpoint, serde_json::json!(["seek", secs, "relative"]))?;
+        }
+        "volume" => {
+            let vol = value.ok_or("volume required")?.clamp(0.0, 150.0);
+            mpv_ipc::set_property(&endpoint, "volume", serde_json::json!(vol))?;
+        }
+        "volume-up" | "volume-down" => {
+            let delta = if action == "volume-up" { 5.0 } else { -5.0 };
+            let current = mpv_ipc::get_property(&endpoint, "volume")
+                .ok()
+                .and_then(|v| v.as_f64())
+                .unwrap_or(100.0);
+            mpv_ipc::set_property(
+                &endpoint,
+                "volume",
+                serde_json::json!((current + delta).clamp(0.0, 150.0)),
+            )?;
+        }
+        other => return Err(format!("Unknown desktop player action: {other}")),
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "android")]
+#[tauri::command]
+fn desktop_player_control(
+    state: State<'_, AppState>,
+    action: String,
+    value: Option<f64>,
+) -> Result<(), String> {
+    let _ = (state, action, value);
+    Err("Desktop player control is not available on Android".to_string())
 }
 
 #[cfg(target_os = "android")]
@@ -2930,6 +3347,7 @@ pub fn run() {
             search_media,
             get_homepage_catalog,
             get_provider_browse_catalog,
+            get_merged_browse_catalog,
             get_media_details,
             get_episode_streams,
             find_alternatives,
@@ -2964,6 +3382,8 @@ pub fn run() {
             get_player_prefs,
             save_player_prefs,
             get_player_state,
+            get_desktop_tracks,
+            desktop_player_control,
             app_update::check_app_update,
             app_update::download_app_update,
             app_update::install_app_update,
@@ -2979,6 +3399,7 @@ pub fn run() {
             preview_channel::check_preview_build,
             preview_channel::download_preview_build,
             is_wifi_connected,
+            get_network_type,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
